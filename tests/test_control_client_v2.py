@@ -291,6 +291,11 @@ def test_client_lists_assets_and_replaces_the_media_roots(engine: Engine, tmp_pa
     (tmp_path / "clips" / "north" / "dawn.mp4").touch()
     client.require("asset-depth")
     assert [e["path"] for e in client.assets("clips")["entries"]] == ["lane.mp4", "north"]
+    for bad in (True, -1, 100):
+        with pytest.raises(ValueError):
+            client.assets("clips", depth=bad)
+    with pytest.raises(ValueError):
+        client.assets(depth="all")
     for depth in (1, "all"):
         assert [e["path"] for e in client.assets("clips", depth=depth)["entries"]] == [
             "lane.mp4",

@@ -671,11 +671,14 @@ roots, `GET /assets` returns an empty list.
   - The tree is listed breadth first: the directory's entries sorted by name,
     then those of each subdirectory in that order, then the next level. At
     most 1000 entries in all: past that, `truncated` is true and the levels
-    nearest `path` are the ones kept.
+    nearest `path` are the ones kept. A listing also stops, with `truncated`,
+    after reading 50,000 names in subdirectories, so folders full of other
+    files cannot make one request read a whole disk.
   - The rules of a one-directory listing hold at every level: hidden entries
-    and links that resolve outside the root are left out. A directory
-    reached twice, through a link inside the root, is listed each time but
-    read once, so links cannot make the listing loop.
+    and links that resolve outside the root are left out. A link to a
+    directory inside the root is listed, but what is under it is listed only
+    where that directory is, not again under the link, so links cannot make
+    the listing loop. Listing the link's own path shows its contents.
   - A subdirectory the engine may not read is listed, with nothing under it;
     listing it alone answers `403 asset_access_denied`.
   - A directory: `{"name", "kind": "directory", "path"}`.
@@ -1074,16 +1077,24 @@ network and reads their stream URLs, so a client saves a camera as an
     `inputs` lists every saved input that is (capability
     `onvif-host-match`; before it, only `input`, by UUID alone). A saved
     input is this device when:
-    1. its `onvif.uuid` is the device's `uuid`; such inputs come first;
+    1. its `onvif.uuid` is the device's `uuid`, in any case and with or
+       without `urn:uuid:`; such inputs come first, in the file's order;
     2. otherwise, the host of its `url` or of its `onvif.service` is the
        device's `address`, for a camera saved by typing its address. These
        follow in the file's order, so with several inputs on one host,
        `input` is the first. An input whose `onvif.uuid` names another
        device is not matched by host.
 
+    When several devices of one scan answer from the same address, as the
+    channels of a recorder can, a match by host cannot say which device an
+    input is: it is listed in each device's `inputs`, and `input` names only
+    a UUID match. With several inputs of one UUID, `input` is the first in
+    the file (it was the last before `onvif-host-match`).
+
     Hosts are compared as written, without a DNS lookup: an IP address
-    matches the same address in any notation, a host name the same name in
-    any case, and a camera saved by name is not matched by its IP address.
+    matches the same address in any notation (an IPv4-mapped IPv6 address
+    included), a host name the same name in any case, and a camera saved by
+    name is not matched by its IP address.
   - Answers from devices that are not ONVIF cameras, such as a Windows PC's
     own WS-Discovery service, are left out.
   - The probe is sent three times, as SOAP over UDP 1.1 repeats a multicast
@@ -1532,8 +1543,8 @@ Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `encoders`, `file-inputs`, `input-previews`
-and `camera-previews` in 0.11.0, `media-paths` in the release after
-0.11.0, and `asset-depth` and `onvif-host-match` in 0.12.0.
+and `camera-previews` in 0.11.0, and `media-paths`, `asset-depth` and
+`onvif-host-match` in the release after 0.11.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

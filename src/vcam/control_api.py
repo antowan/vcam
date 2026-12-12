@@ -1274,13 +1274,7 @@ def _v2_router(controller: Controller) -> APIRouter:
         finally:
             scanning.release()
         inputs = controller.v2_views()[0].stack.inputs
-        listed = []
-        for device in found:
-            saved = discovery.saved_inputs(device, inputs)
-            listed.append(
-                {**device.as_dict(), "input": saved[0] if saved else None, "inputs": saved}
-            )
-        return {"devices": listed}
+        return {"devices": discovery.with_saved_inputs(found, inputs)}
 
     @v2.post("/inputs/describe")
     def describe_input(body: DescribeRequest) -> dict[str, Any]:

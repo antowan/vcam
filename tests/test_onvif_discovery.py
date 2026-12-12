@@ -329,7 +329,15 @@ def _device(address: str = "192.0.2.10", uuid_: str | None = UUID) -> discovery.
     return discovery.Found(uuid_, "AXIS", "P1375", address, f"http://{address}/onvif")
 
 
+def _saved(device: discovery.Found, inputs: list[Any]) -> list[str]:
+    [answer] = discovery.with_saved_inputs([device], inputs)
+    assert answer["input"] == (answer["inputs"][0] if answer["inputs"] else None)
+    return answer["inputs"]
+
+
 def test_a_saved_input_is_found_by_uuid_first_then_by_host() -> None:
+    from vcam.model_v2 import InputSpec
+
     typed = _input("typed", "rtsp://192.0.2.10:554/stream1")
     by_uuid = _input(
         "by-uuid", "rtsp://cam.example/1", service="http://cam.example/onvif", uuid=UUID
@@ -338,32 +346,60 @@ def test_a_saved_input_is_found_by_uuid_first_then_by_host() -> None:
         "by-service", "rtsp://cam.local/1", service="http://192.0.2.10:8080/onvif/device_service"
     )
     other_host = _input("other-host", "rtsp://192.0.2.99/stream1")
-    from vcam.model_v2 import InputSpec
-
     file_input = InputSpec.model_validate({"id": "file", "path": "clips/gate.mp4"})
     inputs = [typed, other_host, by_service, by_uuid, file_input]
     # The UUID match wins and comes first; host matches follow in file order.
-    assert discovery.saved_inputs(_device(), inputs) == ["by-uuid", "typed", "by-service"]
+    assert _saved(_device(), inputs) == ["by-uuid", "typed", "by-service"]
     # Without a UUID match, the host matches name the device.
-    assert discovery.saved_inputs(_device(), [typed, by_service]) == ["typed", "by-service"]
+    assert _saved(_device(), [typed, by_service]) == ["typed", "by-service"]
     # A device without a UUID (found at its address) matches saved ONVIF inputs by host too.
     onvif_here = _input(
         "onvif-here", "rtsp://cam.local/2", service="http://192.0.2.10/onvif", uuid="cam-2"
     )
-    assert discovery.saved_inputs(_device(uuid_=None), [onvif_here]) == ["onvif-here"]
+    assert _saved(_device(uuid_=None), [onvif_here]) == ["onvif-here"]
     # An input with another device's UUID is another device, even at the same host.
-    assert discovery.saved_inputs(_device(), [onvif_here]) == []
-    assert discovery.saved_inputs(_device(), [other_host, file_input]) == []
-    assert discovery.saved_inputs(_device(), []) == []
+    assert _saved(_device(), [onvif_here]) == []
+    assert _saved(_device(), [other_host, file_input]) == []
+    assert _saved(_device(), []) == []
+    # A UUID saved in another case or with its urn:uuid: prefix is the same UUID.
+    urn = _input(
+        "urn",
+        "rtsp://cam.local/3",
+        service="http://cam.local/onvif",
+        uuid="urn:uuid:" + UUID.upper(),
+    )
+    assert _saved(_device(), [urn]) == ["urn"]
+
+
+def test_a_host_match_names_no_device_when_several_answer_from_that_address() -> None:
+    channels = [
+        _device("192.0.2.20", "channel-1"),
+        _device("192.0.2.20", "channel-2"),
+        _device("192.0.2.30", "camera"),
+    ]
+    saved = [
+        _input("recorder", "rtsp://192.0.2.20/ch1"),
+        _input("channel-2", "rtsp://h/2", service="http://192.0.2.20/onvif", uuid="channel-2"),
+        _input("camera", "rtsp://192.0.2.30/live"),
+    ]
+    answer = discovery.with_saved_inputs(channels, saved)
+    assert [(d["input"], d["inputs"]) for d in answer] == [
+        (None, ["recorder"]),
+        ("channel-2", ["channel-2", "recorder"]),
+        ("camera", ["camera"]),
+    ]
 
 
 def test_hosts_are_compared_as_written_without_dns() -> None:
     assert discovery.same_host("2001:db8::1", "2001:DB8:0::1")
     assert discovery.same_host("Cam.Example.", "cam.example")
+    assert discovery.same_host("::ffff:192.0.2.10", "192.0.2.10")
     assert not discovery.same_host("192.0.2.10", "192.0.2.1")
     assert not discovery.same_host("cam.example", "192.0.2.10")
     ipv6 = _input("v6", "rtsp://[2001:db8::1]:554/s")
-    assert discovery.saved_inputs(_device("2001:db8:0::1"), [ipv6]) == ["v6"]
+    assert _saved(_device("2001:db8:0::1"), [ipv6]) == ["v6"]
+    zoned = _input("zoned", "rtsp://[fe80::1%25en0]/s")
+    assert _saved(_device("fe80::1%en0"), [zoned]) == ["zoned"]
 
 
 # -- API --------------------------------------------------------------------------------

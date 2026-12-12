@@ -25,6 +25,7 @@ from .probe import probe
 from .sources import CAPTURE_SUFFIXES, VIDEO_SUFFIXES
 
 MAX_ENTRIES = 1000  # in one listing, whatever its depth
+MAX_NAMES = 50_000  # names read in the subdirectories of one listing
 MAX_PATH = 1024
 KINDS = {
     **dict.fromkeys(VIDEO_SUFFIXES, "video"),
@@ -280,11 +281,18 @@ def _listed(directory: Path) -> list[os.DirEntry[str]]:
 
 def _items(
     found: _Found, parent: PurePosixPath, listed: list[os.DirEntry[str]]
-) -> Iterator[tuple[dict[str, Any], Path]]:
-    """The listing entries of one directory, each with its path with links resolved."""
+) -> Iterator[tuple[dict[str, Any], Path, bool]]:
+    """The listing entries of one directory, each with its path with links resolved
+    and whether it is a symbolic link."""
     for entry in listed:
         if entry.name.startswith(".") or "\\" in entry.name or not _is_text(entry.name):
             continue  # Hidden, or a name an asset path cannot address.
+        if KINDS.get(PurePosixPath(entry.name).suffix.lower()) is None:
+            try:
+                if not entry.is_dir():
+                    continue  # Neither media nor a directory: not worth resolving.
+            except OSError:
+                continue
         try:
             real = _inside(found.base, Path(entry.path))
         except PermissionError:
@@ -296,7 +304,7 @@ def _items(
         except OSError:
             continue  # Removed or made unreadable while listing.
         if item is not None:
-            yield item, real
+            yield item, real, entry.is_symlink()
 
 
 def list_directory(
@@ -305,8 +313,10 @@ def list_directory(
     """One directory, and with ``depth`` the directories below it (``None``: all of them).
 
     The tree is walked breadth first, so a capped listing keeps the levels
-    nearest the directory. A directory reached twice, through a link, is
-    listed each time but read once, so links cannot make the walk loop.
+    nearest the directory. A link to a directory is listed but not walked:
+    the directory it names is walked where it is, and links cannot make the
+    walk loop. ``MAX_NAMES`` bounds the work a deep listing does in folders
+    full of other files.
     """
     found = _resolve(roots, root_name, path)
     root, relative, directory = found.root, found.relative, found.path
@@ -321,17 +331,18 @@ def list_directory(
     root.refusals.record(root.directory, False)  # Read under the root: not refused now.
     entries: list[dict[str, Any]] = []
     truncated = False
-    read = {directory}
+    names = 0
+    read = {directory}  # Also guards against a mount that shows a folder twice.
     pending: deque[tuple[PurePosixPath, Path, int]] = deque()
     level, parent = 0, relative
     while True:
-        for item, real in _items(found, parent, listed):
+        for item, real, link in _items(found, parent, listed):
             if len(entries) == MAX_ENTRIES:
                 truncated = True
                 break
             entries.append(item)
             deeper = depth is None or level < depth
-            if item["kind"] == "directory" and deeper and real not in read:
+            if item["kind"] == "directory" and deeper and not link and real not in read:
                 read.add(real)
                 pending.append((PurePosixPath(item["path"]), real, level + 1))
         if truncated or not pending:
@@ -341,6 +352,10 @@ def list_directory(
             listed = _listed(below)
         except OSError:
             listed = []  # Refused or gone: listed as a directory, with nothing under it.
+        names += len(listed)
+        if names > MAX_NAMES:
+            truncated = True
+            break
     return {
         "root": root.name,
         "path": str(relative) if relative.parts else "",

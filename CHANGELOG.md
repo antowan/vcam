@@ -34,12 +34,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that many levels below it as well, and `all` the whole tree, in one
   answer. Paths stay relative to the root, the 1000-entry cap and
   `truncated` apply to the whole answer, and hidden entries and links out
-  of the root stay out at every level. Python client `assets(depth=…)`.
+  of the root stay out at every level; links to folders are listed but not
+  walked. Python client `assets(depth=…)`.
 - **A scan names inputs saved by address** (capability `onvif-host-match`).
   `POST /inputs/scan` reports as `input` a saved input whose URL or ONVIF
   service is at the device's address when none has its UUID, so a camera
   saved by typing its address shows as saved. A new `inputs` field lists
-  every saved input that is the device, UUID matches first.
+  every saved input that is the device, UUID matches first. UUIDs match in
+  any case and with or without `urn:uuid:`. When several devices answer
+  from one address, a host match is listed in `inputs` only. With several
+  inputs of one UUID, `input` is now the first in the file, not the last.
 
 ## [0.11.0] - 2026-12-13
 

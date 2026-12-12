@@ -208,6 +208,33 @@ def test_a_deep_listing_is_capped_in_all_and_keeps_the_nearest_levels(
     assert not assets.list_directory(_roots(tmp_path), "media", "site-a", None)["truncated"]
 
 
+def test_a_deep_listing_walks_folders_where_they_are_not_through_links(tmp_path: Path) -> None:
+    site = _deep(tmp_path)
+    (site / "a-link").symlink_to(site / "south", target_is_directory=True)
+    (site / "south" / "noon.mp4").write_bytes(b"x")
+    paths = _paths(assets.list_directory(_roots(tmp_path), "media", "site-a", None))
+    assert "site-a/a-link" in paths and "site-a/south/noon.mp4" in paths
+    assert not any(p.startswith("site-a/a-link/") for p in paths)
+    # Listed alone, a link to a folder lists what is in it.
+    alone = assets.list_directory(_roots(tmp_path), "media", "site-a/a-link")
+    assert "site-a/a-link/noon.mp4" in _paths(alone)
+
+
+def test_a_deep_listing_stops_after_reading_too_many_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _deep(tmp_path)
+    for n in range(20):
+        (site / "north" / f"sidecar-{n}.txt").write_bytes(b"")
+    monkeypatch.setattr(assets, "MAX_NAMES", 10)
+    listed = assets.list_directory(_roots(tmp_path), "media", "site-a", None)
+    assert listed["truncated"]
+    assert _paths(listed) == ["site-a/gate.mp4", "site-a/north", "site-a/south"]
+    # The directory itself is not bounded by it: a one-directory listing is as before.
+    alone = assets.list_directory(_roots(tmp_path), "media", "site-a/north")
+    assert not alone["truncated"]
+
+
 def test_a_subfolder_the_engine_may_not_read_is_listed_empty_in_a_deep_listing(
     tmp_path: Path,
 ) -> None:

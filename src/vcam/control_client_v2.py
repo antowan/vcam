@@ -425,7 +425,11 @@ class ControlClientV2:
         ``depth`` also lists that many levels below it, or ``"all"`` of them
         (capability ``asset-depth``).
         """
+        if isinstance(depth, bool) or (depth != "all" and not 0 <= depth <= 99):
+            raise ValueError("depth is a number from 0 to 99, or 'all'")
         if root is None:
+            if depth != 0:
+                raise ValueError("depth lists below a directory: give its root")
             return _object(self.http.request("GET", "assets"), "assets")
         query: dict[str, str] = {"root": root, "path": path}
         if depth != 0:
