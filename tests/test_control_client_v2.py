@@ -287,6 +287,16 @@ def test_client_lists_assets_and_replaces_the_media_roots(engine: Engine, tmp_pa
     assert client.assets() == {"roots": [{"root": "clips", "available": True, "readable": True}]}
     listed = client.assets("clips")
     assert [(e["name"], e["source"]) for e in listed["entries"]] == [("lane.mp4", "clips/lane.mp4")]
+    (tmp_path / "clips" / "north").mkdir()
+    (tmp_path / "clips" / "north" / "dawn.mp4").touch()
+    client.require("asset-depth")
+    assert [e["path"] for e in client.assets("clips")["entries"]] == ["lane.mp4", "north"]
+    for depth in (1, "all"):
+        assert [e["path"] for e in client.assets("clips", depth=depth)["entries"]] == [
+            "lane.mp4",
+            "north",
+            "north/dawn.mp4",
+        ]
     with pytest.raises(ControlClientError) as failure:
         client.put_asset_roots(["clips", "clips/"])
     assert (failure.value.status, failure.value.code) == (422, "validation_failed")
