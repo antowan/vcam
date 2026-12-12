@@ -17,11 +17,15 @@ import re
 import socket
 import time
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlsplit
 
 from .onvif_client import OnvifError, parse_xml, reachable_service
+
+if TYPE_CHECKING:
+    from .model_v2 import InputSpec
 
 WS_DISCOVERY_GROUP = "239.255.255.250"
 WS_DISCOVERY_PORT = 3702
@@ -259,3 +263,40 @@ def scan(
         if service is not None:
             return [Found(uuid=None, name=None, hardware=None, address=address, service=service)]
     return list(devices.values())
+
+
+def _host(url: str | None) -> str | None:
+    try:
+        return urlsplit(url).hostname if url else None
+    except ValueError:
+        return None
+
+
+def same_host(a: str, b: str) -> bool:
+    """Whether two host names or IP addresses are written for the same host, without DNS."""
+    try:
+        return ipaddress.ip_address(a) == ipaddress.ip_address(b)
+    except ValueError:
+        return a.rstrip(".").casefold() == b.rstrip(".").casefold()
+
+
+def saved_inputs(device: Found, inputs: Iterable[InputSpec]) -> list[str]:
+    """The IDs of the saved inputs that are ``device``, the surest first.
+
+    An input whose ``onvif.uuid`` is the device's UUID comes first. Then, in
+    file order, an input whose ``url`` or ``onvif.service`` is at the device's
+    address, for a camera saved by typing it in. An input that names another
+    UUID is another device, even at the same address.
+    """
+    by_uuid: list[str] = []
+    by_host: list[str] = []
+    for spec in inputs:
+        uuid_ = spec.onvif.uuid if spec.onvif is not None else None
+        if uuid_ is not None and device.uuid is not None:
+            if uuid_ == device.uuid:
+                by_uuid.append(spec.id)
+            continue
+        hosts = (_host(spec.url), _host(spec.onvif.service) if spec.onvif is not None else None)
+        if any(host is not None and same_host(host, device.address) for host in hosts):
+            by_host.append(spec.id)
+    return by_uuid + by_host

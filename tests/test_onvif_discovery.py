@@ -316,6 +316,56 @@ def test_a_draft_names_its_renditions_from_the_profiles() -> None:
     assert draft_input("http://h/s", None, device, profiles[4:]) is None
 
 
+# -- saved inputs -----------------------------------------------------------------------
+
+
+def _input(id_: str, url: str | None = None, **onvif: str) -> Any:
+    from vcam.model_v2 import InputSpec
+
+    return InputSpec.model_validate({"id": id_, "url": url, **({"onvif": onvif} if onvif else {})})
+
+
+def _device(address: str = "192.0.2.10", uuid_: str | None = UUID) -> discovery.Found:
+    return discovery.Found(uuid_, "AXIS", "P1375", address, f"http://{address}/onvif")
+
+
+def test_a_saved_input_is_found_by_uuid_first_then_by_host() -> None:
+    typed = _input("typed", "rtsp://192.0.2.10:554/stream1")
+    by_uuid = _input(
+        "by-uuid", "rtsp://cam.example/1", service="http://cam.example/onvif", uuid=UUID
+    )
+    by_service = _input(
+        "by-service", "rtsp://cam.local/1", service="http://192.0.2.10:8080/onvif/device_service"
+    )
+    other_host = _input("other-host", "rtsp://192.0.2.99/stream1")
+    from vcam.model_v2 import InputSpec
+
+    file_input = InputSpec.model_validate({"id": "file", "path": "clips/gate.mp4"})
+    inputs = [typed, other_host, by_service, by_uuid, file_input]
+    # The UUID match wins and comes first; host matches follow in file order.
+    assert discovery.saved_inputs(_device(), inputs) == ["by-uuid", "typed", "by-service"]
+    # Without a UUID match, the host matches name the device.
+    assert discovery.saved_inputs(_device(), [typed, by_service]) == ["typed", "by-service"]
+    # A device without a UUID (found at its address) matches saved ONVIF inputs by host too.
+    onvif_here = _input(
+        "onvif-here", "rtsp://cam.local/2", service="http://192.0.2.10/onvif", uuid="cam-2"
+    )
+    assert discovery.saved_inputs(_device(uuid_=None), [onvif_here]) == ["onvif-here"]
+    # An input with another device's UUID is another device, even at the same host.
+    assert discovery.saved_inputs(_device(), [onvif_here]) == []
+    assert discovery.saved_inputs(_device(), [other_host, file_input]) == []
+    assert discovery.saved_inputs(_device(), []) == []
+
+
+def test_hosts_are_compared_as_written_without_dns() -> None:
+    assert discovery.same_host("2001:db8::1", "2001:DB8:0::1")
+    assert discovery.same_host("Cam.Example.", "cam.example")
+    assert not discovery.same_host("192.0.2.10", "192.0.2.1")
+    assert not discovery.same_host("cam.example", "192.0.2.10")
+    ipv6 = _input("v6", "rtsp://[2001:db8::1]:554/s")
+    assert discovery.saved_inputs(_device("2001:db8:0::1"), [ipv6]) == ["v6"]
+
+
 # -- API --------------------------------------------------------------------------------
 
 pytest.importorskip("fastapi")
@@ -365,13 +415,25 @@ def test_api_scan_marks_saved_devices_and_runs_one_at_a_time(
         assert answer.status_code == 200, answer.json()
         assert answer.json() == {
             "devices": [
-                {**devices[0].as_dict(), "input": "north-gate"},
-                {**devices[1].as_dict(), "input": None},
+                {**devices[0].as_dict(), "input": "north-gate", "inputs": ["north-gate"]},
+                {**devices[1].as_dict(), "input": None, "inputs": []},
             ]
         }
+        assert "onvif-host-match" in client.get("status").json()["capabilities"]
+        typed = [
+            {"id": "door", "url": "rtsp://192.0.2.11/live"},
+            {"id": "door-sub", "url": "rtsp://192.0.2.11/sub"},
+        ]
+        for spec in typed:
+            _applied(owner, client, client.post("inputs", json=spec))
+        again = client.post("inputs/scan", json={}).json()["devices"]
+        assert [(d["input"], d["inputs"]) for d in again] == [
+            ("north-gate", ["north-gate"]),
+            ("door", ["door", "door-sub"]),
+        ]
         by_address = client.post("inputs/scan", json={"address": "192.0.2.11", "timeout": 5})
         assert by_address.status_code == 200
-        assert asked == [(3.0, None), (5.0, "192.0.2.11")]
+        assert asked == [(3.0, None), (3.0, None), (5.0, "192.0.2.11")]
         assert client.post("inputs/scan", json={"timeout": 11}).status_code == 422
         assert client.post("inputs/scan", json={"address": "http://x/"}).status_code == 422
 
