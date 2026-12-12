@@ -977,7 +977,9 @@ def test_client_and_cli_find_describe_and_save_an_onvif_camera(
         client.require("onvif-discovery")
         found = discovery.Found("cam-1", "AXIS P1375", "P1375", "127.0.0.1", camera.service)
         monkeypatch.setattr(discovery, "scan", lambda timeout, address: [found])
-        assert client.scan_inputs(address="127.0.0.1") == [{**found.as_dict(), "input": None}]
+        assert client.scan_inputs(address="127.0.0.1") == [
+            {**found.as_dict(), "input": None, "inputs": []}
+        ]
         scanned = engine.cli("inputs", "scan")
         assert scanned.exit_code == 0 and "AXIS P1375" in scanned.output, scanned.output
         assert json.loads(engine.cli("inputs", "scan", "--json").output)["devices"][0]["uuid"] == (
