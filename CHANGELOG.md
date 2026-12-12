@@ -27,6 +27,20 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Listings to a depth** (capability `asset-depth`). `GET /assets` takes
+  `depth`: `0` (the default) lists one directory as before, a number lists
+  that many levels below it as well, and `all` the whole tree, in one
+  answer. Paths stay relative to the root, the 1000-entry cap and
+  `truncated` apply to the whole answer, and hidden entries and links out
+  of the root stay out at every level. Python client `assets(depth=…)`.
+- **A scan names inputs saved by address** (capability `onvif-host-match`).
+  `POST /inputs/scan` reports as `input` a saved input whose URL or ONVIF
+  service is at the device's address when none has its UUID, so a camera
+  saved by typing its address shows as saved. A new `inputs` field lists
+  every saved input that is the device, UUID matches first.
+
 ## [0.11.0] - 2026-12-13
 
 Upgrading from 0.10: three changes can affect a running setup. A version 2

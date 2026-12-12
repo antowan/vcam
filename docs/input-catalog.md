@@ -332,7 +332,7 @@ camera's password is changed in one place.
 {"devices": [{"uuid": "5f5a69c2-…", "name": "AXIS P1375", "hardware": "P1375",
               "address": "192.0.2.10",
               "service": "http://192.0.2.10/onvif/device_service",
-              "input": null}]}
+              "input": null, "inputs": []}]}
 ```
 
 - **On the network.** With `{"timeout": 3}` (1 to 10 s) the engine sends a
@@ -340,7 +340,10 @@ camera's password is changed in one place.
   and collects the answers. The probe is sent three times in the first
   second, as SOAP over UDP repeats a multicast message, so that one lost
   datagram does not hide a camera. `name` and `hardware` come from the device's
-  scopes. `input` is the saved input with the same `uuid`, if any.
+  scopes. `input` is the saved input that is this device, if any: the one
+  with the same `uuid`, or else the first whose URL or ONVIF service is at
+  the device's address. `inputs` lists them all
+  ([ONVIF discovery](camera-model.md#onvif-discovery) has the rules).
 - **By address.** With `{"address": "192.0.2.10"}` the engine probes that
   host alone (twice, as SOAP over UDP repeats a unicast message), then tries
   its usual device service URL. This is the way when
