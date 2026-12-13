@@ -47,6 +47,7 @@ from .sources import (
 
 API_VERSIONS = [1, 2]
 CAPABILITIES = [
+    "asset-depth",
     "asset-roots",
     "assets",
     "camera-credentials",
@@ -63,6 +64,7 @@ CAPABILITIES = [
     "media-paths",
     "network-inputs",
     "onvif-discovery",
+    "onvif-host-match",
     "replay-scenes",
     "scene-actions",
     "scenes",

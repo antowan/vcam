@@ -121,6 +121,141 @@ def test_listing_is_capped(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert len(listed["entries"]) == 2 and listed["truncated"]
 
 
+def _deep(tmp_path: Path) -> Path:
+    """media/site-a with clips two levels down, a link back up and one outside the root."""
+    site = tmp_path / "media" / "site-a"
+    (site / "north" / "day1").mkdir(parents=True)
+    (site / "south").mkdir()
+    (site / ".trash").mkdir()
+    (site / "gate.mp4").write_bytes(b"x")
+    (site / "north" / "lane.pcap").write_bytes(b"x")
+    (site / "north" / "day1" / "dawn.mov").write_bytes(b"x")
+    (site / "north" / "day1" / "notes.txt").write_bytes(b"x")
+    (site / ".trash" / "old.mp4").write_bytes(b"x")
+    outside = tmp_path / "secret"
+    outside.mkdir()
+    (outside / "leak.mp4").write_bytes(b"x")
+    (site / "south" / "leak").symlink_to(outside, target_is_directory=True)
+    (site / "south" / "loop").symlink_to(site, target_is_directory=True)
+    return site
+
+
+def _paths(listed: dict) -> list[str]:
+    return [e["path"] for e in listed["entries"]]
+
+
+def test_a_listing_goes_down_to_the_depth_asked(tmp_path: Path) -> None:
+    _deep(tmp_path)
+    roots = _roots(tmp_path)
+    assert _paths(assets.list_directory(roots, "media", "site-a")) == [
+        "site-a/gate.mp4",
+        "site-a/north",
+        "site-a/south",
+    ]
+    assert _paths(assets.list_directory(roots, "media", "site-a", 0)) == _paths(
+        assets.list_directory(roots, "media", "site-a")
+    )
+    assert _paths(assets.list_directory(roots, "media", "site-a", 1)) == [
+        "site-a/gate.mp4",
+        "site-a/north",
+        "site-a/south",
+        "site-a/north/day1",
+        "site-a/north/lane.pcap",
+        # south/loop is site-a itself, read already: listed, not walked again.
+        "site-a/south/loop",
+    ]
+    whole = assets.list_directory(roots, "media", "site-a", None)
+    assert _paths(whole) == [
+        "site-a/gate.mp4",
+        "site-a/north",
+        "site-a/south",
+        "site-a/north/day1",
+        "site-a/north/lane.pcap",
+        "site-a/south/loop",
+        "site-a/north/day1/dawn.mov",
+    ]
+    assert not whole["truncated"] and whole["path"] == "site-a"
+    dawn = whole["entries"][-1]
+    assert (dawn["name"], dawn["kind"], dawn["source"]) == (
+        "dawn.mov",
+        "video",
+        "media/site-a/north/day1/dawn.mov",
+    )
+    # Hidden folders and links that leave the root stay out at every depth.
+    assert not any(".trash" in p or "leak" in p for p in _paths(whole))
+    from_root = assets.list_directory(roots, "media", "", None)
+    assert "site-a/north/day1/dawn.mov" in _paths(from_root)
+    assert _paths(assets.list_directory(roots, "media", "site-a/north", 5)) == [
+        "site-a/north/day1",
+        "site-a/north/lane.pcap",
+        "site-a/north/day1/dawn.mov",
+    ]
+
+
+def test_a_deep_listing_is_capped_in_all_and_keeps_the_nearest_levels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _deep(tmp_path)
+    monkeypatch.setattr(assets, "MAX_ENTRIES", 4)
+    listed = assets.list_directory(_roots(tmp_path), "media", "site-a", None)
+    assert listed["truncated"] and _paths(listed) == [
+        "site-a/gate.mp4",
+        "site-a/north",
+        "site-a/south",
+        "site-a/north/day1",
+    ]
+    monkeypatch.setattr(assets, "MAX_ENTRIES", 7)
+    assert not assets.list_directory(_roots(tmp_path), "media", "site-a", None)["truncated"]
+
+
+def test_a_deep_listing_walks_folders_where_they_are_not_through_links(tmp_path: Path) -> None:
+    site = _deep(tmp_path)
+    (site / "a-link").symlink_to(site / "south", target_is_directory=True)
+    (site / "south" / "noon.mp4").write_bytes(b"x")
+    paths = _paths(assets.list_directory(_roots(tmp_path), "media", "site-a", None))
+    assert "site-a/a-link" in paths and "site-a/south/noon.mp4" in paths
+    assert not any(p.startswith("site-a/a-link/") for p in paths)
+    # Listed alone, a link to a folder lists what is in it.
+    alone = assets.list_directory(_roots(tmp_path), "media", "site-a/a-link")
+    assert "site-a/a-link/noon.mp4" in _paths(alone)
+
+
+def test_a_deep_listing_stops_after_reading_too_many_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    site = _deep(tmp_path)
+    for n in range(20):
+        (site / "north" / f"sidecar-{n}.txt").write_bytes(b"")
+    monkeypatch.setattr(assets, "MAX_NAMES", 10)
+    listed = assets.list_directory(_roots(tmp_path), "media", "site-a", None)
+    assert listed["truncated"]
+    assert _paths(listed) == ["site-a/gate.mp4", "site-a/north", "site-a/south"]
+    # The directory itself is not bounded by it: a one-directory listing is as before.
+    alone = assets.list_directory(_roots(tmp_path), "media", "site-a/north")
+    assert not alone["truncated"]
+
+
+def test_a_subfolder_the_engine_may_not_read_is_listed_empty_in_a_deep_listing(
+    tmp_path: Path,
+) -> None:
+    if os.geteuid() == 0:
+        pytest.skip("root reads every folder")
+    site = _deep(tmp_path)
+    north = site / "north"
+    mode = north.stat().st_mode
+    north.chmod(0)
+    try:
+        listed = assets.list_directory(_roots(tmp_path), "media", "site-a", None)
+        assert "site-a/north" in _paths(listed)
+        assert not any(p.startswith("site-a/north/") for p in _paths(listed))
+        assert _error(assets.list_directory, _roots(tmp_path), "media", "site-a/north") == (
+            403,
+            "asset_access_denied",
+        )
+    finally:
+        north.chmod(mode)
+
+
 @pytest.fixture
 def probed(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     calls: list[Path] = []
@@ -401,6 +536,14 @@ def test_api_lists_and_probes_assets(
         }
         listed = client.get("assets", params={"root": "media", "path": "day1"}).json()
         assert [e["name"] for e in listed["entries"]] == ["b.MOV", "gate.mp4", "lane.pcapng"]
+        assert "asset-depth" in client.get("status").json()["capabilities"]
+        for depth, expected in (("0", ["day1", "top.mkv"]), ("1", None), ("all", None)):
+            deep = client.get("assets", params={"root": "media", "depth": depth})
+            assert deep.status_code == 200, deep.json()
+            names = [e["path"] for e in deep.json()["entries"]]
+            assert names == (
+                expected or ["day1", "top.mkv", "day1/b.MOV", "day1/gate.mp4", "day1/lane.pcapng"]
+            )
         result = client.post("assets/probe", json={"root": "media", "path": "day1/gate.mp4"})
         assert result.status_code == 200, result.json()
         assert result.json()["scene"]["eligible"] and result.json()["media"]["width"] == 320
@@ -416,6 +559,9 @@ def test_api_lists_and_probes_assets(
             422,
             "invalid_asset_path",
         )
+        for depth in ("-1", "deep", "100", "1.5", ""):
+            bad = client.get("assets", params={"root": "media", "depth": depth})
+            assert error(bad) == (422, "invalid_request"), depth
         assert error(client.post("assets/probe", json={"root": "media", "path": "day1"})) == (
             422,
             "unsupported_asset",

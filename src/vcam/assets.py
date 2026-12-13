@@ -13,6 +13,8 @@ from __future__ import annotations
 import os
 import stat
 import threading
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -22,7 +24,8 @@ from .errors import ProbeError, VcamError
 from .probe import probe
 from .sources import CAPTURE_SUFFIXES, VIDEO_SUFFIXES
 
-MAX_ENTRIES = 1000
+MAX_ENTRIES = 1000  # in one listing, whatever its depth
+MAX_NAMES = 50_000  # names read in the subdirectories of one listing
 MAX_PATH = 1024
 KINDS = {
     **dict.fromkeys(VIDEO_SUFFIXES, "video"),
@@ -270,24 +273,26 @@ def _entry(root: MediaRoot, child: PurePosixPath, real: Path) -> dict[str, Any] 
     }
 
 
-def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> dict[str, Any]:
-    found = _resolve(roots, root_name, path)
-    root, relative, directory = found.root, found.relative, found.path
-    if not directory.is_dir():
-        raise AssetError(404, "asset_not_found", "no such directory under this media root")
-    entries: list[dict[str, Any]] = []
-    truncated = False
-    try:
-        with os.scandir(directory) as scanned:
-            listed = sorted(scanned, key=lambda entry: entry.name)
-    except PermissionError:
-        raise _refused(root) from None
-    except OSError as exc:
-        raise AssetError(404, "asset_not_found", "cannot read this directory") from exc
-    root.refusals.record(root.directory, False)  # Read under the root: not refused now.
+def _listed(directory: Path) -> list[os.DirEntry[str]]:
+    """The entries of ``directory`` sorted by name. Raises ``OSError``."""
+    with os.scandir(directory) as scanned:
+        return sorted(scanned, key=lambda entry: entry.name)
+
+
+def _items(
+    found: _Found, parent: PurePosixPath, listed: list[os.DirEntry[str]]
+) -> Iterator[tuple[dict[str, Any], Path, bool]]:
+    """The listing entries of one directory, each with its path with links resolved
+    and whether it is a symbolic link."""
     for entry in listed:
         if entry.name.startswith(".") or "\\" in entry.name or not _is_text(entry.name):
             continue  # Hidden, or a name an asset path cannot address.
+        if KINDS.get(PurePosixPath(entry.name).suffix.lower()) is None:
+            try:
+                if not entry.is_dir():
+                    continue  # Neither media nor a directory: not worth resolving.
+            except OSError:
+                continue
         try:
             real = _inside(found.base, Path(entry.path))
         except PermissionError:
@@ -295,15 +300,62 @@ def list_directory(roots: list[MediaRoot], root_name: str, path: str = "") -> di
         if real is None:
             continue
         try:
-            item = _entry(root, relative / entry.name, real)
+            item = _entry(found.root, parent / entry.name, real)
         except OSError:
             continue  # Removed or made unreadable while listing.
-        if item is None:
-            continue
-        if len(entries) == MAX_ENTRIES:
+        if item is not None:
+            yield item, real, entry.is_symlink()
+
+
+def list_directory(
+    roots: list[MediaRoot], root_name: str, path: str = "", depth: int | None = 0
+) -> dict[str, Any]:
+    """One directory, and with ``depth`` the directories below it (``None``: all of them).
+
+    The tree is walked breadth first, so a capped listing keeps the levels
+    nearest the directory. A link to a directory is listed but not walked:
+    the directory it names is walked where it is, and links cannot make the
+    walk loop. ``MAX_NAMES`` bounds the work a deep listing does in folders
+    full of other files.
+    """
+    found = _resolve(roots, root_name, path)
+    root, relative, directory = found.root, found.relative, found.path
+    if not directory.is_dir():
+        raise AssetError(404, "asset_not_found", "no such directory under this media root")
+    try:
+        listed = _listed(directory)
+    except PermissionError:
+        raise _refused(root) from None
+    except OSError as exc:
+        raise AssetError(404, "asset_not_found", "cannot read this directory") from exc
+    root.refusals.record(root.directory, False)  # Read under the root: not refused now.
+    entries: list[dict[str, Any]] = []
+    truncated = False
+    names = 0
+    read = {directory}  # Also guards against a mount that shows a folder twice.
+    pending: deque[tuple[PurePosixPath, Path, int]] = deque()
+    level, parent = 0, relative
+    while True:
+        for item, real, link in _items(found, parent, listed):
+            if len(entries) == MAX_ENTRIES:
+                truncated = True
+                break
+            entries.append(item)
+            deeper = depth is None or level < depth
+            if item["kind"] == "directory" and deeper and not link and real not in read:
+                read.add(real)
+                pending.append((PurePosixPath(item["path"]), real, level + 1))
+        if truncated or not pending:
+            break
+        parent, below, level = pending.popleft()
+        try:
+            listed = _listed(below)
+        except OSError:
+            listed = []  # Refused or gone: listed as a directory, with nothing under it.
+        names += len(listed)
+        if names > MAX_NAMES:
             truncated = True
             break
-        entries.append(item)
     return {
         "root": root.name,
         "path": str(relative) if relative.parts else "",

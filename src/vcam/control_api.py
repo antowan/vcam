@@ -1100,11 +1100,17 @@ def _v2_router(controller: Controller) -> APIRouter:
     def list_assets(
         root: str | None = Query(default=None, min_length=1, max_length=1024),
         path: str = Query(default="", max_length=1024),
+        depth: str = Query(
+            default="0",
+            pattern=r"^(all|[0-9]{1,2})$",
+            description="Levels below `path` to list as well: a number, or `all`.",
+        ),
     ) -> dict[str, Any]:
         if root is None:
             return assets.list_roots(media_roots())
+        levels = None if depth == "all" else int(depth)
         try:
-            return assets.list_directory(media_roots(), root, path)
+            return assets.list_directory(media_roots(), root, path, levels)
         except assets.AssetError as exc:
             raise ControlError(exc.status, exc.code, exc.message) from None
 
@@ -1267,17 +1273,8 @@ def _v2_router(controller: Controller) -> APIRouter:
             raise ControlError(422, "invalid_request", str(exc)) from None
         finally:
             scanning.release()
-        saved = {
-            spec.onvif.uuid: spec.id
-            for spec in controller.v2_views()[0].stack.inputs
-            if spec.onvif is not None and spec.onvif.uuid
-        }
-        return {
-            "devices": [
-                {**device.as_dict(), "input": saved.get(device.uuid) if device.uuid else None}
-                for device in found
-            ]
-        }
+        inputs = controller.v2_views()[0].stack.inputs
+        return {"devices": discovery.with_saved_inputs(found, inputs)}
 
     @v2.post("/inputs/describe")
     def describe_input(body: DescribeRequest) -> dict[str, Any]:

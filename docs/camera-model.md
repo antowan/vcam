@@ -659,6 +659,28 @@ roots, `GET /assets` returns an empty list.
 - `GET /assets?root=media&path=day1` lists one directory, without recursing:
   `{"root", "path", "entries": [...], "truncated"}`. `path` defaults to the
   root itself. Entries are sorted by name, at most 1000 per directory.
+- `GET /assets?root=media&path=site-a&depth=all` also lists what is under
+  that directory's subdirectories, in one answer (capability `asset-depth`).
+  `depth` is the number of levels below `path` to list as well: `0` (the
+  default) is the directory alone, `1` adds the contents of its
+  subdirectories, and `all` lists the whole tree. Any other value is
+  `422 invalid_request`.
+  - Entries have the same fields as above, with `path` relative to the root,
+    so `site-a/north/dawn.mov` says which subdirectory a file is in. Every
+    directory is an entry, also one whose contents are below the depth asked.
+  - The tree is listed breadth first: the directory's entries sorted by name,
+    then those of each subdirectory in that order, then the next level. At
+    most 1000 entries in all: past that, `truncated` is true and the levels
+    nearest `path` are the ones kept. A listing also stops, with `truncated`,
+    after reading 50,000 names in subdirectories, so folders full of other
+    files cannot make one request read a whole disk.
+  - The rules of a one-directory listing hold at every level: hidden entries
+    and links that resolve outside the root are left out. A link to a
+    directory inside the root is listed, but what is under it is listed only
+    where that directory is, not again under the link, so links cannot make
+    the listing loop. Listing the link's own path shows its contents.
+  - A subdirectory the engine may not read is listed, with nothing under it;
+    listing it alone answers `403 asset_access_denied`.
   - A directory: `{"name", "kind": "directory", "path"}`.
   - A media file: `{"name", "kind", "path", "size", "modified", "source"}`,
     where `kind` is `video` (`.mp4`, `.m4v`, `.mov`, `.mkv`, `.ts`, `.mts`,
@@ -1045,13 +1067,34 @@ network and reads their stream URLs, so a client saves a camera as an
                 "name": "AXIS P1375", "hardware": "P1375",
                 "address": "192.0.2.10",
                 "service": "http://192.0.2.10/onvif/device_service",
-                "input": "north-gate"}]}
+                "input": "north-gate", "inputs": ["north-gate"]}]}
   ```
 
   - `name` and `hardware` come from the device's scopes and may be `null`.
     `uuid` is the device's endpoint reference without `urn:uuid:`.
     `service` is the device service URL at the address that answered.
-    `input` is the saved input whose `onvif.uuid` is the same, or `null`.
+    `input` is the saved input that is this device, or `null`, and
+    `inputs` lists every saved input that is (capability
+    `onvif-host-match`; before it, only `input`, by UUID alone). A saved
+    input is this device when:
+    1. its `onvif.uuid` is the device's `uuid`, in any case and with or
+       without `urn:uuid:`; such inputs come first, in the file's order;
+    2. otherwise, the host of its `url` or of its `onvif.service` is the
+       device's `address`, for a camera saved by typing its address. These
+       follow in the file's order, so with several inputs on one host,
+       `input` is the first. An input whose `onvif.uuid` names another
+       device is not matched by host.
+
+    When several devices of one scan answer from the same address, as the
+    channels of a recorder can, a match by host cannot say which device an
+    input is: it is listed in each device's `inputs`, and `input` names only
+    a UUID match. With several inputs of one UUID, `input` is the first in
+    the file (it was the last before `onvif-host-match`).
+
+    Hosts are compared as written, without a DNS lookup: an IP address
+    matches the same address in any notation (an IPv4-mapped IPv6 address
+    included), a host name the same name in any case, and a camera saved by
+    name is not matched by its IP address.
   - Answers from devices that are not ONVIF cameras, such as a Windows PC's
     own WS-Discovery service, are left out.
   - The probe is sent three times, as SOAP over UDP 1.1 repeats a multicast
@@ -1479,6 +1522,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `shared-pipeline` | One ffmpeg per sensor outside a clock: one read, one decode and one upstream session shared by the sensor's streams, which start and restart together |
 | `sync-transcode` | Transcoded renditions and effects on synchronized sensors |
 | `assets` | Media roots, file listing and asset probe |
+| `asset-depth` | A listing of a directory and its subdirectories to a given depth (`GET /assets?depth=`) ([Assets](#assets)) |
 | `asset-roots` | Media roots set through the API (`PUT /assets/roots`) |
 | `ingest-feeds` | The simulator ingest and its feeds (`/ingest`), and the `ingest` event ([Simulator ingest](#simulator-ingest)) |
 | `network-inputs` | Saved inputs (`/inputs`), `input://` sources and the `input` event ([Saved inputs](#saved-inputs)) |
@@ -1486,6 +1530,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `input-previews` | A thumbnail and a short clip of an input, a media file or an ingest feed ([Thumbnails and previews](#thumbnails-and-previews)) |
 | `camera-previews` | A thumbnail and a short clip of what a camera's stream publishes, read as its clients receive it ([Thumbnails and previews](#thumbnails-and-previews)) |
 | `onvif-discovery` | Finding ONVIF cameras and reading their stream URLs (`/inputs/scan`, `/inputs/describe`) ([ONVIF discovery](#onvif-discovery)) |
+| `onvif-host-match` | A scan names the saved inputs at a device's address, not only those with its UUID, in `input` and `inputs` ([ONVIF discovery](#onvif-discovery)) |
 | `encoders` | Encoder detection (`GET /encoders`), `encoder: auto`, and the encoders in the doctor, plans and stream state ([Encoders](#encoders)) |
 | `media-paths` | The media path of each stream in plans (`media_paths`) ([Media paths](#media-paths)) |
 | `config-plan`, `diagnostics`, `sse` | As v1 |
@@ -1498,8 +1543,8 @@ Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `encoders`, `file-inputs`, `input-previews`
-and `camera-previews` in 0.11.0, and `media-paths` in the release after
-0.11.0.
+and `camera-previews` in 0.11.0, and `media-paths`, `asset-depth` and
+`onvif-host-match` in the release after 0.11.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

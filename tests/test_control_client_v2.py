@@ -287,6 +287,21 @@ def test_client_lists_assets_and_replaces_the_media_roots(engine: Engine, tmp_pa
     assert client.assets() == {"roots": [{"root": "clips", "available": True, "readable": True}]}
     listed = client.assets("clips")
     assert [(e["name"], e["source"]) for e in listed["entries"]] == [("lane.mp4", "clips/lane.mp4")]
+    (tmp_path / "clips" / "north").mkdir()
+    (tmp_path / "clips" / "north" / "dawn.mp4").touch()
+    client.require("asset-depth")
+    assert [e["path"] for e in client.assets("clips")["entries"]] == ["lane.mp4", "north"]
+    for bad in (True, -1, 100):
+        with pytest.raises(ValueError):
+            client.assets("clips", depth=bad)
+    with pytest.raises(ValueError):
+        client.assets(depth="all")
+    for depth in (1, "all"):
+        assert [e["path"] for e in client.assets("clips", depth=depth)["entries"]] == [
+            "lane.mp4",
+            "north",
+            "north/dawn.mp4",
+        ]
     with pytest.raises(ControlClientError) as failure:
         client.put_asset_roots(["clips", "clips/"])
     assert (failure.value.status, failure.value.code) == (422, "validation_failed")
@@ -962,7 +977,9 @@ def test_client_and_cli_find_describe_and_save_an_onvif_camera(
         client.require("onvif-discovery")
         found = discovery.Found("cam-1", "AXIS P1375", "P1375", "127.0.0.1", camera.service)
         monkeypatch.setattr(discovery, "scan", lambda timeout, address: [found])
-        assert client.scan_inputs(address="127.0.0.1") == [{**found.as_dict(), "input": None}]
+        assert client.scan_inputs(address="127.0.0.1") == [
+            {**found.as_dict(), "input": None, "inputs": []}
+        ]
         scanned = engine.cli("inputs", "scan")
         assert scanned.exit_code == 0 and "AXIS P1375" in scanned.output, scanned.output
         assert json.loads(engine.cli("inputs", "scan", "--json").output)["devices"][0]["uuid"] == (

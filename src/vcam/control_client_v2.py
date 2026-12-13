@@ -417,10 +417,24 @@ class ControlClientV2:
 
     # -- assets ---------------------------------------------------------------------
 
-    def assets(self, root: str | None = None, path: str = "") -> dict[str, Any]:
-        """The media roots, or with ``root`` the entries of one directory under it."""
-        listing = "assets" if root is None else f"assets?{urlencode({'root': root, 'path': path})}"
-        return _object(self.http.request("GET", listing), "assets")
+    def assets(
+        self, root: str | None = None, path: str = "", *, depth: int | Literal["all"] = 0
+    ) -> dict[str, Any]:
+        """The media roots, or with ``root`` the entries of one directory under it.
+
+        ``depth`` also lists that many levels below it, or ``"all"`` of them
+        (capability ``asset-depth``).
+        """
+        if isinstance(depth, bool) or (depth != "all" and not 0 <= depth <= 99):
+            raise ValueError("depth is a number from 0 to 99, or 'all'")
+        if root is None:
+            if depth != 0:
+                raise ValueError("depth lists below a directory: give its root")
+            return _object(self.http.request("GET", "assets"), "assets")
+        query: dict[str, str] = {"root": root, "path": path}
+        if depth != 0:
+            query["depth"] = str(depth)
+        return _object(self.http.request("GET", f"assets?{urlencode(query)}"), "assets")
 
     def put_asset_roots(
         self,
@@ -617,8 +631,10 @@ class ControlClientV2:
         """ONVIF devices that answer a probe (capability ``onvif-discovery``).
 
         On the engine's network, or at one ``address``. Each device has
-        ``uuid``, ``name``, ``hardware``, ``address``, ``service`` and the
-        saved ``input`` with the same UUID, if any.
+        ``uuid``, ``name``, ``hardware``, ``address``, ``service``, the
+        saved ``input`` that is this device, if any, and ``inputs``, every
+        saved input that is (capability ``onvif-host-match``: by UUID, then by
+        host).
         """
         body: dict[str, Any] = {"timeout": timeout}
         if address is not None:
