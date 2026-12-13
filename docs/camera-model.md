@@ -663,8 +663,8 @@ roots, `GET /assets` returns an empty list.
   that directory's subdirectories, in one answer (capability `asset-depth`).
   `depth` is the number of levels below `path` to list as well: `0` (the
   default) is the directory alone, `1` adds the contents of its
-  subdirectories, and `all` lists the whole tree. Any other value is
-  `422 invalid_request`.
+  subdirectories, and `all` lists the whole tree. Any other value, or a
+  `depth` without `root`, is `422 invalid_request`.
   - Entries have the same fields as above, with `path` relative to the root,
     so `site-a/north/dawn.mov` says which subdirectory a file is in. Every
     directory is an entry, also one whose contents are below the depth asked.

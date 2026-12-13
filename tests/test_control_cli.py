@@ -160,3 +160,13 @@ def test_diagnostics_remain_local_unless_targeted(workspace, monkeypatch, h264_i
     remote_doctor = runner.invoke(cli.app, ["doctor", "--json"])
     assert remote_probe.exit_code == 0 and json.loads(remote_probe.stdout)["codec"] == "hevc"
     assert remote_doctor.exit_code == 1 and not json.loads(remote_doctor.stdout)["ok"]
+
+
+def test_the_scan_table_shows_every_saved_input_a_device_may_be() -> None:
+    from vcam.control_cli import _saved_as
+
+    assert _saved_as({"input": None, "inputs": []}) == ""
+    assert _saved_as({"input": "door"}) == "door"  # An engine without onvif-host-match.
+    assert _saved_as({"input": "door", "inputs": ["door"]}) == "door"
+    assert _saved_as({"input": "door", "inputs": ["door", "door-sub"]}) == "door (also door-sub)"
+    assert _saved_as({"input": None, "inputs": ["recorder"]}) == "(at this address: recorder)"

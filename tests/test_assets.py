@@ -559,6 +559,8 @@ def test_api_lists_and_probes_assets(
             422,
             "invalid_asset_path",
         )
+        assert error(client.get("assets", params={"depth": "all"})) == (422, "invalid_request")
+        assert client.get("assets", params={"depth": "0"}).status_code == 200
         for depth in ("-1", "deep", "100", "1.5", ""):
             bad = client.get("assets", params={"root": "media", "depth": depth})
             assert error(bad) == (422, "invalid_request"), depth
