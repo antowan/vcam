@@ -679,9 +679,11 @@ do itself.
   takes as long as it lasts, a few seconds, plus the time the source needs
   to answer. Results are kept in memory and are made again after a
   restart.
-- **Asset listings stay per directory**, at most 1000 entries each. A
-  client that shows a whole library walks the folders itself and sets its
-  own bounds; beyond them a path is typed.
+- **Asset listings are bounded**: at most 1000 entries in one answer,
+  whatever its `depth`, and a deep listing stops after reading 50,000
+  names in subdirectories. Both set `truncated`. A client that shows a
+  larger library lists its folders one by one; beyond that a path is
+  typed. Links to folders are listed but not walked.
 
 ## Testing
 

@@ -420,7 +420,9 @@ The scan sends a probe only when asked, on the engine's own network
 segment: in a Docker bridge network it finds nothing, so use
 `--network host` on Linux or `--address`. `--save` keeps the largest
 profile as the input's URL and the others as renditions named after their
-profiles. See [ONVIF discovery](camera-model.md#onvif-discovery).
+profiles. The scan's "saved as" column names the saved input each device
+is, with any other input saved at its address in parentheses. See
+[ONVIF discovery](camera-model.md#onvif-discovery).
 
 ### Device cameras
 

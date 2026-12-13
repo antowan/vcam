@@ -301,10 +301,11 @@ def _items(
             continue
         try:
             item = _entry(found.root, parent / entry.name, real)
+            link = entry.is_symlink()
         except OSError:
             continue  # Removed or made unreadable while listing.
         if item is not None:
-            yield item, real, entry.is_symlink()
+            yield item, real, link
 
 
 def list_directory(

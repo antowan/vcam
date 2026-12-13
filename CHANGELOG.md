@@ -42,7 +42,9 @@ name a camera saved by its address as `input`.
   answer. Paths stay relative to the root, the 1000-entry cap and
   `truncated` apply to the whole answer, and hidden entries and links out
   of the root stay out at every level; links to folders are listed but not
-  walked. Python client `assets(depth=…)`.
+  walked. A deep listing also stops, with `truncated`, after reading 50,000
+  names in subdirectories. `depth` without `root` is refused. Python
+  client `assets(depth=…)`.
 - **A scan names inputs saved by address** (capability `onvif-host-match`).
   `POST /inputs/scan` reports as `input` a saved input whose URL or ONVIF
   service is at the device's address when none has its UUID, so a camera
@@ -51,6 +53,8 @@ name a camera saved by its address as `input`.
   any case and with or without `urn:uuid:`. When several devices answer
   from one address, a host match is listed in `inputs` only. With several
   inputs of one UUID, `input` is now the first in the file, not the last.
+  `vcam inputs scan` shows the other inputs saved at a device's address
+  beside the one it names.
 
 ## [0.11.0] - 2026-12-13
 

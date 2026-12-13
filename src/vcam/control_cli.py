@@ -1883,9 +1883,20 @@ def print_devices(devices: list[dict[str, Any]]) -> None:
             _cell(device.get("hardware")),
             _cell(device.get("address")),
             _cell(device.get("service")),
-            _cell(device.get("input")),
+            _cell(_saved_as(device)),
         )
     console.print(table)
+
+
+def _saved_as(device: dict[str, Any]) -> str:
+    """The saved input a scanned device is, and the others that may be it."""
+    named = device.get("input")
+    others = [i for i in device.get("inputs") or [] if i != named]
+    if not others:
+        return named or ""
+    if named:
+        return f"{named} (also {', '.join(others)})"
+    return f"(at this address: {', '.join(others)})"
 
 
 def print_description(found: dict[str, Any]) -> None:

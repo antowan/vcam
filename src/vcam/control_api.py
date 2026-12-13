@@ -1107,6 +1107,10 @@ def _v2_router(controller: Controller) -> APIRouter:
         ),
     ) -> dict[str, Any]:
         if root is None:
+            if depth != "0":
+                raise ControlError(
+                    422, "invalid_request", "depth lists below a directory: give root"
+                )
             return assets.list_roots(media_roots())
         levels = None if depth == "all" else int(depth)
         try:
