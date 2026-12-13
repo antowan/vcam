@@ -27,6 +27,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-13
+
+Two additions to the v2 control API for clients that add inputs by scanning,
+each behind a capability of its own. Nothing changes for a client that does
+not use them, except that a scan answer has a new `inputs` field and can now
+name a camera saved by its address as `input`.
+
 ### Added
 
 - **Listings to a depth** (capability `asset-depth`). `GET /assets` takes
@@ -774,7 +781,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.11.0...HEAD
+[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.12.0...HEAD
+[0.12.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.8.0...v0.9.0
