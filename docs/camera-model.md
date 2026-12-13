@@ -1537,14 +1537,15 @@ feature whose capability is missing; they do not probe for `404`.
 | `replay-scenes` | Capture replays as scene members, on one shared timeline |
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
-| `network-faults`, `recordings`, `device-cameras`, `destinations`, `metrics` | Reserved for later phases |
+| `device-cameras` | Cameras of the engine's host as sensor sources (`device://`, `/devices`), listed only when the engine's ffmpeg can open them ([Device cameras](device-cameras.md)) |
+| `network-faults`, `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
-`onvif-discovery` in 0.10.0, `encoders`, `file-inputs`, `input-previews`
-and `camera-previews` in 0.11.0, and `media-paths`, `asset-depth` and
-`onvif-host-match` in the release after 0.11.0.
+`onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
+`input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
+`asset-depth` and `onvif-host-match` in 0.12.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.
