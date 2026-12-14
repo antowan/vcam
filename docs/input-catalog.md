@@ -754,7 +754,7 @@ Downloads or an external volume (#114).
 - **Scanning in the background** to keep the list fresh. It sends traffic
   nobody asked for on a network the engine may only be a guest on.
   Rejected.
-- **Sharing code with ONVIF device emulation.** A separate plan for ONVIF
-  device emulation makes vcam answer as an ONVIF device,
+- **Sharing code with ONVIF device emulation.**
+  [ONVIF device emulation](proposals/onvif-identity.md) makes vcam answer as an ONVIF device,
   through a separate sidecar. It serves the calls this proposal makes, so
   it is a good test peer once it exists, but the two share no code.
