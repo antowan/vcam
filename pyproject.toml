@@ -22,8 +22,8 @@ prototype = ["av>=18.1.1,<19", "numpy>=1.26"]
 # Opt-in shared-clock H.264 publishers; independent cameras do not import PyAV.
 sync = ["av>=18.1.1,<19"]
 control = [
-    "fastapi>=0.162.5",
-    "uvicorn>=0.54.0",
+    "fastapi>=0.168.0",
+    "uvicorn>=0.56.0",
 ]
 
 [project.scripts]
@@ -33,10 +33,10 @@ vcam = "vcam.cli:main"
 dev = [
     "pytest>=9.2.0",
     "scapy>=2.8.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.7",
     "mypy>=2.4.1",
     "types-pyyaml>=6.0.12.20261122",
-    "httpx2>=2.18.0",
+    "httpx2>=2.18.1",
 ]
 
 [tool.ruff]
