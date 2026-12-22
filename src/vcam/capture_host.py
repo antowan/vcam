@@ -141,7 +141,8 @@ class CaptureHost:
     def copy_report(self, name: str) -> dict[str, Any]:
         """The observed state of copy ``name``: its readers and what its faults did to each."""
         copy = self.copies.get(name)
-        if copy is None:
+        if copy is None or (copy.program is not None and copy.program not in self.programs):
+            # Not declared, or its capture program is stopped: so is the copy.
             return {"state": "stopped"}
         status = self.status(copy.program or name)
         if status is None:

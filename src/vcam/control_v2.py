@@ -33,6 +33,7 @@ from .model_v2 import (
     StackV2,
     StreamSpec,
     migrate_v1,
+    network_copies,
 )
 from .models import CameraSpec, CameraStack, SimulationSpec, StreamMode, VideoSettings
 from .reconcile import CameraKey, ChangePlan, Rejection, capture_memory
@@ -1056,23 +1057,26 @@ def impact(
     }
 
 
+def _copies_by_stream(stack: StackV2, camera: CameraV2) -> list[tuple[StreamSpec, Any]]:
+    streams = [stream for stream in camera.streams if stream.network is not None]
+    return list(zip(streams, network_copies(stack, camera), strict=True))
+
+
 def network_effects(before: StackV2, after: StackV2) -> list[dict[str, Any]]:
     """What happens to each stream's faulted copy: ``add``, ``update`` or ``remove``.
 
     Each applies in place: the stream itself never restarts for it, and the
-    readers of a copy whose faults change stay connected.
+    readers of a copy whose faults change stay connected. A copy is compared
+    as the engine serves it, so a new camera port or credentials, which the
+    copy reads its stream with, is an ``update`` too.
     """
 
-    def copies(stack: StackV2) -> dict[tuple[str, str], tuple[str, Any]]:
+    def copies(stack: StackV2) -> dict[tuple[str, str], Any]:
         return {
-            (camera.id, stream.name): (
-                stack.network_path(camera, stream),
-                stream.network.model_dump(mode="json"),
-            )
+            (camera.id, stream.name): copy.model_dump(mode="json")
             for camera in stack.cameras
             if camera.enabled
-            for stream in camera.streams
-            if stream.network is not None
+            for stream, copy in _copies_by_stream(stack, camera)
         }
 
     old, new = copies(before), copies(after)

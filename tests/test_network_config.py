@@ -504,3 +504,26 @@ def test_vcam_list_shows_each_copy(capsys: pytest.CaptureFixture[str]) -> None:
     control_cli.print_network_copies(rows)
     out = "".join(capsys.readouterr().out.split())  # the table folds long cells
     assert "Networkcopies" in out and "rtsp://h:8600" in out and "│90│10│" in out
+
+
+def test_a_relay_reads_where_mediamtx_listens() -> None:
+    doc = stack(file_camera({}), server={"host": "192.168.1.10"})
+    assert to_v1(doc).network_copies[0].upstream == "rtsp://192.168.1.10:8554/gate/main"
+
+
+def test_a_new_camera_port_or_credentials_updates_its_copy() -> None:
+    """The relay reads its stream with them, so the plan names the copy."""
+    before = stack(file_camera({"loss": 1}))
+    for after in (
+        stack(file_camera({"loss": 1}, port=8555)),
+        stack(file_camera({"loss": 1}, auth={"username": "u", "password": "p"})),
+    ):
+        plan = plan_changes(to_v1(before), to_v1(after))
+        footprint = impact(before, after, plan, ports=(8554, 8554))
+        assert footprint["network"] == [{"camera": "gate", "stream": "main", "effect": "update"}]
+
+
+def test_the_copy_of_a_stopped_capture_program_is_stopped(tmp_path: Path) -> None:
+    host = _host(tmp_path)
+    host.copies = {"lobby/main@network": NetworkCopy(route={"path": "x"}, program="lobby/cam")}
+    assert host.copy_report("lobby/main@network") == {"state": "stopped"}

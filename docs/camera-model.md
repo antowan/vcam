@@ -558,7 +558,10 @@ streams:
   `rtsp://host:8600/gate/main` beside `rtsp://host:8554/gate/main`. An exact
   stream, already on that port, has its copy at `<path>-net`. `path` sets
   another; a path already served there is refused.
-- A copy is read with the camera's credentials, as the stream is.
+- A copy is read with the camera's credentials, as the stream is. A copy of
+  a MediaMTX stream reads it with them too, so a new camera `port` or `auth`
+  reconnects the copy's readers, as new credentials do for the stream's; a
+  plan lists it as an `update`.
 - `PATCH /cameras/{id}` with new fault values applies them to the copy's
   connected readers, without reconnecting them.
 - `outage: stall` keeps every connection open and sends nothing, RTSP replies
