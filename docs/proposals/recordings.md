@@ -24,9 +24,9 @@ Out of scope for 5b:
 
 ## How it works
 
-MediaMTX v1.22.1, the version vcam downloads, already records and plays back.
-vcam turns it on per path and manages the disk. A probe against that binary
-showed that:
+MediaMTX, the server vcam downloads, already records and plays back. vcam turns
+it on per path and manages the disk. A probe against its v1.22.1 binary showed
+that:
 
 - `record: true` on a path writes fragmented MP4 segments
   (`recordFormat: fmp4`) with no re-encoding, so recording costs disk, not CPU.
