@@ -20,6 +20,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 from . import sdp
 from .netfaults import OutageMode
@@ -105,6 +106,9 @@ class RelayFeed:
         linger: float = LINGER,
         timeout: float = 3.0,
     ) -> None:
+        parts = urlsplit(upstream.url)
+        if parts.scheme != "rtsp" or not parts.hostname:
+            raise ValueError(f"relay {name}: not an rtsp:// URL: {upstream.url!r}")
         self.upstream = upstream
         self.name = name
         self.linger = linger
@@ -201,14 +205,28 @@ class RelayFeed:
         self._lock.notify_all()
 
     def _needed(self) -> bool:
+        """Called with the lock held."""
+        return not self._closed and (
+            bool(self._subscribers) or time.monotonic() < self._wanted_until
+        )
+
+    def _carry_on(self) -> bool:
+        """Whether to keep reading; if not, the thread is gone as far as :meth:`_want` sees.
+
+        Decided under the lock that :meth:`_want` takes, so a reader that comes
+        as the last one's linger runs out either keeps this thread or starts a
+        new one, never waits on a thread on its way out.
+        """
         with self._lock:
-            return not self._closed and (
-                bool(self._subscribers) or time.monotonic() < self._wanted_until
-            )
+            if self._needed():
+                return True
+            if self._thread is threading.current_thread():
+                self._thread = None
+            return False
 
     def _run(self) -> None:
         delay = RETRY_DELAYS[0]
-        while self._needed():
+        while self._carry_on():
             client = RtspClient(
                 self.upstream.url,
                 self.upstream.username,
@@ -238,9 +256,6 @@ class RelayFeed:
             finally:
                 client.close()
                 self._end_session()
-        with self._lock:
-            if self._thread is threading.current_thread():
-                self._thread = None
 
     def _read(self, client: RtspClient, session: Session) -> None:
         """Hand every upstream packet to the readers until nobody needs it any more."""
@@ -264,7 +279,9 @@ class RelayFeed:
                 keepalive = now + KEEPALIVE_INTERVAL
             if now - checked >= 0.5:
                 checked = now
-                if not self._needed():
+                with self._lock:
+                    needed = self._needed()
+                if not needed:
                     logger.info("relay %s: no reader left, closing the upstream", self.name)
                     return
 

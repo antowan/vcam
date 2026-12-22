@@ -247,6 +247,18 @@ def test_the_upstream_is_read_only_while_the_copy_has_readers(relay, upstream) -
     client.close()
     second.close()
     assert wait_for(lambda: upstream.readers("gate/cam") == 0)
+    assert wait_for(lambda: program.feed.state["upstream"] == "idle")
+    again = play_tcp(relay)  # a reader after the upstream closed opens it again
+    try:
+        assert again.interleaved(10)
+    finally:
+        again.close()
+    assert program.feed.sessions == 2
+
+
+def test_a_relay_needs_an_rtsp_url() -> None:
+    with pytest.raises(ValueError, match="rtsp://"):
+        RelayFeed(Upstream("http://127.0.0.1/gate/main"))
 
 
 def test_a_copy_whose_upstream_has_no_stream_answers_404(relay, upstream, monkeypatch) -> None:
