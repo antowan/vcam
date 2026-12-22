@@ -29,6 +29,19 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Network faults on a version 2 stream (`network`).** A stream with a
+  `network` block gets a faulted copy on the engine's own RTSP port
+  (`captures.port`): loss with bursts, delay and jitter, reordering,
+  duplicates, a bandwidth cap with its queue, and timed outages (`stall`,
+  `reset`), each reader with its own. The stream itself is untouched: adding,
+  changing or removing the block restarts nothing, and a `PATCH` of fault
+  values reaches the copy's connected readers without reconnecting them.
+  Capability `network-faults`; `GET /urls` lists each copy with `kind:
+  network`, `vcam list` shows them, and a stream's state reports the copy's
+  readers and, per reader, the packets sent, dropped, duplicated and
+  reordered, the queue and the outage. A version 1 file that sets `network`
+  is refused (#162).
+
 - **`captures.udp_ports`: a fixed UDP range for the engine's RTSP port.** A
   reader of a capture camera's exact stream that asks for UDP now gets its
   packets from a port of `captures.udp_ports`, `8700-8799` by default, instead

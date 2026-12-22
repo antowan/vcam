@@ -308,6 +308,7 @@ What each path supports:
 | Live and device sources | Yes | No: only recorded footage has a timeline | No |
 | One read per sensor (`shared-pipeline`) | Yes | Each stream is a member of the clock | One program per sensor |
 | Camera `auth` | Yes | Yes | Yes, per path |
+| Network faults (`network`) | Yes: a relay on the capture port reads the stream from MediaMTX and faults each reader's copy | Yes, as `ffmpeg` | Yes, in-process: the capture program serves the copy at `<path>-net` |
 
 A setting the stream's path cannot use is refused when the configuration is
 validated, with `422 validation_failed` on `/api/v2` and the same message from
@@ -458,6 +459,7 @@ replays:
 | `video` | none | v1 video settings: codec, encoder, resolution, fps, bitrate, gop, preset; `encoder: auto` picks a hardware encoder (capability `encoders`; see [Encoders](#encoders)) |
 | `audio` | `false` | Publish the audio track; not on a clock |
 | `transport` | `tcp` | Transport from the publisher to the media server |
+| `network` | none | A faulted copy of the stream on the engine's own RTSP port, beside it (capability `network-faults`; see [Network faults](#network-faults)) |
 
 ### Scene
 
@@ -521,6 +523,56 @@ in place and the camera's streams keep publishing. Readers connected to a
 camera whose credentials are set or changed are disconnected and must
 reconnect with the new ones; removing `auth` disconnects nobody.
 
+## Network faults
+
+Capability `network-faults`. A stream with a `network` block gets a faulted
+copy: the same stream, served by the engine's own RTSP port (`captures.port`,
+8600), whose readers each get their packets through their own faults, as over
+a bad link. The stream itself is untouched: adding, changing or removing the
+block never restarts it, never moves its URL and never disconnects its
+readers.
+
+```yaml
+streams:
+  - name: main
+    sensor: cam
+    network:
+      loss: 2            # % of RTP packets dropped, 0-100
+      loss_burst: 3      # mean length of a run of lost packets; 1 = independent losses
+      delay_ms: 80       # added one-way delay, up to 10000
+      jitter_ms: 30      # random spread on the delay, up to delay_ms
+      reorder: 1         # % of packets sent late, held behind reorder_gap packets
+      reorder_gap: 3
+      duplicate: 0.5     # % of packets sent twice
+      rate: 2M           # bandwidth cap in bit/s, as video.bitrate is written
+      queue_ms: 300      # queue behind the cap, up to 10000
+      outage: {mode: stall, interval: 60, duration: 5}   # stall | reset
+      seed: 42           # same seed, same faults for the same packets
+      path: gate/faulty  # where the copy is served on the capture port
+```
+
+- Every field is optional, and a value out of range is refused with
+  `422 validation_failed`. `network: {}` serves a copy with no fault yet, so
+  faults can be turned on later without a new URL.
+- The copy is served at the stream's own path on the capture port, for example
+  `rtsp://host:8600/gate/main` beside `rtsp://host:8554/gate/main`. An exact
+  stream, already on that port, has its copy at `<path>-net`. `path` sets
+  another; a path already served there is refused.
+- A copy is read with the camera's credentials, as the stream is.
+- `PATCH /cameras/{id}` with new fault values applies them to the copy's
+  connected readers, without reconnecting them.
+- `outage: stall` keeps every connection open and sends nothing, RTSP replies
+  included; `reset` resets every connection and refuses new ones for
+  `duration` seconds, every `interval` seconds of healthy link.
+- RTCP takes the delay but is never lost, reordered or capped.
+- A version 1 file that sets `network` is refused: migrate it with
+  `vcam config migrate`.
+
+`GET /urls` lists each copy as a row of its own, `{"camera", "stream", "kind":
+"network", "url"}`, after the stream's row; `vcam list` shows them in a
+"Network copies" table. The stream's `state` carries the copy's observed state
+in `network` (see [Resources](#resources)).
+
 ## Control API v2
 
 Paths are relative to `/api/v2`. Authentication, `ETag` / `If-Match` revisions
@@ -546,7 +598,7 @@ engine without the field serves v1 only.
 | `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
 | `POST /scenes/{id}/actions` | Start, stop or restart every member together (capability `scene-actions`) |
 | `GET /replays`, `GET /replays/{id}` | Read-only; change replays with a configuration plan |
-| `GET /urls` | `[{camera, stream, kind, url}]` and `[{replay, kind, url}]`, without credentials |
+| `GET /urls` | `[{camera, stream, kind, url}]` and `[{replay, kind, url}]`, without credentials; `kind` is `camera`, `network` for a stream's [faulted copy](#network-faults), or `replay` |
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
 | `GET /operations/{id}`, `/logs`, `/events` | As v1 |
 | `POST /diagnostics/doctor`, `/diagnostics/probe` | Probe accepts `{"source":…}` or `{"camera":id,"sensor":id}`; the doctor tests the encoders again (capability `encoders`) |
@@ -1275,6 +1327,7 @@ from `GET /scenes/{id}` when asking for confirmation.
   "scenes": [{"id": "entrance", "effect": "reform"}],
   "servers": [{"port": 8554, "effect": "none"}, {"port": 8555, "effect": "none"}],
   "replays": [{"id": "porch", "effect": "restart", "reason": "scene entrance re-forms"}],
+  "network": [{"camera": "lobby", "stream": "main", "effect": "add"}],
   "restart_required": [],
   "media_paths": [
     {"camera": "gate", "stream": "main", "media_path": "clock"},
@@ -1299,6 +1352,11 @@ re-forms` or `scene entrance dissolves`. A replay that joins or leaves a
 running scene restarts alone and has no `reason`. Engines up to 0.10.0 give no
 replay a `reason`: one that restarts with its scene is `none` or `restart`, and
 does not make the plan disruptive.
+
+With capability `network-faults`, `network` lists each stream whose
+[faulted copy](#network-faults) the change adds, updates or removes. None of
+these restarts anything: the camera's effect is `update`, and the plan is not
+disruptive for it.
 
 With capability `media-paths`, `media_paths` lists every stream of the enabled
 cameras of the configuration the plan would serve, in file order, with the
@@ -1351,14 +1409,21 @@ keep.
   "streams": [
     {"name": "main", "sensor": "visible", "path": "gate/main", "source": null,
      "port": 8554, "exact": false, "mode": "auto", "video": null,
-     "audio": false, "transport": "tcp"}
+     "audio": false, "transport": "tcp", "network": {"loss": 2}}
   ],
   "state": {
     "status": "running",
     "streams": [
       {"name": "main", "status": "running", "effective_mode": "copy",
        "encoder": null, "url": "rtsp://host:8554/gate/main", "generation": 3,
-       "restarts": 0, "last_error": null, "reason": null}
+       "restarts": 0, "last_error": null, "reason": null,
+       "network": {"status": "running", "url": "rtsp://host:8600/gate/main",
+                   "readers": 1, "upstream": "reading", "last_error": null,
+                   "connections": [
+                     {"peer": "10.0.0.9:51234", "sent": 4890, "dropped": 102,
+                      "lost": 102, "queue_drops": 0, "outage_drops": 0,
+                      "duplicated": 0, "reordered": 0, "queued": 0, "outage": "up"}
+                   ]}}
     ]
   }
 }
@@ -1376,6 +1441,15 @@ source: `device_unavailable` for a [device camera](device-cameras.md) whose
 device is not attached, refused access or delivered no frame in time, with
 ffmpeg's last lines in `last_error`; otherwise `null`. A device sensor also
 carries a read-only `device: {name, present}`.
+
+A stream's `network` is its [faulted copy](#network-faults) (`null` without
+one): `status` as for a stream, its `url`, the copy's `readers` (which the
+stream's own count leaves out), and per reader, in `connections`, the packets
+`sent` and `dropped` (`lost` to `loss`, `queue_drops` behind `rate`,
+`outage_drops` during an outage), `duplicated` and `reordered`, the `queued`
+depth, and its `outage`: `up`, `stalled` or `reset`. A copy of a MediaMTX
+stream reads it only while it has readers: `upstream` is `reading`,
+`connecting` or `idle` (`null` for a copy of an exact stream).
 
 Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
 `waiting-for-source`, `failed` or `unknown`. Only a `running` stream can be
@@ -1543,14 +1617,15 @@ feature whose capability is missing; they do not probe for `404`.
 | `camera-credentials` | Per-camera `auth`, changed without restarting streams |
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
 | `device-cameras` | Cameras of the engine's host as sensor sources (`device://`, `/devices`), listed only when the engine's ffmpeg can open them ([Device cameras](device-cameras.md)) |
-| `network-faults`, `recordings`, `destinations`, `metrics` | Reserved for later phases |
+| `network-faults` | A faulted copy of a stream on the engine's own RTSP port (`network`), its `kind: network` URL and its observed state ([Network faults](#network-faults)) |
+| `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
-`asset-depth` and `onvif-host-match` in 0.12.0.
+`asset-depth` and `onvif-host-match` in 0.12.0, and `network-faults` in 0.13.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

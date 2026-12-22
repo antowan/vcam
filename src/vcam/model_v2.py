@@ -212,7 +212,7 @@ class StreamNetwork(NetworkFaults):
 
     The copy is served by the engine's own RTSP port (``captures.port``),
     beside the stream, which stays untouched. ``network: {}`` serves a copy
-    with no fault yet. See docs/network-faults.md.
+    with no fault yet (docs/camera-model.md, "Network faults").
     """
 
     path: str | None = Field(
