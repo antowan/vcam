@@ -155,6 +155,7 @@ class FaultStage(Generic[T]):
     _order: itertools.count[int] = field(default_factory=itertools.count, init=False, repr=False)
     _held: list[_Held[T]] = field(default_factory=list, init=False, repr=False)
     _in_burst: bool = field(default=False, init=False, repr=False)
+    _last_arrival: float = field(default=float("-inf"), init=False, repr=False)
     _last_due: float = field(default=float("-inf"), init=False, repr=False)
     _link_free: float = field(default=float("-inf"), init=False, repr=False)
 
@@ -176,7 +177,7 @@ class FaultStage(Generic[T]):
         """
         self.counters.received += 1
         if not faulted:
-            self._queue(item, now, now)
+            heapq.heappush(self._due, (now, next(self._order), item))
             return
         released = self._release_held()
         if self._lose():
@@ -243,6 +244,8 @@ class FaultStage(Generic[T]):
         if loss <= 0:
             self._in_burst = False
             return False
+        if loss >= 1:
+            return True
         burst = self.faults.loss_burst
         if burst <= 1:
             return self.rng.random() < loss
@@ -250,7 +253,7 @@ class FaultStage(Generic[T]):
         if self._in_burst:
             self._in_burst = self.rng.random() >= leave
         else:
-            enter = 1.0 if loss >= 1 else min(1.0, loss * leave / (1 - loss))
+            enter = min(1.0, loss * leave / (1 - loss))
             self._in_burst = self.rng.random() < enter
         return self._in_burst
 
@@ -272,7 +275,8 @@ class FaultStage(Generic[T]):
             due += self.rng.uniform(-faults.jitter_ms, faults.jitter_ms) / 1000
         # Jitter spreads arrival times but keeps packets in order: only
         # `reorder` sends one out of turn, as the docs promise.
-        due = max(due, self._last_due, now)
+        due = max(due, self._last_arrival, now)
+        self._last_arrival = due
         if faults.rate is not None:
             start = max(due, self._link_free)
             if start - due > faults.queue_ms / 1000:
@@ -282,10 +286,10 @@ class FaultStage(Generic[T]):
                 return
             due = start + size * 8 / faults.rate
             self._link_free = due
-        self._queue(item, now, due)
+        # Still in order when the values change under queued packets.
+        self._queue(item, max(due, self._last_due))
 
-    def _queue(self, item: T, now: float, due: float) -> None:
-        due = max(due, now)
+    def _queue(self, item: T, due: float) -> None:
         self._last_due = max(self._last_due, due)
         heapq.heappush(self._due, (due, next(self._order), item))
 
