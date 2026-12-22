@@ -20,14 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import devices, encoders
-from .capture_host import (
-    CaptureHost,
-    CaptureProgram,
-    NetworkCopy,
-    copy_route,
-    program_routes,
-    relay_program,
-)
+from .capture_host import CaptureHost, CaptureProgram, program_routes, served_copies
 from .errors import SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
@@ -456,18 +449,9 @@ class Supervisor:
         file: a copy added, changed or removed restarts nothing, its stream
         included, and the readers of a copy whose faults change stay connected.
         """
-        wanted: dict[int, dict[str, NetworkCopy]] = {}
+        wanted = served_copies(stack) if stack is not None else {}
         for copy in stack.enabled_copies if stack is not None else []:
-            auth = stack.copy_auth(copy) if stack is not None else None
-            route = copy_route(copy, auth)
-            if copy.program is not None:
-                entry = NetworkCopy(route=route, program=copy.program)
-            else:
-                # The relay reads the stream as its readers would, on loopback.
-                entry = NetworkCopy(route=route, relay=relay_program(copy, auth, auth))
-            wanted.setdefault(copy.port, {})[copy.name] = entry
-            if stack is not None:
-                self._capture_host(copy.port, copy.host or stack.server.host, copy.udp_ports)
+            self._capture_host(copy.port, copy.host or self.stack.server.host, copy.udp_ports)
         for port, host in self.capture_hosts.items():
             host.set_copies(wanted.get(port, {}))
 

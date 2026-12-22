@@ -38,6 +38,7 @@ from .control_cli_plan import print_plan
 from .control_client import ControlClient, ControlClientError
 from .control_client_v2 import Action, ControlClientV2, served_versions
 from .errors import SupervisorError
+from .network_table import network_rows, network_table
 from .sources import display_source, is_input_ref, parse_input_ref, parse_source
 
 console = Console()
@@ -642,35 +643,6 @@ def _readdress(cameras: list[dict[str, Any]], replays: list[dict[str, Any]], lin
                 row["url"] = url
 
 
-def network_rows(cameras: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The faulted copy of each stream that has one, from the v2 cameras' state."""
-    rows: list[dict[str, Any]] = []
-    for camera in cameras:
-        for stream in _rows(_mapping(camera.get("state")).get("streams")):
-            network = stream.get("network") if isinstance(stream, dict) else None
-            if isinstance(network, dict):
-                rows.append({"camera": camera.get("id"), "stream": stream.get("name"), **network})
-    return rows
-
-
-def print_network_copies(rows: list[dict[str, Any]]) -> None:
-    table = Table(title="Network copies", title_justify="left")
-    for column in ("camera", "stream", "status", "readers", "sent", "dropped", "url"):
-        table.add_column(column, overflow="fold")
-    for row in rows:
-        links = [link for link in row.get("connections") or [] if isinstance(link, dict)]
-        table.add_row(
-            _cell(row.get("camera")),
-            _cell(row.get("stream")),
-            _cell(row.get("status")),
-            _cell(row.get("readers")),
-            _cell(sum(int(link.get("sent") or 0) for link in links)),
-            _cell(sum(int(link.get("dropped") or 0) for link in links)),
-            _cell(row.get("url")),
-        )
-    console.print(table)
-
-
 def list_online(remote: Remote, host: str | None, as_json: bool) -> None:
     """`vcam list` against a running engine: live state, not only the file."""
     with _handled():
@@ -696,7 +668,7 @@ def list_online(remote: Remote, host: str | None, as_json: bool) -> None:
     if replay_rows:
         print_replays(replay_rows)
     if copies:
-        print_network_copies(copies)
+        console.print(network_table(copies))
 
 
 def urls_online(remote: Remote, host: str | None, all_cameras: bool, as_json: bool) -> None:

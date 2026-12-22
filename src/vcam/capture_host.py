@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .capture_server import read_json, spec_hash, write_json
-from .models import AuthSpec, NetworkCopySpec, ReplaySpec
+from .models import AuthSpec, CameraStack, NetworkCopySpec, ReplaySpec
 from .processes import ManagedProcess
 
 #: What a reader of a faulted copy meets, as the observed state names it.
@@ -61,6 +61,25 @@ def relay_program(
         "relay": {"url": copy.upstream, **credentials},
         "routes": [copy_route(copy, auth)],
     }
+
+
+def served_copies(stack: CameraStack) -> dict[int, dict[str, NetworkCopy]]:
+    """The faulted copies ``stack`` declares, by capture port and name, as hosts serve them.
+
+    A copy of an exact stream is a route of its capture program; any other
+    copy is a relay program that reads its stream as its readers would.
+    """
+    wanted: dict[int, dict[str, NetworkCopy]] = {}
+    for copy in stack.enabled_copies:
+        auth = stack.copy_auth(copy)
+        route = copy_route(copy, auth)
+        entry = (
+            NetworkCopy(route=route, program=copy.program)
+            if copy.program is not None
+            else NetworkCopy(route=route, relay=relay_program(copy, auth, auth))
+        )
+        wanted.setdefault(copy.port, {})[copy.name] = entry
+    return wanted
 
 
 @dataclass

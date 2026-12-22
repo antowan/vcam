@@ -477,7 +477,9 @@ def test_the_supervisor_serves_copies_and_changes_them_in_place(tmp_path: Path) 
 
 
 def test_vcam_list_shows_each_copy(capsys: pytest.CaptureFixture[str]) -> None:
-    from vcam import control_cli
+    from rich.console import Console
+
+    from vcam.network_table import network_rows, network_table
 
     link = {"sent": 90, "dropped": 10}
     cameras = [
@@ -499,9 +501,9 @@ def test_vcam_list_shows_each_copy(capsys: pytest.CaptureFixture[str]) -> None:
             },
         }
     ]
-    rows = control_cli.network_rows(cameras)
+    rows = network_rows(cameras)
     assert [(row["camera"], row["stream"], row["readers"]) for row in rows] == [("gate", "main", 1)]
-    control_cli.print_network_copies(rows)
+    Console().print(network_table(rows))
     out = "".join(capsys.readouterr().out.split())  # the table folds long cells
     assert "Networkcopies" in out and "rtsp://h:8600" in out and "│90│10│" in out
 
