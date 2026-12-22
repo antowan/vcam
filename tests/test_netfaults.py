@@ -192,10 +192,10 @@ def test_a_full_queue_drops_the_newest_packets() -> None:
     assert faults.counters.queue_drops == 14
 
 
-def test_rtcp_is_never_faulted() -> None:
+def test_rtcp_is_never_lost_only_delayed() -> None:
     faults = stage(loss=100, delay_ms=500)
     faults.push(1, 100, 0.0, faulted=False)
-    assert faults.pop_due(0.0) == [1]
+    assert faults.pop_due(0.5) == [1]
     assert faults.counters.lost == 0
 
 
@@ -234,3 +234,20 @@ def test_an_outage_follows_its_healthy_interval() -> None:
     ]
     assert not outage_down(None, 11)
     assert not outage_down(outage, -1)
+
+
+def test_rtcp_takes_the_delay_and_keeps_its_place() -> None:
+    faults = stage(delay_ms=80, loss=100)
+    faults.update(NetworkFaults(delay_ms=80))
+    faults.push(1, 100, 0.0)
+    faults.push(2, 100, 0.001, faulted=False)
+    assert faults.pop_due(0.05) == []
+    assert faults.pop_due(0.1) == [1, 2]
+
+
+def test_held_packets_go_out_when_the_stream_ends() -> None:
+    faults = stage(reorder=100, reorder_gap=5)
+    faults.push(1, 100, 0.0)
+    assert faults.pop_due(1.0) == []
+    faults.release_held()
+    assert faults.pop_due(1.0) == [1]

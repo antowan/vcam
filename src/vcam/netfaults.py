@@ -8,8 +8,9 @@ the time they would have gone out, asks when the next one is due, and sends
 what is due. Every random choice comes from one ``random.Random``, so a seeded
 stage gives the same result for the same packets.
 
-RTCP is never faulted: sender reports are what clock-sync tooling reads, and a
-reader that loses them misbehaves in ways no real network produces as easily.
+RTCP is never lost, duplicated, held back or queued behind the bandwidth cap:
+sender reports are what clock-sync tooling reads. It takes the link's delay,
+so it keeps its place among the RTP packets around it.
 
 :class:`NetworkFaults` holds the values, :func:`outage_down` the timed outages,
 which apply to every reader of a stream at once and are acted on by the server.
@@ -155,6 +156,7 @@ class FaultStage(Generic[T]):
     _order: itertools.count[int] = field(default_factory=itertools.count, init=False, repr=False)
     _held: list[_Held[T]] = field(default_factory=list, init=False, repr=False)
     _in_burst: bool = field(default=False, init=False, repr=False)
+    _last_at: float = field(default=0.0, init=False, repr=False)
     _jitter: float | None = field(default=None, init=False, repr=False)
     _jitter_at: float = field(default=0.0, init=False, repr=False)
     _last_arrival: float = field(default=float("-inf"), init=False, repr=False)
@@ -175,11 +177,17 @@ class FaultStage(Generic[T]):
     def push(self, item: T, size: int, now: float, *, faulted: bool = True) -> None:
         """Hand the stage one packet that would go out at ``now``.
 
-        ``faulted=False`` (RTCP) only keeps the packet in order with the rest.
+        ``faulted=False`` (RTCP) is neither lost, duplicated, held back nor
+        queued behind ``rate``: it takes the link's delay and keeps its place
+        among the packets around it.
         """
         self.counters.received += 1
+        self._last_at = now
         if not faulted:
-            heapq.heappush(self._due, (now, next(self._order), item))
+            due = now + self.faults.delay_ms / 1000
+            if self.faults.jitter_ms and self._jitter is not None:
+                due += self._jitter
+            self._queue(item, max(due, self._last_due, now))
             return
         released = self._release_held()
         if self._lose():
@@ -283,6 +291,12 @@ class FaultStage(Generic[T]):
             self._jitter = min(bound, max(-bound, value))
         self._jitter_at = now
         return self._jitter
+
+    def release_held(self) -> None:
+        """Send every held-back packet now (nothing follows them: the stream ended)."""
+        held, self._held = self._held, []
+        for packet in held:
+            self._shape(packet.item, packet.size, self._last_at)
 
     def _release_held(self) -> list[_Held[T]]:
         """Count one more packet past each held one; return those whose gap is done."""

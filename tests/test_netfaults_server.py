@@ -294,3 +294,29 @@ def test_the_capture_server_refuses_bad_fault_values(tmp_path: Path) -> None:
         assert "loss" in host.status()["programs"]["lobby/cam"]["error"]
     finally:
         replay.shutdown()
+
+
+def test_options_of_a_stalled_reader_get_no_answer(server, capture) -> None:
+    serve(server, capture, faults(outage={"mode": "stall", "interval": 0.3, "duration": 30}))
+    copy = play_tcp(server, "lobby/main-net")
+    try:
+        time.sleep(0.4)
+        drain(copy)
+        copy.socket.settimeout(0.5)
+        with pytest.raises(TimeoutError):
+            copy.request("OPTIONS")
+    finally:
+        copy.close()
+
+
+def test_removed_faults_leave_the_status(server, capture) -> None:
+    program = serve(server, capture, faults(delay_ms=10))
+    copy = play_tcp(server, "lobby/main-net")
+    try:
+        copy.interleaved(5)
+        assert len(server.faulted_readers("lobby/cam")) == 1
+        serve(server, capture, None, epoch_ns=program.epoch_ns)
+        assert server.faulted_readers("lobby/cam") == []
+        assert copy.interleaved(5)
+    finally:
+        copy.close()

@@ -327,6 +327,8 @@ class _Player(threading.Thread):
             iteration += 1
             base += loop_period / speed
 
+        if not self._drain():
+            return
         logger.debug("replay: playback finished for %s", self._connection.peer)
         if not self._pacer.stopped:
             # The capture is exhausted and we are not looping, so nothing will
@@ -366,8 +368,37 @@ class _Player(threading.Thread):
             while (due := stage.next_due()) is not None and due < deadline:
                 if due > time.perf_counter() and not self._pacer.wait_until(due):
                     return False
+                if not self._link_up(stage):
+                    if self._connection.aborted:
+                        return False
+                    break  # Stalled: the queue is gone, wait for the next packet.
                 self._flush(stage, max(due, time.perf_counter()))
         return self._pacer.wait_until(deadline)
+
+    def _drain(self) -> bool:
+        """Send what the reader's faults still hold once the timeline is over."""
+        stage = self._connection.stage
+        if stage is None:
+            return True
+        stage.release_held()
+        while (due := stage.next_due()) is not None:
+            if not self._pacer.wait_until(due):
+                return False
+            if not self._link_up(stage):
+                return not self._connection.aborted
+            self._flush(stage, max(due, time.perf_counter()))
+        return True
+
+    def _link_up(self, stage: FaultStage[tuple[int, bytes]]) -> bool:
+        """Whether the reader's link is up; act on its outage when it is not."""
+        outage = self._program.outage(self._connection.route)
+        if outage is OutageMode.RESET:
+            self._connection.abort()
+            return False
+        if outage is OutageMode.STALL:
+            stage.clear()
+            return False
+        return True
 
     def _send(self, entry: TimelineEntry, packet: bytes, at: float) -> bool:
         """Send ``packet``, or hand it to the reader's faults; False once the reader is gone."""
@@ -380,12 +411,9 @@ class _Player(threading.Thread):
             return True
         if connection.transport_for(entry.track_index) is None:
             return True
-        outage = self._program.outage(connection.route)
-        if outage is OutageMode.RESET:
-            connection.abort()
-            return False
-        if outage is OutageMode.STALL:
-            stage.clear()
+        if not self._link_up(stage):
+            if connection.aborted:
+                return False
             stage.drop()
             return True
         stage.push((entry.track_index, packet), len(packet), at, faulted=not rtp.is_rtcp(packet))
@@ -768,6 +796,7 @@ class ReplayServer:
         if old is None:
             return
         if old.same_playback(program):
+            program.started_ns = old.started_ns  # outages keep their phase
             # Routes compare without their faults, so a reader of a route whose
             # faults alone changed stays, and follows the new values.
             kept = {route: route for route in program.routes}
@@ -807,7 +836,7 @@ class ReplayServer:
         report: list[dict[str, object]] = []
         for connection in self._connections_of(program):
             stage, route = connection.stage, connection.route
-            if stage is None or route is None:
+            if stage is None or route is None or route.faults is None:
                 continue
             outage = program.outage(route)
             report.append(
@@ -963,6 +992,12 @@ class ReplayServer:
         cseq = message.headers.get("cseq", "0")
         method = message.method or ""
         if method == "OPTIONS":
+            # A reader already on a route meets its outage here too: OPTIONS is
+            # a common keep-alive. A newcomer meets it on its first DESCRIBE.
+            program = connection.program
+            outage = program.outage(connection.route) if program is not None else None
+            if outage is not None:
+                return self._outage(connection, outage)
             return self._options(connection, message, cseq)
 
         resolved = self._resolve(message.uri)
@@ -989,11 +1024,8 @@ class ReplayServer:
         # stranger that a path exists.
         program = resolved[0] if resolved is not None else connection.program
         outage = program.outage(route) if program is not None else None
-        if outage is OutageMode.STALL:
-            return b"", True  # A stalled link answers nothing, keep-alives included.
-        if outage is OutageMode.RESET:
-            connection.abort()
-            return b"", False
+        if outage is not None:
+            return self._outage(connection, outage)
 
         handlers = {
             "DESCRIBE": self._describe,
@@ -1010,6 +1042,13 @@ class ReplayServer:
         if handler is None:
             return self._error(501, cseq), True
         return handler(connection, message, cseq)
+
+    @staticmethod
+    def _outage(connection: _Connection, outage: OutageMode) -> tuple[bytes, bool]:
+        if outage is OutageMode.STALL:
+            return b"", True  # A stalled link answers nothing, keep-alives included.
+        connection.abort()
+        return b"", False
 
     @staticmethod
     def _authorised(route: Route, message: RtspMessage) -> bool:
