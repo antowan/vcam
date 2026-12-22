@@ -155,6 +155,8 @@ class FaultStage(Generic[T]):
     _order: itertools.count[int] = field(default_factory=itertools.count, init=False, repr=False)
     _held: list[_Held[T]] = field(default_factory=list, init=False, repr=False)
     _in_burst: bool = field(default=False, init=False, repr=False)
+    _jitter: float | None = field(default=None, init=False, repr=False)
+    _jitter_at: float = field(default=0.0, init=False, repr=False)
     _last_arrival: float = field(default=float("-inf"), init=False, repr=False)
     _last_due: float = field(default=float("-inf"), init=False, repr=False)
     _link_free: float = field(default=float("-inf"), init=False, repr=False)
@@ -257,6 +259,31 @@ class FaultStage(Generic[T]):
             self._in_burst = self.rng.random() < enter
         return self._in_burst
 
+    def _wander(self, bound: float, now: float) -> float:
+        """The jitter of a packet sent at ``now``: a walk within ``±bound``.
+
+        Drawing each packet's jitter on its own would put most packets out of
+        order once the jitter is larger than the gap between them, and keeping
+        them in order would then push nearly all of them to the top of the
+        range. A path that keeps its packets in order varies its delay through
+        its queues, which fill and drain over time: here the jitter moves by at
+        most the time since the last packet, either way, and bounces off the
+        bounds. The order holds, the gaps between packets stretch and shrink,
+        and over time the delay covers the whole range evenly.
+        """
+        if self._jitter is None:
+            self._jitter = self.rng.uniform(-bound, bound)
+        else:
+            step = max(0.0, now - self._jitter_at)
+            value = self._jitter + self.rng.uniform(-step, step)
+            if value > bound:
+                value = 2 * bound - value
+            if value < -bound:
+                value = -2 * bound - value
+            self._jitter = min(bound, max(-bound, value))
+        self._jitter_at = now
+        return self._jitter
+
     def _release_held(self) -> list[_Held[T]]:
         """Count one more packet past each held one; return those whose gap is done."""
         released: list[_Held[T]] = []
@@ -272,7 +299,7 @@ class FaultStage(Generic[T]):
         faults = self.faults
         due = now + faults.delay_ms / 1000
         if faults.jitter_ms:
-            due += self.rng.uniform(-faults.jitter_ms, faults.jitter_ms) / 1000
+            due += self._wander(faults.jitter_ms / 1000, now)
         # Jitter spreads arrival times but keeps packets in order: only
         # `reorder` sends one out of turn, as the docs promise.
         due = max(due, self._last_arrival, now)

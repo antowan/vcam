@@ -152,6 +152,22 @@ def test_jitter_spreads_arrival_but_keeps_order() -> None:
     assert max(delays) - min(delays) > 0.05
 
 
+def test_jitter_covers_its_range_without_crowding_the_top() -> None:
+    faults = stage(delay_ms=300, jitter_ms=50)
+    delays = []
+    for index in range(20_000):
+        now = index * 0.005  # 200 packets/s
+        faults.push(index, 100, now)
+        due = faults.next_due()
+        assert due is not None
+        delays.append((due - now) * 1000)
+        faults.pop_due(float("inf"))
+    delays.sort()
+    assert 290 < delays[len(delays) // 2] < 310
+    assert delays[len(delays) // 20] < 260 and delays[-len(delays) // 20] > 340
+    assert delays[0] >= 250 - 1e-6 and delays[-1] <= 350 + 1e-6
+
+
 def test_jitter_without_room_keeps_fifo_order() -> None:
     faults = stage(delay_ms=50, jitter_ms=50)
     sent = run(faults, 500, gap=0.0005)
