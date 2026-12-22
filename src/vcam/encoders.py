@@ -289,6 +289,8 @@ class Detector:
         self._lock = threading.Lock()
         self._detection: Detection | None = None
         self._listed: frozenset[str] | None = None
+        # Apart from detection's lock: a listing never waits for a detection run.
+        self._list_lock = threading.Lock()
 
     def known(self) -> Detection | None:
         """The last result, without running detection."""
@@ -296,7 +298,7 @@ class Detector:
 
     def listed(self) -> frozenset[str]:
         """The encoders ``ffmpeg -encoders`` lists, read once; empty when it cannot run."""
-        with self._lock:
+        with self._list_lock:
             if self._listed is None:
                 self._listed = frozenset(listed_encoders(self.ffmpeg, self.run))
             return self._listed
@@ -315,9 +317,12 @@ class Detector:
     def refresh(self) -> Detection:
         """Run detection again, as ``POST /diagnostics/doctor`` does."""
         with self._lock:
-            self._listed = None
             self._detection = detect(self.ffmpeg, platform=self.platform, run=self.run)
-            return self._detection
+        # The build may have changed too: list again, keeping the old answer until then.
+        listed = frozenset(listed_encoders(self.ffmpeg, self.run))
+        with self._list_lock:
+            self._listed = listed
+        return self._detection
 
 
 _detector = Detector()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import subprocess
+import threading
 from collections.abc import Iterator
 from fractions import Fraction
 from pathlib import Path
@@ -320,6 +321,25 @@ def test_known_resolution_of_an_unset_encoder_never_lists_or_detects() -> None:
         assert encoders.resolve_known(unset) == "libx264"
 
 
+def test_a_doctor_keeps_what_an_unset_encoder_resolves_to() -> None:
+    unset = VideoSettings()
+    with detector(FakeFfmpeg(LGPL)) as made:
+        assert encoders.resolve(unset) == "h264_videotoolbox"
+        made.refresh()
+        assert made.known_listed() is not None
+        assert encoders.resolve_known(unset) == "h264_videotoolbox"
+
+
+def test_listing_never_waits_for_a_detection_run() -> None:
+    with detector(FakeFfmpeg()) as made:
+        listed: list[frozenset[str]] = []
+        with made._lock:  # a detection run in progress
+            reader = threading.Thread(target=lambda: listed.append(made.listed()))
+            reader.start()
+            reader.join(timeout=5)
+        assert listed and "libx264" in listed[0]
+
+
 def test_the_publisher_and_a_render_use_the_hardware_encoder_for_an_unset_one(
     video_file: Path,
 ) -> None:
@@ -507,6 +527,10 @@ cameras:
     streams:
       - {name: main, sensor: cam}
       - {name: sub, sensor: cam, mode: transcode, video: {resolution: 640x360}}
+      - {name: bare, sensor: cam, mode: transcode}
+  - id: fog
+    sensors: [{id: cam, source: fog.mp4, simulation: {mode: noise}}]
+    streams: [{name: main, sensor: cam}]
 """
 
 
@@ -516,8 +540,11 @@ def test_a_plan_names_what_an_unset_encoder_runs_only_without_the_software_one()
         assert encoder_notes(stack) == {"encoders": [], "warnings": []}
         assert made.known() is None
     with detector(FakeFfmpeg(LGPL)):
+        # Also the streams that encode with no `video` block: transcoded, or with effects.
         assert encoder_notes(stack)["encoders"] == [
-            {"camera": "desk", "stream": "sub", "encoder": "h264_videotoolbox"}
+            {"camera": "desk", "stream": "sub", "encoder": "h264_videotoolbox"},
+            {"camera": "desk", "stream": "bare", "encoder": "h264_videotoolbox"},
+            {"camera": "fog", "stream": "main", "encoder": "h264_videotoolbox"},
         ]
 
 

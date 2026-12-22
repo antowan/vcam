@@ -34,7 +34,7 @@ from .model_v2 import (
     StreamSpec,
     migrate_v1,
 )
-from .models import CameraSpec, CameraStack, SimulationSpec, VideoSettings
+from .models import CameraSpec, CameraStack, SimulationSpec, StreamMode, VideoSettings
 from .reconcile import CameraKey, ChangePlan, Rejection, capture_memory
 from .sources import (
     display_source,
@@ -1033,11 +1033,15 @@ def encoder_notes(stack: StackV2) -> dict[str, list[dict[str, Any]]]:
         on_clock = stack.clock_of(camera) != "none"
         for stream in camera.streams:
             video = stream.video
-            if camera.sensor(stream.sensor).kind == "device" and (
-                video is None or not video.encoder
-            ):
+            sensor = camera.sensor(stream.sensor)
+            if sensor.kind == "device" and (video is None or not video.encoder):
                 # Device streams default to `auto`.
                 video = (video or VideoSettings()).model_copy(update={"encoder": encoders.AUTO})
+            if video is None and (
+                stream.mode is StreamMode.TRANSCODE or sensor.simulation != SimulationSpec()
+            ):
+                # It encodes with no `video` block: the defaults, as the runtime builds it.
+                video = VideoSettings()
             if video is None or (video.encoder is None and encoders.unset_is_software(video)):
                 continue
             ref = {"camera": camera.id, "stream": stream.name}
