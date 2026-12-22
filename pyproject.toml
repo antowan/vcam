@@ -6,9 +6,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
-    "typer>=0.29.1",
+    "typer>=0.29.5",
     "rich>=13.7",
-    "pyyaml>=6.0.4",
+    "pyyaml>=6.0.5",
     "pydantic>=2.14.4",
     "ruamel-yaml>=0.18",
 ]
@@ -22,8 +22,8 @@ prototype = ["av>=18.1.1,<19", "numpy>=1.26"]
 # Opt-in shared-clock H.264 publishers; independent cameras do not import PyAV.
 sync = ["av>=18.1.1,<19"]
 control = [
-    "fastapi>=0.162.5",
-    "uvicorn>=0.54.0",
+    "fastapi>=0.168.3",
+    "uvicorn>=0.58.0",
 ]
 
 [project.scripts]
@@ -33,10 +33,10 @@ vcam = "vcam.cli:main"
 dev = [
     "pytest>=9.2.0",
     "scapy>=2.8.0",
-    "ruff>=0.17.6",
-    "mypy>=2.4.1",
-    "types-pyyaml>=6.0.12.20261122",
-    "httpx2>=2.18.0",
+    "ruff>=0.17.8",
+    "mypy>=2.5.0",
+    "types-pyyaml>=6.0.12.20261217",
+    "httpx2>=2.18.1",
 ]
 
 [tool.ruff]
