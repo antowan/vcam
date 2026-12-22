@@ -37,6 +37,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that lists the software encoder nothing changes, and no detection runs for
   it (#159).
 
+### Security
+
+- Update the default MediaMTX download from `v1.22.1` to `v1.23.0`, built with
+  Go 1.27.5 and `golang.org/x/net` `v0.65.0`. The `v1.22.1` binary carries six
+  HIGH vulnerabilities fixed in those versions, among them CVE-2026-97044
+  (#173).
+
 ## [0.12.0] - 2026-12-13
 
 Two additions to the v2 control API for clients that add inputs by scanning,
