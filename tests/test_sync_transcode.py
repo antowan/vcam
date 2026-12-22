@@ -141,10 +141,18 @@ def test_fractional_rate_and_hevc_sources_render(tmp_path: Path) -> None:
 
 
 @needs_media
+@pytest.mark.parametrize(
+    "video",
+    [{"encoder": "auto", "bitrate": "500k"}, {"bitrate": "500k"}],
+    ids=["auto", "unset"],
+)
 def test_a_render_with_a_hardware_encoder_keeps_the_frame_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, video: dict[str, str]
 ) -> None:
-    """An ffmpeg without libx264 renders with its hardware encoder, and admission accepts it."""
+    """An ffmpeg without libx264 renders with its hardware encoder, and admission accepts it.
+
+    With no encoder too: it resolves as ``auto`` when ffmpeg lacks the software one.
+    """
 
     def without_x264(argv: list[str], **kwargs: Any) -> Any:
         result = subprocess.run(argv, **kwargs)
@@ -159,7 +167,7 @@ def test_a_render_with_a_hardware_encoder_keeps_the_frame_lock(
         pytest.skip("no usable hardware H.264 encoder on this host")
     monkeypatch.setattr(encoders, "_detector", detector)
     source = _clip(tmp_path / "clip.mp4", frames=75)
-    camera = _stream(source, mode="transcode", video={"encoder": "auto", "bitrate": "500k"})
+    camera = _stream(source, mode="transcode", video=video)
     assert hardware in render_recipe(camera, Fraction(25))
     original, clip = admit_source(source), admit_source(render(camera))
     assert (clip.rate, clip.frames) == (original.rate, original.frames)

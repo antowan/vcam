@@ -1023,7 +1023,9 @@ def encoder_notes(stack: StackV2) -> dict[str, list[dict[str, Any]]]:
     """What ``encoder: auto`` resolves to per stream, and encoders a stream cannot use.
 
     Named encoders are only checked once detection has run; a plan never runs
-    it for them. A stream that copies its source encodes nothing either way.
+    it for them. A stream with no encoder is listed only when ffmpeg lacks the
+    software encoder, so it resolves as ``auto``. A stream that copies its
+    source encodes nothing either way.
     """
     resolved: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -1036,10 +1038,10 @@ def encoder_notes(stack: StackV2) -> dict[str, list[dict[str, Any]]]:
             ):
                 # Device streams default to `auto`.
                 video = (video or VideoSettings()).model_copy(update={"encoder": encoders.AUTO})
-            if video is None or video.encoder is None:
+            if video is None or (video.encoder is None and encoders.unset_is_software(video)):
                 continue
             ref = {"camera": camera.id, "stream": stream.name}
-            if video.encoder == encoders.AUTO:
+            if video.encoder in (None, encoders.AUTO):
                 try:
                     resolved.append({**ref, "encoder": encoders.resolve(video, on_clock=on_clock)})
                 except encoders.NoUsableEncoder as exc:

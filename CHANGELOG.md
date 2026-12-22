@@ -27,6 +27,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **A stream with no `encoder` encodes with an ffmpeg that lacks the software
+  encoder.** With an ffmpeg that does not list `libx264` or `libx265` (an
+  LGPL build), such a stream is encoded as with `encoder: auto`: the usable
+  hardware encoder, live and for a render on a clock, instead of failing with
+  `render_failed` or when it starts. A plan names that encoder. With an ffmpeg
+  that lists the software encoder nothing changes, and no detection runs for
+  it (#159).
+
 ## [0.12.0] - 2026-12-13
 
 Two additions to the v2 control API for clients that add inputs by scanning,

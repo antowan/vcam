@@ -1188,9 +1188,14 @@ one:
   therefore still renders. When ffmpeg lists its encoders but none of the
   codec is usable, the render is rejected as `render_failed`, with a reason
   that names the codec and the encoders tried, and a plan warns with
-  `encoder_unavailable`. An unset
-  `encoder` keeps meaning the software encoder, so existing files produce the
-  same bitstream.
+  `encoder_unavailable`.
+- **No `encoder`** means the software encoder of the stream's `codec`
+  whenever ffmpeg lists it, so existing files produce the same bitstream; the
+  engine only reads `ffmpeg -encoders` once and runs no detection for it. An
+  ffmpeg that does not list it (an LGPL build without `libx264` or
+  `libx265`) gets the stream encoded as with `auto`, live or rendered,
+  instead of failing on an encoder that is not there, and a plan names that
+  encoder under `encoders`. A named `encoder` is never replaced.
 - **Failure.** A hardware encoder that fails while running fails its stream
   like any publisher error; the engine does not switch encoder on its own.
 - **Options.** The software encoders get `-preset` and `-tune zerolatency`

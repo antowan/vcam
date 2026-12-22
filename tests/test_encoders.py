@@ -278,6 +278,65 @@ def test_unset_and_named_encoders_are_not_detected() -> None:
         assert fake.tested == []
 
 
+LGPL = ("h264_videotoolbox", "hevc_videotoolbox")  # an ffmpeg without x264 or x265
+
+
+def test_an_unset_encoder_resolves_as_auto_when_ffmpeg_lacks_the_software_one() -> None:
+    unset, hevc = VideoSettings(), VideoSettings(codec=VideoCodec.H265)
+    with detector(FakeFfmpeg(LGPL)):
+        assert encoders.resolve(unset) == "h264_videotoolbox"
+        assert encoders.resolve(unset, on_clock=True) == "h264_videotoolbox"
+        assert encoders.resolve(hevc) == "hevc_videotoolbox"
+        # A named encoder is never replaced, even one that is not there.
+        assert encoders.resolve(VideoSettings(encoder="libx264")) == "libx264"
+    # Listed but failing its test: the software encoder is still what runs.
+    with detector(FakeFfmpeg(failing=("libx264",))) as made:
+        assert encoders.resolve(unset) == "libx264"
+        assert made.known() is None
+
+
+def test_an_unset_encoder_without_any_usable_one_fails_on_a_clock_only() -> None:
+    unset = VideoSettings()
+    with detector(FakeFfmpeg(LGPL, failing=LGPL)):
+        # Off a clock, the stream runs libx264 and fails when it starts, as before.
+        assert encoders.resolve(unset) == "libx264"
+        with pytest.raises(encoders.NoUsableEncoder, match=r"tried libx264, h264_videotoolbox"):
+            encoders.resolve(unset, on_clock=True)
+
+
+def test_known_resolution_of_an_unset_encoder_never_lists_or_detects() -> None:
+    unset = VideoSettings()
+    fake = FakeFfmpeg(LGPL)
+    with detector(fake) as made:
+        # Nothing read yet: the software encoder, as before.
+        assert encoders.resolve_known(unset) == "libx264"
+        assert made.known_listed() is None
+        made.listed()
+        assert encoders.resolve_known(unset) is None  # listed, not detected yet
+        made.detection()
+        assert encoders.resolve_known(unset) == "h264_videotoolbox"
+    with detector(FakeFfmpeg()) as made:
+        made.listed()
+        assert encoders.resolve_known(unset) == "libx264"
+
+
+def test_the_publisher_and_a_render_use_the_hardware_encoder_for_an_unset_one(
+    video_file: Path,
+) -> None:
+    camera = CameraSpec(
+        name="cam", source=video_file, mode=StreamMode.TRANSCODE, video=VideoSettings(bitrate="2M")
+    )
+    with detector(FakeFfmpeg(LGPL)):
+        cmd = build_publish_command(camera, URL)
+        recipe = render_recipe(camera, Fraction(25))
+    assert cmd[cmd.index("-c:v") + 1] == "h264_videotoolbox"
+    assert "-preset" not in cmd
+    assert recipe[recipe.index("-c:v") + 1] == "h264_videotoolbox"
+    with detector(FakeFfmpeg()):
+        cmd = build_publish_command(camera, URL)
+    assert cmd[cmd.index("-c:v") + 1] == "libx264"
+
+
 def test_a_named_encoder_is_unusable_only_once_detection_failed_it() -> None:
     named = VideoSettings(encoder="hevc_videotoolbox")
     with detector(FakeFfmpeg(failing=("hevc_videotoolbox",))) as made:
@@ -438,6 +497,28 @@ def test_a_plan_warns_when_a_clock_has_no_usable_encoder_for_auto() -> None:
         "code": "encoder_unavailable",
         "message": "no usable h264 encoder in this ffmpeg (tried libx264, h264_videotoolbox)",
     }
+
+
+UNSET_PLAN = """
+version: 2
+cameras:
+  - id: desk
+    sensors: [{id: cam, source: desk.mp4}]
+    streams:
+      - {name: main, sensor: cam}
+      - {name: sub, sensor: cam, mode: transcode, video: {resolution: 640x360}}
+"""
+
+
+def test_a_plan_names_what_an_unset_encoder_runs_only_without_the_software_one() -> None:
+    stack = _stack(UNSET_PLAN)
+    with detector(FakeFfmpeg()) as made:
+        assert encoder_notes(stack) == {"encoders": [], "warnings": []}
+        assert made.known() is None
+    with detector(FakeFfmpeg(LGPL)):
+        assert encoder_notes(stack)["encoders"] == [
+            {"camera": "desk", "stream": "sub", "encoder": "h264_videotoolbox"}
+        ]
 
 
 def test_doctor_runs_detection_again(monkeypatch: pytest.MonkeyPatch) -> None:
