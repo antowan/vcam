@@ -962,17 +962,10 @@ class ReplayServer:
 
         cseq = message.headers.get("cseq", "0")
         method = message.method or ""
-        resolved = self._resolve(message.uri)
-        program = resolved[0] if resolved is not None else connection.program
-        outage = program.outage(resolved[1] if resolved else connection.route) if program else None
-        if outage is OutageMode.STALL:
-            return b"", True  # A stalled link answers nothing, keep-alives included.
-        if outage is OutageMode.RESET:
-            connection.abort()
-            return b"", False
         if method == "OPTIONS":
             return self._options(connection, message, cseq)
 
+        resolved = self._resolve(message.uri)
         route = resolved[1] if resolved is not None else connection.route
         if route is None and self.default_program is not None:
             route = self.default_program.routes[0]
@@ -991,6 +984,16 @@ class ReplayServer:
                 ),
                 True,
             )
+
+        # Only once the reader may see the route: an outage must not tell a
+        # stranger that a path exists.
+        program = resolved[0] if resolved is not None else connection.program
+        outage = program.outage(route) if program is not None else None
+        if outage is OutageMode.STALL:
+            return b"", True  # A stalled link answers nothing, keep-alives included.
+        if outage is OutageMode.RESET:
+            connection.abort()
+            return b"", False
 
         handlers = {
             "DESCRIBE": self._describe,
