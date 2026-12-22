@@ -1,0 +1,300 @@
+"""Network faults on the way to one reader.
+
+A :class:`FaultStage` sits between a server and one reader. It takes the
+packets bound for that reader and decides the fate of each one: dropped,
+duplicated, held back behind later packets, delayed, or queued behind a
+bandwidth cap. It owns no socket and no thread. The caller pushes packets with
+the time they would have gone out, asks when the next one is due, and sends
+what is due. Every random choice comes from one ``random.Random``, so a seeded
+stage gives the same result for the same packets.
+
+RTCP is never faulted: sender reports are what clock-sync tooling reads, and a
+reader that loses them misbehaves in ways no real network produces as easily.
+
+:class:`NetworkFaults` holds the values, :func:`outage_down` the timed outages,
+which apply to every reader of a stream at once and are acted on by the server.
+"""
+
+from __future__ import annotations
+
+import heapq
+import itertools
+import random
+import re
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Generic, TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+#: Upper bound of every delay-like value, in milliseconds.
+MAX_MILLISECONDS = 10_000
+
+_RATE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kKmMgG]?)$")
+_RATE_UNITS = {"": 1, "k": 1_000, "m": 1_000_000, "g": 1_000_000_000}
+
+
+class OutageMode(str, Enum):
+    """What a reader meets while the link is down."""
+
+    STALL = "stall"
+    """Every socket stays open and nothing is sent, RTSP replies included."""
+    RESET = "reset"
+    """Every reader's connection is reset, and new ones are refused."""
+
+
+class Outage(BaseModel):
+    """A link that goes down for ``duration`` seconds every ``interval`` seconds."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    mode: OutageMode
+    interval: float = Field(gt=0, le=86_400, description="Seconds of healthy link between outages")
+    duration: float = Field(gt=0, le=86_400, description="How long each outage lasts")
+
+
+class NetworkFaults(BaseModel):
+    """The faults of one link. Every field left out is a fault that does not happen."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    loss: float = Field(default=0.0, ge=0, le=100, description="% of RTP packets dropped")
+    loss_burst: float = Field(
+        default=1.0, ge=1, le=1_000, description="Mean length of a run of lost packets"
+    )
+    delay_ms: float = Field(default=0.0, ge=0, le=MAX_MILLISECONDS)
+    jitter_ms: float = Field(default=0.0, ge=0, le=MAX_MILLISECONDS)
+    reorder: float = Field(default=0.0, ge=0, le=100, description="% of packets sent late")
+    reorder_gap: int = Field(
+        default=3, ge=1, le=100, description="Packets a late one is held behind"
+    )
+    duplicate: float = Field(default=0.0, ge=0, le=100, description="% of packets sent twice")
+    rate: int | None = Field(default=None, gt=0, description="Bandwidth cap in bit/s")
+    queue_ms: float = Field(default=300.0, ge=0, le=MAX_MILLISECONDS)
+    outage: Outage | None = None
+    seed: int | None = None
+
+    @field_validator("rate", mode="before")
+    @classmethod
+    def _parse_rate(cls, value: object) -> object:
+        """Accept ``2M`` or ``800k`` as a bitrate is written, as well as a number."""
+        if not isinstance(value, str):
+            return value
+        match = _RATE_RE.match(value.strip())
+        if match is None:
+            raise ValueError("rate must be bit/s, for example 2000000, 800k or 2M")
+        return round(float(match.group(1)) * _RATE_UNITS[match.group(2).lower()])
+
+    @model_validator(mode="after")
+    def _jitter_within_delay(self) -> NetworkFaults:
+        if self.jitter_ms > self.delay_ms:
+            raise ValueError("jitter_ms cannot be more than delay_ms: a packet cannot leave early")
+        return self
+
+    @property
+    def shapes_packets(self) -> bool:
+        """Whether any per-packet fault is set (outages aside)."""
+        return bool(
+            self.loss or self.delay_ms or self.reorder or self.duplicate or self.rate is not None
+        )
+
+
+def outage_down(outage: Outage | None, elapsed: float) -> bool:
+    """Whether the link is down ``elapsed`` seconds after the stream started.
+
+    The healthy part comes first, so a reader that connects at the start
+    always gets ``interval`` seconds of stream before the first outage.
+    """
+    if outage is None or elapsed < 0:
+        return False
+    return elapsed % (outage.interval + outage.duration) >= outage.interval
+
+
+@dataclass
+class FaultCounters:
+    """What a stage did to the packets it was given."""
+
+    received: int = 0
+    sent: int = 0
+    lost: int = 0
+    """Dropped by ``loss``."""
+    queue_drops: int = 0
+    """Dropped because the queue behind ``rate`` was full."""
+    outage_drops: int = 0
+    """Dropped while the link was down."""
+    duplicated: int = 0
+    reordered: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return dict(self.__dict__)
+
+
+T = TypeVar("T")
+
+
+@dataclass
+class _Held(Generic[T]):
+    item: T
+    size: int
+    remaining: int
+
+
+@dataclass
+class FaultStage(Generic[T]):
+    """The faults between a server and one reader.
+
+    ``item`` is whatever the caller needs to send a packet later (here, the
+    track and the bytes); the stage only needs its ``size`` in bytes. Times are
+    seconds on the caller's clock.
+    """
+
+    faults: NetworkFaults
+    rng: random.Random = field(default_factory=random.Random)
+    counters: FaultCounters = field(default_factory=FaultCounters)
+    _due: list[tuple[float, int, T]] = field(default_factory=list, init=False, repr=False)
+    _order: itertools.count[int] = field(default_factory=itertools.count, init=False, repr=False)
+    _held: list[_Held[T]] = field(default_factory=list, init=False, repr=False)
+    _in_burst: bool = field(default=False, init=False, repr=False)
+    _last_due: float = field(default=float("-inf"), init=False, repr=False)
+    _link_free: float = field(default=float("-inf"), init=False, repr=False)
+
+    @classmethod
+    def build(cls, faults: NetworkFaults) -> FaultStage[T]:
+        """A stage with its own random source, seeded when ``faults.seed`` is set."""
+        return cls(faults, random.Random(faults.seed))
+
+    def update(self, faults: NetworkFaults) -> None:
+        """Take new values for the packets to come; what is already queued keeps its time."""
+        self.faults = faults
+
+    # -- in ----------------------------------------------------------------
+
+    def push(self, item: T, size: int, now: float, *, faulted: bool = True) -> None:
+        """Hand the stage one packet that would go out at ``now``.
+
+        ``faulted=False`` (RTCP) only keeps the packet in order with the rest.
+        """
+        self.counters.received += 1
+        if not faulted:
+            self._queue(item, now, now)
+            return
+        released = self._release_held()
+        if self._lose():
+            self.counters.lost += 1
+        else:
+            copies = 1
+            if self._chance(self.faults.duplicate):
+                copies = 2
+                self.counters.duplicated += 1
+            for _ in range(copies):
+                if self._chance(self.faults.reorder):
+                    self.counters.reordered += 1
+                    self._held.append(_Held(item, size, self.faults.reorder_gap))
+                else:
+                    self._shape(item, size, now)
+        for held in released:
+            self._shape(held.item, held.size, now)
+
+    def drop(self, count: int = 1) -> None:
+        """Count packets the server did not offer because the link was down."""
+        self.counters.received += count
+        self.counters.outage_drops += count
+
+    # -- out ---------------------------------------------------------------
+
+    def next_due(self) -> float | None:
+        """When the next packet is due, or None when nothing is queued."""
+        return self._due[0][0] if self._due else None
+
+    def pop_due(self, now: float) -> list[T]:
+        """Every packet due at or before ``now``, in the order they go out."""
+        out: list[T] = []
+        while self._due and self._due[0][0] <= now:
+            out.append(heapq.heappop(self._due)[2])
+        self.counters.sent += len(out)
+        return out
+
+    def clear(self) -> int:
+        """Forget every queued and held packet (the link went down); return how many."""
+        count = len(self._due) + len(self._held)
+        self._due.clear()
+        self._held.clear()
+        self.counters.outage_drops += count
+        return count
+
+    @property
+    def queued(self) -> int:
+        return len(self._due) + len(self._held)
+
+    # -- the faults ----------------------------------------------------------
+
+    def _chance(self, percent: float) -> bool:
+        return percent > 0 and self.rng.random() * 100 < percent
+
+    def _lose(self) -> bool:
+        """Gilbert-Elliott loss: a bad state that loses every packet, a good one that loses none.
+
+        The bad state is entered with the probability that makes the long-run
+        loss ``loss`` percent and left with ``1 / loss_burst``, so runs of lost
+        packets average ``loss_burst``. With bursts of 1 every packet is lost
+        on its own, with probability ``loss``.
+        """
+        loss = self.faults.loss / 100
+        if loss <= 0:
+            self._in_burst = False
+            return False
+        burst = self.faults.loss_burst
+        if burst <= 1:
+            return self.rng.random() < loss
+        leave = 1 / burst
+        if self._in_burst:
+            self._in_burst = self.rng.random() >= leave
+        else:
+            enter = 1.0 if loss >= 1 else min(1.0, loss * leave / (1 - loss))
+            self._in_burst = self.rng.random() < enter
+        return self._in_burst
+
+    def _release_held(self) -> list[_Held[T]]:
+        """Count one more packet past each held one; return those whose gap is done."""
+        released: list[_Held[T]] = []
+        kept: list[_Held[T]] = []
+        for held in self._held:
+            held.remaining -= 1
+            (released if held.remaining <= 0 else kept).append(held)
+        self._held = kept
+        return released
+
+    def _shape(self, item: T, size: int, now: float) -> None:
+        """Delay, then the bandwidth cap and its queue."""
+        faults = self.faults
+        due = now + faults.delay_ms / 1000
+        if faults.jitter_ms:
+            due += self.rng.uniform(-faults.jitter_ms, faults.jitter_ms) / 1000
+        # Jitter spreads arrival times but keeps packets in order: only
+        # `reorder` sends one out of turn, as the docs promise.
+        due = max(due, self._last_due, now)
+        if faults.rate is not None:
+            start = max(due, self._link_free)
+            if start - due > faults.queue_ms / 1000:
+                # The queue in front of the link is full: the newest packet goes,
+                # as a router's tail drop (or a camera's full send buffer) does.
+                self.counters.queue_drops += 1
+                return
+            due = start + size * 8 / faults.rate
+            self._link_free = due
+        self._queue(item, now, due)
+
+    def _queue(self, item: T, now: float, due: float) -> None:
+        due = max(due, now)
+        self._last_due = max(self._last_due, due)
+        heapq.heappush(self._due, (due, next(self._order), item))
+
+
+__all__ = [
+    "FaultCounters",
+    "FaultStage",
+    "NetworkFaults",
+    "Outage",
+    "OutageMode",
+    "outage_down",
+]
