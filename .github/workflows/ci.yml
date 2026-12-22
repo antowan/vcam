@@ -43,7 +43,7 @@ jobs:
         run: uv sync --frozen --extra control
 
       # Style and typing are checked once, not per matrix entry: they do not
-      # vary by OS or interpreter, and ruff pins the 3.11 target itself.
+      # vary by OS or interpreter, and ruff pins the 3.12 target itself.
       - name: Ruff (lint)
         run: uv run --frozen --extra control ruff check .
 
@@ -59,20 +59,18 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      # Ubuntu runs every supported Python. macOS arm64 runners are scarce
-      # (an account runs few macOS jobs at once, and queued jobs are dropped
-      # with "not acquired by Runner"), so macOS runs three: the oldest, the
-      # one the frozen macOS engine is built with, and the newest.
+      # The Pythons vcam ships with, plus the newest: 3.12 is the oldest
+      # supported and the one the frozen macOS engine is built with, 3.14 is
+      # the Docker image's. Versions in between are expected to work and are
+      # not tested. macOS arm64 runners are scarce (queued jobs are dropped
+      # with "not acquired by Runner"), so macOS runs only 3.12. The policy is
+      # in CONTRIBUTING.md; release.yml runs the same four jobs.
       matrix:
         os: [ubuntu-latest]
-        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+        python-version: ["3.12", "3.14", "3.15"]
         include:
           - os: macos-latest
-            python-version: "3.11"
-          - os: macos-latest
             python-version: "3.12"
-          - os: macos-latest
-            python-version: "3.15"
 
     steps:
       - uses: actions/checkout@v7
