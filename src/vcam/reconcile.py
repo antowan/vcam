@@ -50,7 +50,9 @@ class ChangePlan:
     edits; ``restart_required`` lists settings only a new ``vcam run`` picks up.
     ``credentials_changed`` cameras keep publishing: the server's reader list
     changes in place, and their current readers are disconnected unless the
-    camera dropped its credentials.
+    camera dropped its credentials. ``copies_*`` name the faulted copies of
+    streams (``network``) the change adds, removes or edits: each applies in
+    place, without restarting its stream or disconnecting its own readers.
     """
 
     added: tuple[CameraKey, ...] = ()
@@ -66,6 +68,9 @@ class ChangePlan:
     replays_updated: tuple[CameraKey, ...] = ()
     replays_restarted: tuple[CameraKey, ...] = ()
     credentials_changed: tuple[CameraKey, ...] = ()
+    copies_added: tuple[str, ...] = ()
+    copies_removed: tuple[str, ...] = ()
+    copies_updated: tuple[str, ...] = ()
 
     @property
     def disruptive(self) -> bool:
@@ -87,6 +92,9 @@ class ChangePlan:
             or self.replays_removed
             or self.replays_updated
             or self.credentials_changed
+            or self.copies_added
+            or self.copies_removed
+            or self.copies_updated
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -109,6 +117,11 @@ class ChangePlan:
                 "removed": refs(self.replays_removed),
                 "updated": refs(self.replays_updated),
                 "restarted": refs(self.replays_restarted),
+            },
+            "network": {
+                "added": list(self.copies_added),
+                "removed": list(self.copies_removed),
+                "updated": list(self.copies_updated),
             },
         }
 
@@ -512,6 +525,8 @@ def plan_changes(current: CameraStack, target: CameraStack) -> ChangePlan:
     after = enabled_by_key(target)
     old_replays = {(r.port, r.name): r for r in current.enabled_replays}
     new_replays = {(r.port, r.name): r for r in target.enabled_replays}
+    old_copies = {copy.name: _dump(copy) for copy in current.enabled_copies}
+    new_copies = {copy.name: _dump(copy) for copy in target.enabled_copies}
     return scope(
         ChangePlan(
             added=tuple(key for key in after if key not in before),
@@ -532,6 +547,13 @@ def plan_changes(current: CameraStack, target: CameraStack) -> ChangePlan:
                 key
                 for key in new_replays
                 if key in old_replays and _dump(old_replays[key]) != _dump(new_replays[key])
+            ),
+            copies_added=tuple(name for name in new_copies if name not in old_copies),
+            copies_removed=tuple(name for name in old_copies if name not in new_copies),
+            copies_updated=tuple(
+                name
+                for name, copy in new_copies.items()
+                if name in old_copies and old_copies[name] != copy
             ),
         ),
         current,

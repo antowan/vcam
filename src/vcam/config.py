@@ -319,6 +319,23 @@ def _convert_nodes(data: CommentedMap, original: StackV2, capture_port: int | No
             data.insert(list(data).index("cameras"), "captures", CommentedMap(port=capture_port))
 
 
+def _reject_network(raw: dict[str, Any], path: Path | None) -> None:
+    """Refuse network faults in a version 1 file, which gets no new features."""
+    cameras = raw.get("cameras")
+    listed = cameras if isinstance(cameras, list) else []
+    faulted = [
+        str(camera.get("name"))
+        for camera in listed
+        if isinstance(camera, dict) and "network" in camera
+    ]
+    if faulted or raw.get("network_copies"):
+        raise ConfigError(
+            f"{path}: network faults need a version 2 file"
+            + (f" (cameras {faulted} set network)" if faulted else "")
+            + "; migrate it with `vcam config migrate`, then set network on a stream"
+        )
+
+
 def _reject_sensors(stack: CameraStack, path: Path | None) -> None:
     """Refuse camera settings only version 2 files can carry."""
     shared = [camera.name for camera in stack.cameras if camera.sensor is not None]
@@ -373,6 +390,7 @@ def parse_stack_text(text: str, path: Path | None, *, allow_empty: bool = False)
         if version == 2:
             stack = to_v1(StackV2.model_validate(raw))
         elif version == 1:
+            _reject_network(raw, path)
             stack = CameraStack.model_validate(
                 _normalise_legacy({key: value for key, value in raw.items() if key != "version"})
             )

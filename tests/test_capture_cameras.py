@@ -437,6 +437,7 @@ def test_the_capture_server_follows_its_programs_file(tmp_path: Path, capture_fi
             "status": "running",
             "spec": spec_hash(spec),
             "readers": 0,
+            "paths": {},
             "late_packets": 0,
             "loops": 0,
         }
@@ -545,6 +546,7 @@ def test_the_capture_server_runs_from_the_engines_own_install(
             "status": "running",
             "spec": spec_hash(spec),
             "readers": 0,
+            "paths": {},
             "late_packets": 0,
             "loops": 0,
         }

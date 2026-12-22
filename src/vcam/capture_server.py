@@ -238,6 +238,7 @@ class CaptureServer:
                 "status": "running",
                 "spec": spec_hash(spec),
                 "readers": self.server.readers(name),
+                "paths": self.server.readers_by_path(name),
                 "late_packets": program.late_packets,
                 "loops": shared.loops(time.monotonic_ns()) if shared is not None else 0,
             }

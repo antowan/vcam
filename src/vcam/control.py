@@ -869,6 +869,12 @@ class Controller:
                 }
                 for replay in supervisor.replays
             ],
+            # Faulted copies of streams, by name: their readers and counters.
+            "network_copies": {
+                copy.name: supervisor.copy_report(copy)
+                for copy in supervisor.stack.enabled_copies
+                if supervisor.engine_state == "running"
+            },
             # Scenes of captures and replays alone play on an epoch of their own.
             "scene_epochs": dict(supervisor.scene_epochs),
             "sync_groups": [
