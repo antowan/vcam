@@ -85,8 +85,9 @@ RUN chmod +x /opt/vcam/entrypoint.sh
 USER vcam
 RUN vcam install-server && mkdir -p /home/vcam/.cache/vcam/renders
 
-# RTSP listener, capture cameras' exact streams, MediaMTX HTTP API (loopback-only).
-EXPOSE 8554 8600 9997
+# RTSP listener; the engine's own RTSP port (capture cameras' exact streams)
+# and the UDP ports of its readers over UDP; MediaMTX HTTP API (loopback-only).
+EXPOSE 8554 8600 9997 8700-8799/udp
 
 # Probes the MediaMTX API of the default server group. If you override
 # `api_port` in your config, adjust or drop the healthcheck.

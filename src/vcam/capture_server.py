@@ -1,4 +1,4 @@
-"""The capture server: every capture camera of ``vcam run`` on one RTSP port.
+"""The capture server: the engine's own RTSP port, every capture camera and relay on it.
 
 MediaMTX re-packetizes what it serves, so the exact stream of a capture camera
 comes from vcam's own replay server instead (:mod:`vcam.rtsp_replay`). One
@@ -25,7 +25,16 @@ Programs file::
              "network": {"loss": 2, "delay_ms": 80}},   # a faulted copy
             {"path": "_vcam/lobby/cam", "loopback_only": true}
         ]
+    }, {
+        "name": "gate/main",                 # a faulted copy of a MediaMTX stream
+        "relay": {"url": "rtsp://127.0.0.1:8554/gate/main",
+                  "username": "u", "password": "p"},
+        "routes": [{"path": "gate/main", "username": "u", "password": "p",
+                    "network": {"delay_ms": 80}}]
     }]}
+
+A ``relay`` program reads its stream from ``url`` while it has readers
+(:mod:`vcam.rtsp_relay`); the credentials are the ones its upstream asks for.
 """
 
 from __future__ import annotations
@@ -44,7 +53,8 @@ from typing import Any
 from . import replay_source
 from .errors import VcamError
 from .netfaults import NetworkFaults
-from .rtsp_replay import Program, ReplayServer, Route
+from .rtsp_relay import RelayFeed, RelayProgram, Upstream
+from .rtsp_replay import Program, ReplayServer, Route, Served
 
 logger = logging.getLogger("vcam")
 
@@ -155,31 +165,14 @@ class CaptureServer:
         self._specs[name] = spec
         try:
             routes = _routes(spec)
-            if old is not None and old_spec is not None and _playback(old_spec) == _playback(spec):
-                # Only who may read it, or where, changed: keep the timeline.
-                source, epoch_ns = old.source, old.epoch_ns
+            same = old_spec is not None and _playback(old_spec) == _playback(spec)
+            program: Served
+            if "relay" in spec:
+                program = self._relay(name, spec, routes, old if same else None)
             else:
-                sdp = spec.get("sdp")
-                source = replay_source.load(
-                    Path(spec["source"]), sdp_override=Path(sdp) if sdp else None
-                )
-                for warning in source.warnings:
-                    logger.warning("capture %s: %s", name, warning)
-                epoch = spec.get("epoch_ns")
-                # Outside a scene every program still plays one timeline for all
-                # of its readers, like a real camera: this one starts now.
-                epoch_ns = int(epoch) if epoch is not None else time.monotonic_ns()
-            loop_period = spec.get("loop_period")
-            program = Program(
-                source,
-                name=name,
-                routes=routes,
-                speed=float(spec.get("speed", 1.0)),
-                epoch_ns=epoch_ns,
-                loop_period=float(loop_period) if loop_period is not None else None,
-            )
+                program = self._capture(name, spec, routes, old if same else None)
             self.server.add_program(program)
-        except (VcamError, OSError, ValueError, KeyError) as exc:
+        except (VcamError, OSError, ValueError, KeyError, TypeError) as exc:
             self.server.remove_program(name)
             self._errors[name] = str(exc)
             logger.error("capture %s: cannot serve it: %s", name, exc)
@@ -187,6 +180,46 @@ class CaptureServer:
         self._errors.pop(name, None)
         paths = ", ".join(self.server.rtsp_url(path=route.path) for route in routes)
         logger.info("capture %s: serving %s", name, paths)
+
+    @staticmethod
+    def _relay(
+        name: str, spec: dict[str, Any], routes: tuple[Route, ...], old: Served | None
+    ) -> RelayProgram:
+        if isinstance(old, RelayProgram):
+            feed = old.feed  # Only who may read it, or where, changed: keep reading.
+        else:
+            relay = spec["relay"]
+            upstream = Upstream(str(relay["url"]), relay.get("username"), relay.get("password"))
+            feed = RelayFeed(upstream, name=name)
+        return RelayProgram(feed, name=name, routes=routes)
+
+    @staticmethod
+    def _capture(
+        name: str, spec: dict[str, Any], routes: tuple[Route, ...], old: Served | None
+    ) -> Program:
+        if isinstance(old, Program):
+            # Only who may read it, or where, changed: keep the timeline.
+            source, epoch_ns = old.source, old.epoch_ns
+        else:
+            sdp = spec.get("sdp")
+            source = replay_source.load(
+                Path(spec["source"]), sdp_override=Path(sdp) if sdp else None
+            )
+            for warning in source.warnings:
+                logger.warning("capture %s: %s", name, warning)
+            epoch = spec.get("epoch_ns")
+            # Outside a scene every program still plays one timeline for all
+            # of its readers, like a real camera: this one starts now.
+            epoch_ns = int(epoch) if epoch is not None else time.monotonic_ns()
+        loop_period = spec.get("loop_period")
+        return Program(
+            source,
+            name=name,
+            routes=routes,
+            speed=float(spec.get("speed", 1.0)),
+            epoch_ns=epoch_ns,
+            loop_period=float(loop_period) if loop_period is not None else None,
+        )
 
     def status(self) -> dict[str, Any]:
         programs = self.server.programs
@@ -200,13 +233,16 @@ class CaptureServer:
                     "spec": spec_hash(spec),
                 }
                 continue
+            shared = program.shared if isinstance(program, Program) else None
             report[name] = {
                 "status": "running",
                 "spec": spec_hash(spec),
                 "readers": self.server.readers(name),
                 "late_packets": program.late_packets,
-                "loops": program.shared.loops(time.monotonic_ns()) if program.shared else 0,
+                "loops": shared.loops(time.monotonic_ns()) if shared is not None else 0,
             }
+            if isinstance(program, RelayProgram):
+                report[name]["relay"] = program.feed.state
             faulted = self.server.faulted_readers(name)
             if faulted:
                 report[name]["network"] = faulted

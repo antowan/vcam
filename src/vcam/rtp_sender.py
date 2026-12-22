@@ -68,10 +68,20 @@ class Pacer:
 class RtpSender:
     """UDP socket used to deliver RTP and RTCP to one reader."""
 
-    def __init__(self, host: str = "0.0.0.0", port: int = 0) -> None:
+    def __init__(self, host: str = "0.0.0.0", port: int = 0, *, reuse: bool = True) -> None:
+        """``reuse=False`` for a port taken from a fixed range.
+
+        On Linux ``SO_REUSEADDR`` lets a second UDP socket bind a port that is
+        in use, so two readers given the same port of a range would share it.
+        """
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._socket.bind((host, port))
+        if reuse:
+            self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self._socket.bind((host, port))
+        except OSError:
+            self._socket.close()
+            raise
         self._closed = False
 
     @property
@@ -98,8 +108,62 @@ class RtpSender:
         self.close()
 
 
-def bind_rtp_pair(host: str = "0.0.0.0", *, attempts: int = 50) -> tuple[RtpSender, RtpSender]:
-    """Bind an even RTP port with its odd RTCP neighbour, as RFC 3550 expects."""
+def parse_port_range(value: str) -> tuple[int, int]:
+    """``"8700-8799"`` as ``(8700, 8799)``: both ends included, room for one pair at least."""
+    first, separator, last = value.partition("-")
+    try:
+        low, high = int(first), int(last if separator else first)
+    except ValueError:
+        raise ValueError(f"not a port range: {value!r}, expected FIRST-LAST") from None
+    if not 0 < low < high <= 65535:
+        raise ValueError(f"not a port range: {value!r}, expected 0 < FIRST < LAST <= 65535")
+    if not any(port % 2 == 0 and port + 1 <= high for port in range(low, high)):
+        raise ValueError(f"port range {value!r} holds no even/odd RTP and RTCP pair")
+    return low, high
+
+
+class PortRange:
+    """A fixed block of UDP ports handed out as even/odd RTP/RTCP pairs.
+
+    A reader behind Docker's port publishing, or a firewall, can only be
+    reached on ports known in advance. Pairs are tried from where the last one
+    was found, so a port freed a moment ago is not handed out again at once.
+    """
+
+    def __init__(self, low: int, high: int) -> None:
+        self.low, self.high = low, high
+        self._pairs = [port for port in range(low + low % 2, high, 2)]
+        self._next = 0
+        self._lock = threading.Lock()
+
+    def bind(self, host: str) -> tuple[RtpSender, RtpSender]:
+        with self._lock:
+            for step in range(len(self._pairs)):
+                position = (self._next + step) % len(self._pairs)
+                port = self._pairs[position]
+                try:
+                    rtp_sender = RtpSender(host, port, reuse=False)
+                except OSError:
+                    continue
+                try:
+                    rtcp_sender = RtpSender(host, port + 1, reuse=False)
+                except OSError:
+                    rtp_sender.close()
+                    continue
+                self._next = position + 1
+                return rtp_sender, rtcp_sender
+        raise OSError(f"every RTP/RTCP port pair of {self.low}-{self.high} is in use")
+
+
+def bind_rtp_pair(
+    host: str = "0.0.0.0", *, attempts: int = 50, ports: PortRange | None = None
+) -> tuple[RtpSender, RtpSender]:
+    """Bind an even RTP port with its odd RTCP neighbour, as RFC 3550 expects.
+
+    From ``ports`` when given, else from the ports the system hands out.
+    """
+    if ports is not None:
+        return ports.bind(host)
     for _ in range(attempts):
         rtp_sender = RtpSender(host)
         if rtp_sender.port % 2 != 0:

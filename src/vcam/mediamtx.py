@@ -17,6 +17,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import yaml
 
 from .models import CameraSpec, CameraStack, ServerSpec
+from .rtp_sender import parse_port_range
 
 LOCALHOST_IPS = ["127.0.0.1", "::1"]
 
@@ -79,6 +80,11 @@ def plan_instances(
 
     instances: list[ServerInstance] = []
     taken: set[int] = set(groups) | {replay.port for replay in stack.enabled_replays}
+    for replay in stack.enabled_replays:
+        if replay.udp_ports is not None:
+            # The capture server's UDP readers: never part of a MediaMTX block.
+            low, high = parse_port_range(replay.udp_ports)
+            taken.update(range(low, high + 1))
     if stack.ingest is not None:
         taken.add(stack.ingest.rtsp_port)
     for instance in existing:

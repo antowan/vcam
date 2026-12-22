@@ -908,11 +908,12 @@ def impact(
                 entry["reason"] = regrouped[camera_id]
                 if entry["reason"] not in reasons:
                     reasons.append(entry["reason"])
-            elif now.kind == "capture" and (before.captures.port, before.captures.host) != (
-                after.captures.port,
-                after.captures.host,
-            ):
-                # A new captures.port or captures.host restarts every program.
+            elif now.kind == "capture" and (
+                before.captures.port,
+                before.captures.host,
+                before.captures.udp_ports,
+            ) != (after.captures.port, after.captures.host, after.captures.udp_ports):
+                # A new captures.port, host or udp_ports restarts every program.
                 entry["reason"] = "the capture server's settings change"
                 if entry["reason"] not in reasons:
                     reasons.append(entry["reason"])

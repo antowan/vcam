@@ -402,13 +402,13 @@ class Supervisor:
 
         self.replays = [self._build_replay(replay) for replay in replays]
 
-    def _capture_host(self, port: int, bind: str) -> CaptureHost:
+    def _capture_host(self, port: int, bind: str, udp_ports: str | None = None) -> CaptureHost:
         host = self.capture_hosts.get(port)
-        if host is not None and host.bind == bind:
+        if host is not None and (host.bind, host.udp_ports) == (bind, udp_ports):
             return host
         if host is not None:
-            # captures.host changed: every program on the port changed with it and
-            # was dropped, so the server restarts empty on the new address.
+            # captures.host or captures.udp_ports changed: every program on the port
+            # changed with it and was dropped, so the server restarts empty.
             host.process.stop()
             del self.capture_hosts[port]
         programs_file = self.work_dir / f"capture-{port}.json"
@@ -425,6 +425,8 @@ class Supervisor:
             "--port",
             str(port),
         ]
+        if udp_ports is not None:
+            command += ["--udp-ports", udp_ports]
         if logger.isEnabledFor(logging.DEBUG):
             command.append("--verbose")
         host = CaptureHost(
@@ -433,6 +435,7 @@ class Supervisor:
             programs_file=programs_file,
             status_file=status_file,
             bind=bind,
+            udp_ports=udp_ports,
         )
         host.process.before_start = host.write
         self.capture_hosts[port] = host
@@ -465,7 +468,9 @@ class Supervisor:
             name=replay.name,
             kind="capture",
             command=[],
-            host=self._capture_host(replay.port, replay.host or stack.server.host),
+            host=self._capture_host(
+                replay.port, replay.host or stack.server.host, replay.udp_ports
+            ),
             spec=spec,
         )
         return ReplayRuntime(

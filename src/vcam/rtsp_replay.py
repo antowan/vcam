@@ -10,7 +10,9 @@ an epoch, readers share one timeline instead (see :mod:`vcam.replay_timeline`).
 
 One listener serves one capture (``vcam replay``) or several *programs*, each
 at its own paths (the capture server of ``vcam run``, see
-:mod:`vcam.capture_server`).
+:mod:`vcam.capture_server`). A program is anything :class:`Served` describes:
+a capture (:class:`Program`), or a live stream relayed from another server
+(:mod:`vcam.rtsp_relay`).
 """
 
 from __future__ import annotations
@@ -25,13 +27,14 @@ import struct
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Protocol
 from urllib.parse import urlsplit
 
 from . import rtp
 from .netfaults import FaultStage, NetworkFaults, OutageMode, outage_down
 from .replay_source import ReplaySource, ReplayTrack, TimelineEntry, find_track
 from .replay_timeline import Join, SharedTimeline
-from .rtp_sender import Pacer, RtpSender, bind_rtp_pair
+from .rtp_sender import Pacer, PortRange, RtpSender, bind_rtp_pair
 from .rtsp_messages import (
     RtspFramingError,
     RtspMessage,
@@ -76,6 +79,9 @@ class _Transport:
     def send_rtp(self, data: bytes) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
+    def send_rtcp(self, data: bytes) -> None:  # pragma: no cover - interface
+        raise NotImplementedError
+
     def close(self) -> None:
         pass
 
@@ -88,22 +94,32 @@ class _InterleavedTransport(_Transport):
     def send_rtp(self, data: bytes) -> None:
         self._connection.send_raw(build_interleaved(self.channel, data))
 
+    def send_rtcp(self, data: bytes) -> None:
+        self._connection.send_raw(build_interleaved(self.channel + 1, data))
+
 
 class _UdpTransport(_Transport):
     """Sends one track over UDP, holding both halves of an RTP/RTCP port pair.
 
-    Nothing is ever written to *rtcp*, which looks like a spare object until
-    you try to remove it: RFC 3550 pairs each even RTP port with the odd port
-    above it, and clients derive the RTCP port that way rather than being told
-    it. Dropping the socket would leave that port free for the OS to hand to
-    another stream, whose receiver reports would then arrive here. It is held
-    open to reserve the port, and closed with its partner.
+    A capture's packets all go from *sender*: they are replayed as recorded.
+    *rtcp* sends a relayed stream's RTCP, and is held in any case: RFC 3550
+    pairs each even RTP port with the odd port above it, and clients derive the
+    RTCP port that way rather than being told it. Dropping the socket would
+    leave that port free for the OS to hand to another stream, whose receiver
+    reports would then arrive here.
     """
 
-    def __init__(self, sender: RtpSender, rtcp: RtpSender, address: tuple[str, int]) -> None:
+    def __init__(
+        self,
+        sender: RtpSender,
+        rtcp: RtpSender,
+        address: tuple[str, int],
+        rtcp_address: tuple[str, int] | None = None,
+    ) -> None:
         self._sender = sender
         self._rtcp = rtcp
         self.address = address
+        self.rtcp_address = rtcp_address or (address[0], address[1] + 1)
 
     @property
     def server_port(self) -> int:
@@ -111,6 +127,9 @@ class _UdpTransport(_Transport):
 
     def send_rtp(self, data: bytes) -> None:
         self._sender.send_to(data, self.address)
+
+    def send_rtcp(self, data: bytes) -> None:
+        self._rtcp.send_to(data, self.rtcp_address)
 
     def close(self) -> None:
         self._sender.close()
@@ -165,6 +184,67 @@ class Route:
             return list(source.tracks)
         found = find_track(source.tracks, self.track)
         return [found] if found is not None else []
+
+
+@dataclass(frozen=True)
+class ServedTrack:
+    """A track as a reader sets it up: its index, and the control after the route's path."""
+
+    index: int
+    control: str
+
+
+class Reader(threading.Thread):
+    """Sends a program to one reader, until stopped or the program ends."""
+
+    def stop(self) -> None:  # pragma: no cover - interface
+        raise NotImplementedError
+
+
+class Served(Protocol):
+    """What the server needs of a program: a capture (:class:`Program`) or a relay."""
+
+    name: str
+    routes: tuple[Route, ...]
+    started_ns: int
+    """Where the program's outages count from (see :func:`route_outage`)."""
+    late_packets: int
+
+    def outage(self, route: Route | None) -> OutageMode | None: ...
+
+    def same_playback(self, other: Served) -> bool:
+        """Whether ``other`` sends exactly what this sends, routes aside."""
+        ...
+
+    def tracks(self, route: Route) -> list[ServedTrack]:
+        """The tracks ``route`` serves now; none answers its readers 404."""
+        ...
+
+    def sdp(self, route: Route) -> str: ...
+
+    def play(self, connection: _Connection) -> tuple[Reader, dict[str, bytes]]:
+        """A reader for ``connection``, not started, and the first packet of each track.
+
+        The packets, by track control, fill the RTP-Info of the PLAY reply.
+        """
+        ...
+
+    def close(self) -> None:
+        """Release what the program holds once the server stops serving it."""
+        ...
+
+
+def route_outage(route: Route | None, start_ns: int) -> OutageMode | None:
+    """The outage ``route`` is in now, its schedule counted from ``start_ns``.
+
+    Every reader of the route meets the same outage at the same time, as they
+    would behind one failed link.
+    """
+    if route is None or route.faults is None or route.faults.outage is None:
+        return None
+    elapsed = (time.monotonic_ns() - start_ns) / 1e9
+    outage = route.faults.outage
+    return outage.mode if outage_down(outage, elapsed) else None
 
 
 @dataclass(eq=False)
@@ -252,37 +332,135 @@ class Program:
         return steps
 
     def outage(self, route: Route | None) -> OutageMode | None:
-        """The outage ``route`` is in now, or None while its link is up.
-
-        Counted from the program's timeline, so every reader of the route meets
-        the same outage at the same time, as they would behind one failed link.
-        """
-        if route is None or route.faults is None or route.faults.outage is None:
-            return None
+        """The outage ``route`` is in now, counted from the program's timeline."""
         start = self.epoch_ns if self.epoch_ns is not None else self.started_ns
-        elapsed = (time.monotonic_ns() - start) / 1e9
-        outage = route.faults.outage
-        return outage.mode if outage_down(outage, elapsed) else None
+        return route_outage(route, start)
 
-    def same_playback(self, other: Program) -> bool:
-        """Whether ``other`` plays exactly what this program plays, routes aside."""
+    def same_playback(self, other: Served) -> bool:
         return (
-            self.source is other.source
+            isinstance(other, Program)
+            and self.source is other.source
             and (self.loop, self.speed, self.rewrite_on_loop)
             == (other.loop, other.speed, other.rewrite_on_loop)
             and (self.epoch_ns, self.loop_period) == (other.epoch_ns, other.loop_period)
         )
 
+    def tracks(self, route: Route) -> list[ServedTrack]:
+        return [ServedTrack(track.index, track.control) for track in route.tracks(self.source)]
 
-class _Player(threading.Thread):
+    def sdp(self, route: Route) -> str:
+        served = route.tracks(self.source)
+        only = served[0].index if route.track is not None and served else None
+        return self.source.sdp_text(only=only)
+
+    def play(self, connection: _Connection) -> tuple[Reader, dict[str, bytes]]:
+        join = None
+        if self.shared is not None:
+            join = self.shared.join(time.monotonic_ns() + round(START_DELAY * 1e9))
+        first: dict[str, bytes] = {}
+        for track in self.source.tracks:
+            if track.index in connection.transports:
+                packet = self._first_packet(track, join)
+                if packet is not None:
+                    first[track.control] = packet
+        return _Player(connection, join), first
+
+    def close(self) -> None:
+        """Nothing to release: the capture is shared data."""
+
+    def _first_packet(self, track: ReplayTrack, join: Join | None) -> bytes | None:
+        """The first packet ``track`` sends to a reader starting at ``join``."""
+        if self.shared is None or join is None:
+            return track.packets[0].data if track.packets else None
+        found = self.shared.first_packets(join).get(track.index)
+        if found is None:
+            return None
+        position, iteration = found
+        entry = self.source.timeline[position]
+        return _Player._packet(entry, position, iteration, self.loop_steps)
+
+
+class ReaderLink:
+    """One reader's end of the wire: its network faults, then its transports.
+
+    Every reader thread sends through one, so faults behave the same whatever
+    the program plays.
+    """
+
+    def __init__(self, connection: _Connection, program: Served) -> None:
+        self.connection = connection
+        self.program = program
+
+    def up(self) -> bool:
+        """Whether the reader's link is up; act on its outage when it is not.
+
+        A reset aborts the connection; a stall throws away what was queued.
+        """
+        outage = self.program.outage(self.connection.route)
+        if outage is OutageMode.RESET:
+            self.connection.abort()
+            return False
+        if outage is OutageMode.STALL:
+            stage = self.connection.stage
+            if stage is not None:
+                stage.clear()
+            return False
+        return True
+
+    def send(self, track_index: int, packet: bytes, at: float, *, rtcp: bool = False) -> bool:
+        """Send ``packet``, or hand it to the reader's faults; False once the reader is gone.
+
+        ``rtcp`` sends it on the track's RTCP channel or port, where a relay's
+        upstream sent it; a capture sends everything where it was recorded.
+        """
+        connection = self.connection
+        stage = connection.stage
+        if stage is None:
+            self._deliver(track_index, packet, rtcp)
+            return True
+        if connection.transport_for(track_index) is None:
+            return True
+        if not self.up():
+            if connection.aborted:
+                return False
+            stage.drop()
+            return True
+        stage.push((track_index, packet, rtcp), len(packet), at, faulted=not rtp.is_rtcp(packet))
+        self.flush(at)
+        return True
+
+    def next_due(self) -> float | None:
+        stage = self.connection.stage
+        return stage.next_due() if stage is not None else None
+
+    def flush(self, now: float) -> None:
+        """Send what the reader's faults release by ``now``."""
+        stage = self.connection.stage
+        if stage is None:
+            return
+        for track_index, packet, rtcp in stage.pop_due(now):
+            self._deliver(track_index, packet, rtcp)
+
+    def _deliver(self, track_index: int, packet: bytes, rtcp: bool) -> None:
+        transport = self.connection.transport_for(track_index)
+        if transport is None:
+            return
+        if rtcp:
+            transport.send_rtcp(packet)
+        else:
+            transport.send_rtp(packet)
+
+
+class _Player(Reader):
     """Streams the capture timeline to one reader's transports."""
 
     def __init__(self, connection: _Connection, join: Join | None = None) -> None:
         super().__init__(name="vcam-replay-player", daemon=True)
         self._connection = connection
         program = connection.program
-        assert program is not None, "a reader plays only once it is bound to a program"
+        assert isinstance(program, Program), "a reader plays only once it is bound to a capture"
         self._program = program
+        self._link = ReaderLink(connection, program)
         self._join = join
         self._pacer = Pacer()
 
@@ -319,7 +497,8 @@ class _Player(threading.Thread):
                 deadline = base + entry.offset / speed
                 if not self._wait(deadline):
                     return
-                if not self._send(entry, self._packet(entry, position, iteration, steps), deadline):
+                packet = self._packet(entry, position, iteration, steps)
+                if not self._link.send(entry.track_index, packet, deadline):
                     return
 
             if not program.loop or loop_period <= 0:
@@ -355,7 +534,8 @@ class _Player(threading.Thread):
                 deadline = base + entry.offset / speed
                 if not self._wait(deadline):
                     return
-                if not self._send(entry, self._packet(entry, position, iteration, steps), deadline):
+                packet = self._packet(entry, position, iteration, steps)
+                if not self._link.send(entry.track_index, packet, deadline):
                     return
             iteration, start = iteration + 1, 0
 
@@ -363,16 +543,15 @@ class _Player(threading.Thread):
 
     def _wait(self, deadline: float) -> bool:
         """Wait for ``deadline``, sending what the reader's faults release meanwhile."""
-        stage = self._connection.stage
-        if stage is not None:
-            while (due := stage.next_due()) is not None and due < deadline:
-                if due > time.perf_counter() and not self._pacer.wait_until(due):
+        link = self._link
+        while (due := link.next_due()) is not None and due < deadline:
+            if due > time.perf_counter() and not self._pacer.wait_until(due):
+                return False
+            if not link.up():
+                if self._connection.aborted:
                     return False
-                if not self._link_up(stage):
-                    if self._connection.aborted:
-                        return False
-                    break  # Stalled: the queue is gone, wait for the next packet.
-                self._flush(stage, max(due, time.perf_counter()))
+                break  # Stalled: the queue is gone, wait for the next packet.
+            link.flush(max(due, time.perf_counter()))
         return self._pacer.wait_until(deadline)
 
     def _drain(self) -> bool:
@@ -381,50 +560,14 @@ class _Player(threading.Thread):
         if stage is None:
             return True
         stage.release_held()
-        while (due := stage.next_due()) is not None:
+        link = self._link
+        while (due := link.next_due()) is not None:
             if not self._pacer.wait_until(due):
                 return False
-            if not self._link_up(stage):
+            if not link.up():
                 return not self._connection.aborted
-            self._flush(stage, max(due, time.perf_counter()))
+            link.flush(max(due, time.perf_counter()))
         return True
-
-    def _link_up(self, stage: FaultStage[tuple[int, bytes]]) -> bool:
-        """Whether the reader's link is up; act on its outage when it is not."""
-        outage = self._program.outage(self._connection.route)
-        if outage is OutageMode.RESET:
-            self._connection.abort()
-            return False
-        if outage is OutageMode.STALL:
-            stage.clear()
-            return False
-        return True
-
-    def _send(self, entry: TimelineEntry, packet: bytes, at: float) -> bool:
-        """Send ``packet``, or hand it to the reader's faults; False once the reader is gone."""
-        connection = self._connection
-        stage = connection.stage
-        if stage is None:
-            transport = connection.transport_for(entry.track_index)
-            if transport is not None:
-                transport.send_rtp(packet)
-            return True
-        if connection.transport_for(entry.track_index) is None:
-            return True
-        if not self._link_up(stage):
-            if connection.aborted:
-                return False
-            stage.drop()
-            return True
-        stage.push((entry.track_index, packet), len(packet), at, faulted=not rtp.is_rtcp(packet))
-        self._flush(stage, at)
-        return True
-
-    def _flush(self, stage: FaultStage[tuple[int, bytes]], now: float) -> None:
-        for track_index, packet in stage.pop_due(now):
-            transport = self._connection.transport_for(track_index)
-            if transport is not None:
-                transport.send_rtp(packet)
 
     def _report_pacing(self) -> None:
         """Tell the operator if this machine could not keep up with the capture.
@@ -485,11 +628,11 @@ class _Connection:
         stale or absent Session line without protecting anything.
         """
         self.transports: dict[int, _Transport] = {}
-        self.player: _Player | None = None
-        self.program: Program | None = server.default_program
+        self.player: Reader | None = None
+        self.program: Served | None = server.default_program
         """What this reader plays: bound by its first DESCRIBE or SETUP."""
         self.route: Route | None = None
-        self.stage: FaultStage[tuple[int, bytes]] | None = None
+        self.stage: FaultStage[tuple[int, bytes, bool]] | None = None
         """This reader's network faults, made when it starts playing a route that has some."""
         self.aborted = False
         """Reset by an outage: the handler closes the socket at once, without a FIN."""
@@ -506,12 +649,12 @@ class _Connection:
     def transport_for(self, track_index: int) -> _Transport | None:
         return self.transports.get(track_index)
 
-    def start_player(self, join: Join | None = None) -> None:
+    def start_player(self, player: Reader) -> None:
         self.stop_player()
         faults = self.route.faults if self.route is not None else None
         self.stage = FaultStage.build(faults) if faults is not None else None
-        self.player = _Player(self, join)
-        self.player.start()
+        self.player = player
+        player.start()
 
     def follow(self, route: Route) -> None:
         """Keep playing under ``route``, the same path with new faults (or none)."""
@@ -691,6 +834,7 @@ class ReplayServer:
         epoch_ns: int | None = None,
         loop_period: float | None = None,
         loopback: bool = False,
+        udp_ports: PortRange | None = None,
     ) -> None:
         """``epoch_ns`` (on ``time.monotonic_ns``) makes readers share one timeline.
 
@@ -701,9 +845,13 @@ class ReplayServer:
         ``loop_period`` replaces the capture's own loop length on that timeline,
         so a scene replay loops with the rest of its scene instead of drifting
         by the difference every loop.
+
+        ``udp_ports`` is where readers over UDP get their server ports, a range
+        a container can publish; any free port otherwise.
         """
+        self.udp_ports = udp_ports
         self.default_program: Program | None = None
-        self._programs: dict[str, Program] = {}
+        self._programs: dict[str, Served] = {}
         self._programs_lock = threading.Lock()
         if source is not None:
             route = Route.build(path, username, password)
@@ -773,11 +921,11 @@ class ReplayServer:
     # -- programs ------------------------------------------------------------
 
     @property
-    def programs(self) -> dict[str, Program]:
+    def programs(self) -> dict[str, Served]:
         with self._programs_lock:
             return dict(self._programs)
 
-    def add_program(self, program: Program) -> None:
+    def add_program(self, program: Served) -> None:
         """Serve ``program``, replacing any program of the same name.
 
         A replaced program's readers are disconnected, unless only its routes
@@ -810,6 +958,7 @@ class ReplayServer:
             return
         for connection in self._connections_of(old):
             connection.disconnect()
+        old.close()
 
     def remove_program(self, name: str) -> None:
         """Stop serving program ``name`` and disconnect its readers."""
@@ -818,8 +967,9 @@ class ReplayServer:
         if program is not None:
             for connection in self._connections_of(program):
                 connection.disconnect()
+            program.close()
 
-    def _connections_of(self, program: Program) -> list[_Connection]:
+    def _connections_of(self, program: Served) -> list[_Connection]:
         with self._connections_lock:
             return [c for c in self._connections if c.program is program]
 
@@ -932,6 +1082,8 @@ class ReplayServer:
             connections = list(self._connections)
         for connection in connections:
             connection.disconnect()
+        for program in self.programs.values():
+            program.close()
         if self._thread is not None:
             self._thread.join(timeout=5)
             self._thread = None
@@ -945,7 +1097,7 @@ class ReplayServer:
 
     # -- request routing -----------------------------------------------------
 
-    def _resolve(self, uri: str | None) -> tuple[Program, Route, str] | None:
+    def _resolve(self, uri: str | None) -> tuple[Served, Route, str] | None:
         """The program and route ``uri`` names, and what follows the route's path.
 
         The remainder is ``""`` for the aggregate URL, else a track control.
@@ -955,7 +1107,7 @@ class ReplayServer:
         if self.default_program is not None:
             return self._resolve_single(uri, self.default_program)
         target = urlsplit(uri).path.strip("/") if "://" in uri else uri.strip("/")
-        best: tuple[Program, Route, str] | None = None
+        best: tuple[Served, Route, str] | None = None
         for program in self.programs.values():
             for route in program.routes:
                 if target == route.path:
@@ -969,7 +1121,7 @@ class ReplayServer:
         return best
 
     @staticmethod
-    def _resolve_single(uri: str, program: Program) -> tuple[Program, Route, str] | None:
+    def _resolve_single(uri: str, program: Program) -> tuple[Served, Route, str] | None:
         """``vcam replay`` matches any URL ending with its path, as it always has."""
         route = program.routes[0]
         target = uri.split("?", 1)[0].split("#", 1)[0].rstrip("/")
@@ -1071,7 +1223,7 @@ class ReplayServer:
             headers["Session"] = f"{connection.session_id};timeout={SESSION_TIMEOUT}"
         return headers
 
-    def _bind(self, connection: _Connection, program: Program, route: Route) -> bool:
+    def _bind(self, connection: _Connection, program: Served, route: Route) -> bool:
         """Tie ``connection`` to ``program``; False once it set up another one."""
         if connection.program is not program and connection.transports:
             return False
@@ -1099,13 +1251,11 @@ class ReplayServer:
         if resolved is None or resolved[2]:
             return self._error(404, cseq), True
         program, route, _ = resolved
-        served = route.tracks(program.source)
-        if not served:
+        if not program.tracks(route):
             return self._error(404, cseq), True
         if not self._bind(connection, program, route):
             return self._error(455, cseq), True
-        only = served[0].index if route.track is not None else None
-        body = program.source.sdp_text(only=only).encode("utf-8")
+        body = program.sdp(route).encode("utf-8")
         headers = self._base_headers(connection, cseq) | {
             "Content-Type": "application/sdp",
             "Content-Base": f"{self._route_url(connection)}/",
@@ -1113,8 +1263,8 @@ class ReplayServer:
         return build_response(200, _REASONS[200], headers, body), True
 
     @staticmethod
-    def _track_for(program: Program, route: Route, remainder: str) -> ReplayTrack | None:
-        tracks = route.tracks(program.source)
+    def _track_for(program: Served, route: Route, remainder: str) -> ServedTrack | None:
+        tracks = program.tracks(route)
         if not remainder:
             # A reader that sets up the aggregate URL gets the first track.
             return tracks[0] if tracks else None
@@ -1149,11 +1299,12 @@ class ReplayServer:
             if client_ports is None:
                 return self._error(461, cseq), True
             try:
-                rtp_sender, rtcp_sender = bind_rtp_pair(self.host)
+                rtp_sender, rtcp_sender = bind_rtp_pair(self.host, ports=self.udp_ports)
             except OSError:
                 return self._error(500, cseq), True
+            address = connection.peer.rsplit(":", 1)[0]
             udp = _UdpTransport(
-                rtp_sender, rtcp_sender, (connection.peer.rsplit(":", 1)[0], client_ports[0])
+                rtp_sender, rtcp_sender, (address, client_ports[0]), (address, client_ports[1])
             )
             connection.transports[track.index] = udp
             reply = (
@@ -1173,43 +1324,23 @@ class ReplayServer:
         if not connection.transports or program is None:
             return self._error(455, cseq), True
 
-        join = None
-        if program.shared is not None:
-            join = program.shared.join(time.monotonic_ns() + round(START_DELAY * 1e9))
-        headers = self._base_headers(connection, cseq) | {
-            "Range": "npt=0.000-",
-            "RTP-Info": self._rtp_info(connection, join),
-        }
-        connection.start_player(join)
+        player, first = program.play(connection)
+        headers = self._base_headers(connection, cseq) | {"Range": "npt=0.000-"}
+        rtp_info = self._rtp_info(connection, first)
+        if rtp_info:
+            headers["RTP-Info"] = rtp_info
+        connection.start_player(player)
         return build_response(200, _REASONS[200], headers), True
 
-    @staticmethod
-    def _first_packet(program: Program, track: ReplayTrack, join: Join | None) -> bytes | None:
-        """The first packet ``track`` sends to a reader starting at ``join``."""
-        if program.shared is None or join is None:
-            return track.packets[0].data if track.packets else None
-        found = program.shared.first_packets(join).get(track.index)
-        if found is None:
-            return None
-        position, iteration = found
-        entry = program.source.timeline[position]
-        return _Player._packet(entry, position, iteration, program.loop_steps)
-
-    def _rtp_info(self, connection: _Connection, join: Join | None = None) -> str:
+    def _rtp_info(self, connection: _Connection, first: dict[str, bytes]) -> str:
         """Tell the reader which sequence number and timestamp to expect first."""
-        program = connection.program
-        if program is None:
-            return ""
         parts = []
-        for track in program.source.tracks:
-            if track.index not in connection.transports:
-                continue
-            packet = self._first_packet(program, track, join)
-            header = rtp.parse(packet) if packet is not None else None
+        for control, packet in first.items():
+            header = rtp.parse(packet)
             if header is None:
                 continue
             parts.append(
-                f"url={self._route_url(connection)}/{track.control};"
+                f"url={self._route_url(connection)}/{control};"
                 f"seq={header.sequence};rtptime={header.timestamp}"
             )
         return ",".join(parts)
@@ -1252,4 +1383,14 @@ def _is_loopback(peer: str) -> bool:
     return host in {"127.0.0.1", "::1", "localhost"} or host.startswith(("127.", "::ffff:127."))
 
 
-__all__ = ["Pacer", "Program", "ReplayServer", "Route"]
+__all__ = [
+    "Pacer",
+    "Program",
+    "Reader",
+    "ReaderLink",
+    "ReplayServer",
+    "Route",
+    "Served",
+    "ServedTrack",
+    "route_outage",
+]

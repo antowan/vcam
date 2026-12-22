@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from .rtp_sender import parse_port_range
 from .sources import LIVE_READ_TIMEOUT, is_device_source, is_live_source, parse_source
 
 CAMERA_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -421,6 +422,13 @@ class ReplaySpec(BaseModel):
             "control; the first video track when unset. Set by version 2 configurations."
         ),
     )
+    udp_ports: str | None = Field(
+        default=None,
+        description=(
+            "UDP ports the capture server gives its readers over UDP, FIRST-LAST; any "
+            "free port when unset. Set by version 2 configurations."
+        ),
+    )
 
     @model_validator(mode="after")
     def _check_capture(self) -> ReplaySpec:
@@ -431,11 +439,13 @@ class ReplaySpec(BaseModel):
                     "(use letters, digits, '_', '-', '.')"
                 )
             routed = self.path is not None or self.internal or self.auth or self.host
-            if routed or self.track is not None:
+            if routed or self.track is not None or self.udp_ports is not None:
                 raise ValueError(
-                    "path, internal, auth, host and track are for capture programs only"
+                    "path, internal, auth, host, track and udp_ports are for capture programs only"
                 )
             return self
+        if self.udp_ports is not None:
+            parse_port_range(self.udp_ports)
         if self.track is not None and not self.internal:
             raise ValueError("track picks what derived streams decode; set internal")
         if self.path is not None and not PATH_RE.fullmatch(self.path):

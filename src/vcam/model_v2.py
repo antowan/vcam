@@ -44,6 +44,7 @@ from .models import (
     VideoSettings,
     render_problems,
 )
+from .rtp_sender import parse_port_range
 from .sources import (
     CAPTURE_SUFFIXES,
     LIVE_READ_TIMEOUT,
@@ -68,6 +69,8 @@ MEDIA_PATHS_DOC = "Media paths in docs/camera-model.md"
 #: Default port of the capture server, which serves the exact stream of every
 #: capture camera (see docs/capture-cameras.md).
 DEFAULT_CAPTURE_PORT = 8600
+#: ``captures.udp_ports`` when unset: apart from MediaMTX's blocks from 8000.
+DEFAULT_CAPTURE_UDP_PORTS = "8700-8799"
 #: ``captures.max_memory`` when unset: 2 GB (decimal), as the docs give it.
 DEFAULT_CAPTURE_MEMORY = 2_000_000_000
 #: An IPv4 address or a host name: the capture server listens on IPv4.
@@ -639,6 +642,19 @@ class CapturesSpec(BaseModel):
         gt=0,
         description="Cap on the parsed captures the capture server holds, such as 2GB or 512MiB",
     )
+    udp_ports: str = Field(
+        default=DEFAULT_CAPTURE_UDP_PORTS,
+        description=(
+            "UDP ports the capture server gives readers that ask for UDP, FIRST-LAST, "
+            "so a container or a firewall can open them; two per track and reader"
+        ),
+    )
+
+    @field_validator("udp_ports")
+    @classmethod
+    def _check_udp_ports(cls, value: str) -> str:
+        low, high = parse_port_range(value)
+        return f"{low}-{high}"
 
 
 class StackV2(BaseModel):
@@ -1267,6 +1283,7 @@ def _capture_camera(stack: StackV2, camera: CameraV2) -> tuple[list[ReplaySpec],
             track=sensor.track if derived else None,
             auth=camera.auth,
             host=stack.captures.host,
+            udp_ports=stack.captures.udp_ports,
             sync_group=_scene_group(stack, camera.id),
         )
         programs.append(program)
