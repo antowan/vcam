@@ -642,22 +642,61 @@ def _readdress(cameras: list[dict[str, Any]], replays: list[dict[str, Any]], lin
                 row["url"] = url
 
 
+def network_rows(cameras: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The faulted copy of each stream that has one, from the v2 cameras' state."""
+    rows: list[dict[str, Any]] = []
+    for camera in cameras:
+        for stream in _rows(_mapping(camera.get("state")).get("streams")):
+            network = stream.get("network") if isinstance(stream, dict) else None
+            if isinstance(network, dict):
+                rows.append({"camera": camera.get("id"), "stream": stream.get("name"), **network})
+    return rows
+
+
+def print_network_copies(rows: list[dict[str, Any]]) -> None:
+    table = Table(title="Network copies", title_justify="left")
+    for column in ("camera", "stream", "status", "readers", "sent", "dropped", "url"):
+        table.add_column(column, overflow="fold")
+    for row in rows:
+        links = [link for link in row.get("connections") or [] if isinstance(link, dict)]
+        table.add_row(
+            _cell(row.get("camera")),
+            _cell(row.get("stream")),
+            _cell(row.get("status")),
+            _cell(row.get("readers")),
+            _cell(sum(int(link.get("sent") or 0) for link in links)),
+            _cell(sum(int(link.get("dropped") or 0) for link in links)),
+            _cell(row.get("url")),
+        )
+    console.print(table)
+
+
 def list_online(remote: Remote, host: str | None, as_json: bool) -> None:
     """`vcam list` against a running engine: live state, not only the file."""
     with _handled():
         cameras = remote.get("cameras")
         replays = remote.get("replays")
         links = remote.get(_urls_path(host, True)) if host else None
+        copies = network_rows(remote.v2.cameras()) if remote.v2_config and remote.v2 else []
     camera_rows = _items(cameras, "cameras")
     replay_rows = _items(replays, "replays")
     if links is not None:
         _readdress(camera_rows, replay_rows, links)
     if as_json:
-        _emit({"revision": cameras.get("revision"), "cameras": camera_rows, "replays": replay_rows})
+        _emit(
+            {
+                "revision": cameras.get("revision"),
+                "cameras": camera_rows,
+                "replays": replay_rows,
+                **({"network": copies} if copies else {}),
+            }
+        )
         return
     print_cameras(camera_rows)
     if replay_rows:
         print_replays(replay_rows)
+    if copies:
+        print_network_copies(copies)
 
 
 def urls_online(remote: Remote, host: str | None, all_cameras: bool, as_json: bool) -> None:

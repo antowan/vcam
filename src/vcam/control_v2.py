@@ -1039,6 +1039,7 @@ def impact(
             {"port": port, "effect": "restart" if everything else "none"} for port in server_ports
         ],
         "replays": replays,
+        "network": network_effects(before, after),
         "restart_required": list(plan.restart_required),
         "media_paths": [
             {
@@ -1053,6 +1054,40 @@ def impact(
         **notes,
         **(capture_notes(after, target) if target is not None else {}),
     }
+
+
+def network_effects(before: StackV2, after: StackV2) -> list[dict[str, Any]]:
+    """What happens to each stream's faulted copy: ``add``, ``update`` or ``remove``.
+
+    Each applies in place: the stream itself never restarts for it, and the
+    readers of a copy whose faults change stay connected.
+    """
+
+    def copies(stack: StackV2) -> dict[tuple[str, str], tuple[str, Any]]:
+        return {
+            (camera.id, stream.name): (
+                stack.network_path(camera, stream),
+                stream.network.model_dump(mode="json"),
+            )
+            for camera in stack.cameras
+            if camera.enabled
+            for stream in camera.streams
+            if stream.network is not None
+        }
+
+    old, new = copies(before), copies(after)
+    effects: list[dict[str, Any]] = []
+    for key in [*old, *(k for k in new if k not in old)]:
+        if key not in new:
+            effect = "remove"
+        elif key not in old:
+            effect = "add"
+        elif old[key] != new[key]:
+            effect = "update"
+        else:
+            continue
+        effects.append({"camera": key[0], "stream": key[1], "effect": effect})
+    return effects
 
 
 def capture_notes(stack: StackV2, target: CameraStack) -> dict[str, dict[str, Any]]:
