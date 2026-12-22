@@ -50,6 +50,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   UDP ports never overlap it, and a new range restarts the capture cameras
   (#161).
 
+## [0.12.1] - 2026-12-22
+
+Two fixes, with no change to the API: a stream with no encoder runs with an
+ffmpeg built without x264 or x265, and the default MediaMTX is one without
+known HIGH vulnerabilities.
+
 ### Fixed
 
 - **A stream with no `encoder` encodes with an ffmpeg that lacks the software
@@ -59,6 +65,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `render_failed` or when it starts. A plan names that encoder. With an ffmpeg
   that lists the software encoder nothing changes, and no detection runs for
   it (#159).
+
+### Security
+
+- Update the default MediaMTX download from `v1.22.1` to `v1.23.0`, built with
+  Go 1.27.5 and `golang.org/x/net` `v0.65.0`. They fix five HIGH
+  vulnerabilities the `v1.22.1` binary carries: CVE-2026-97044, CVE-2026-97048,
+  CVE-2026-97049, CVE-2026-97050 and CVE-2026-97053 (#173).
 
 ## [0.12.0] - 2026-12-13
 
@@ -818,7 +831,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/antowan/vcam/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/antowan/vcam/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...v0.10.0
