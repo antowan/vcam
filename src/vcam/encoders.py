@@ -12,6 +12,11 @@ the software one when there is none. A stream rendered on a clock takes the
 software encoder first, for the picture it was tuned with, and the usable
 hardware one only when the software one is not usable (an LGPL ffmpeg has no
 x264 or x265): the render is checked frame by frame on admission either way.
+
+An unset ``encoder`` is the software encoder whenever ffmpeg lists it, without
+running detection, so files that never asked for an encoder produce the same
+bitstream. Only an ffmpeg that does not list it (an LGPL build) resolves an
+unset encoder as ``auto``, instead of running an encoder that is not there.
 """
 
 from __future__ import annotations
@@ -283,10 +288,24 @@ class Detector:
         self.ffmpeg, self.platform, self.run = ffmpeg, platform, run
         self._lock = threading.Lock()
         self._detection: Detection | None = None
+        self._listed: frozenset[str] | None = None
+        # Apart from detection's lock: a listing never waits for a detection run.
+        self._list_lock = threading.Lock()
 
     def known(self) -> Detection | None:
         """The last result, without running detection."""
         return self._detection
+
+    def listed(self) -> frozenset[str]:
+        """The encoders ``ffmpeg -encoders`` lists, read once; empty when it cannot run."""
+        with self._list_lock:
+            if self._listed is None:
+                self._listed = frozenset(listed_encoders(self.ffmpeg, self.run))
+            return self._listed
+
+    def known_listed(self) -> frozenset[str] | None:
+        """The listing if it was read, without reading it."""
+        return self._listed
 
     def detection(self) -> Detection:
         """The kept result, detecting on first use."""
@@ -299,7 +318,11 @@ class Detector:
         """Run detection again, as ``POST /diagnostics/doctor`` does."""
         with self._lock:
             self._detection = detect(self.ffmpeg, platform=self.platform, run=self.run)
-            return self._detection
+        # The build may have changed too: list again, keeping the old answer until then.
+        listed = frozenset(listed_encoders(self.ffmpeg, self.run))
+        with self._list_lock:
+            self._listed = listed
+        return self._detection
 
 
 _detector = Detector()
@@ -326,14 +349,33 @@ def current() -> Detector:
     return _detector
 
 
+def _software_runs(video: VideoSettings, listed: frozenset[str]) -> bool:
+    """Whether an unset encoder runs the software one: ffmpeg lists it, or lists nothing."""
+    return not listed or ENCODER_BY_CODEC[video.codec] in listed
+
+
+def unset_is_software(video: VideoSettings) -> bool:
+    """Whether a stream with no ``encoder`` runs the software encoder of its codec.
+
+    True unless ffmpeg lists encoders but not that one: then it resolves as ``auto``.
+    Reads ``ffmpeg -encoders`` once; never runs detection.
+    """
+    return _software_runs(video, current().listed())
+
+
 def resolve(video: VideoSettings, *, on_clock: bool = False) -> str:
     """The ffmpeg encoder a stream with ``video`` runs; ``auto`` is resolved here.
+
+    An unset encoder is the software one when ffmpeg lists it (:func:`unset_is_software`),
+    and otherwise resolves as ``auto``.
 
     Raises :class:`NoUsableEncoder` when ``auto`` is on a clock and no encoder
     of its codec is usable: off a clock, ``auto`` falls back to the software
     encoder, which fails when the stream starts like any publisher error.
     """
-    if video.encoder != AUTO:
+    if video.encoder is None and unset_is_software(video):
+        return video.ffmpeg_encoder
+    if video.encoder not in (None, AUTO):
         return video.ffmpeg_encoder
     detection = current().detection()
     if not on_clock:
@@ -351,7 +393,11 @@ def resolve_known(video: VideoSettings, *, on_clock: bool = False) -> str | None
     None when ``auto`` cannot be resolved: nothing was detected yet, or no
     encoder is usable on a clock.
     """
-    if video.encoder != AUTO:
+    if video.encoder is None:
+        listed = current().known_listed()
+        if listed is None or _software_runs(video, listed):
+            return video.ffmpeg_encoder
+    elif video.encoder != AUTO:
         return video.ffmpeg_encoder
     known = current().known()
     if known is None:
