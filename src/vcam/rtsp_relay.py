@@ -26,12 +26,12 @@ from . import sdp
 from .netfaults import OutageMode
 from .rtsp_client import RtspClient, RtspClientError, Session
 from .rtsp_replay import (
+    Connection,
     Reader,
     ReaderLink,
     Route,
     Served,
     ServedTrack,
-    _Connection,
     route_outage,
 )
 
@@ -338,7 +338,7 @@ class RelayProgram:
         only = served[0].index if route.track is not None and served else None
         return sdp.render(description, session_name="vcam relay", only=only)
 
-    def play(self, connection: _Connection) -> tuple[Reader, dict[str, bytes]]:
+    def play(self, connection: Connection) -> tuple[Reader, dict[str, bytes]]:
         # No RTP-Info: a live stream's next packet is not known in advance.
         return _RelayPlayer(connection, self), {}
 
@@ -349,7 +349,7 @@ class RelayProgram:
 class _RelayPlayer(Reader):
     """Sends the upstream's packets to one reader as they arrive, through its faults."""
 
-    def __init__(self, connection: _Connection, program: RelayProgram) -> None:
+    def __init__(self, connection: Connection, program: RelayProgram) -> None:
         super().__init__(name="vcam-relay-player", daemon=True)
         self._connection = connection
         self._program = program

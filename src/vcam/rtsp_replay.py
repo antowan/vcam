@@ -87,7 +87,7 @@ class _Transport:
 
 
 class _InterleavedTransport(_Transport):
-    def __init__(self, connection: _Connection, channel: int) -> None:
+    def __init__(self, connection: Connection, channel: int) -> None:
         self._connection = connection
         self.channel = channel
 
@@ -222,7 +222,7 @@ class Served(Protocol):
 
     def sdp(self, route: Route) -> str: ...
 
-    def play(self, connection: _Connection) -> tuple[Reader, dict[str, bytes]]:
+    def play(self, connection: Connection) -> tuple[Reader, dict[str, bytes]]:
         """A reader for ``connection``, not started, and the first packet of each track.
 
         The packets, by track control, fill the RTP-Info of the PLAY reply.
@@ -353,7 +353,7 @@ class Program:
         only = served[0].index if route.track is not None and served else None
         return self.source.sdp_text(only=only)
 
-    def play(self, connection: _Connection) -> tuple[Reader, dict[str, bytes]]:
+    def play(self, connection: Connection) -> tuple[Reader, dict[str, bytes]]:
         join = None
         if self.shared is not None:
             join = self.shared.join(time.monotonic_ns() + round(START_DELAY * 1e9))
@@ -387,7 +387,7 @@ class ReaderLink:
     the program plays.
     """
 
-    def __init__(self, connection: _Connection, program: Served) -> None:
+    def __init__(self, connection: Connection, program: Served) -> None:
         self.connection = connection
         self.program = program
 
@@ -454,7 +454,7 @@ class ReaderLink:
 class _Player(Reader):
     """Streams the capture timeline to one reader's transports."""
 
-    def __init__(self, connection: _Connection, join: Join | None = None) -> None:
+    def __init__(self, connection: Connection, join: Join | None = None) -> None:
         super().__init__(name="vcam-replay-player", daemon=True)
         self._connection = connection
         program = connection.program
@@ -610,8 +610,11 @@ class _Player(Reader):
         )
 
 
-class _Connection:
-    """Per-reader session state for one accepted TCP connection."""
+class Connection:
+    """Per-reader session state for one accepted TCP connection.
+
+    Public for the programs that play to it (:class:`Served`); only the server makes one.
+    """
 
     def __init__(self, sock: socket.socket, server: ReplayServer, peer: str) -> None:
         self.socket = sock
@@ -753,7 +756,7 @@ class _RtspHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         server: ReplayServer = self.server.replay
         peer = f"{self.client_address[0]}:{self.client_address[1]}"
-        connection = _Connection(self.request, server, peer)
+        connection = Connection(self.request, server, peer)
         parser = RtspStreamParser()
         logger.info("replay: reader connected from %s", peer)
 
@@ -870,7 +873,7 @@ class ReplayServer:
         self.host = host
         self.path = path.strip("/") if source is not None else ""
         self._stopping = threading.Event()
-        self._connections: set[_Connection] = set()
+        self._connections: set[Connection] = set()
         self._connections_lock = threading.Lock()
         self._server = _ThreadedRtspServer((host, port), _RtspHandler)
         self._server.replay = self
@@ -969,7 +972,7 @@ class ReplayServer:
                 connection.disconnect()
             program.close()
 
-    def _connections_of(self, program: Served) -> list[_Connection]:
+    def _connections_of(self, program: Served) -> list[Connection]:
         with self._connections_lock:
             return [c for c in self._connections if c.program is program]
 
@@ -1006,11 +1009,11 @@ class ReplayServer:
     def stopping(self) -> bool:
         return self._stopping.is_set()
 
-    def register(self, connection: _Connection) -> None:
+    def register(self, connection: Connection) -> None:
         with self._connections_lock:
             self._connections.add(connection)
 
-    def unregister(self, connection: _Connection) -> None:
+    def unregister(self, connection: Connection) -> None:
         with self._connections_lock:
             self._connections.discard(connection)
 
@@ -1136,7 +1139,7 @@ class ReplayServer:
 
     # -- request handling ----------------------------------------------------
 
-    def handle_message(self, connection: _Connection, message: RtspMessage) -> tuple[bytes, bool]:
+    def handle_message(self, connection: Connection, message: RtspMessage) -> tuple[bytes, bool]:
         """Return ``(response_bytes, keep_connection_open)``."""
         if not message.is_request:
             return b"", True
@@ -1196,7 +1199,7 @@ class ReplayServer:
         return handler(connection, message, cseq)
 
     @staticmethod
-    def _outage(connection: _Connection, outage: OutageMode) -> tuple[bytes, bool]:
+    def _outage(connection: Connection, outage: OutageMode) -> tuple[bytes, bool]:
         if outage is OutageMode.STALL:
             return b"", True  # A stalled link answers nothing, keep-alives included.
         connection.abort()
@@ -1217,20 +1220,20 @@ class ReplayServer:
             status, _REASONS.get(status, "Error"), {"CSeq": cseq, "Server": SERVER_NAME}
         )
 
-    def _base_headers(self, connection: _Connection, cseq: str) -> dict[str, str]:
+    def _base_headers(self, connection: Connection, cseq: str) -> dict[str, str]:
         headers = {"CSeq": cseq, "Server": SERVER_NAME}
         if connection.session_id:
             headers["Session"] = f"{connection.session_id};timeout={SESSION_TIMEOUT}"
         return headers
 
-    def _bind(self, connection: _Connection, program: Served, route: Route) -> bool:
+    def _bind(self, connection: Connection, program: Served, route: Route) -> bool:
         """Tie ``connection`` to ``program``; False once it set up another one."""
         if connection.program is not program and connection.transports:
             return False
         connection.program, connection.route = program, route
         return True
 
-    def _route_url(self, connection: _Connection) -> str:
+    def _route_url(self, connection: Connection) -> str:
         if self.default_program is not None or connection.route is None:
             return self.rtsp_url()
         return self.rtsp_url(path=connection.route.path)
@@ -1238,14 +1241,14 @@ class ReplayServer:
     # -- methods -------------------------------------------------------------
 
     def _options(
-        self, connection: _Connection, message: RtspMessage, cseq: str
+        self, connection: Connection, message: RtspMessage, cseq: str
     ) -> tuple[bytes, bool]:
         del message
         headers = self._base_headers(connection, cseq) | {"Public": PUBLIC_METHODS}
         return build_response(200, _REASONS[200], headers), True
 
     def _describe(
-        self, connection: _Connection, message: RtspMessage, cseq: str
+        self, connection: Connection, message: RtspMessage, cseq: str
     ) -> tuple[bytes, bool]:
         resolved = self._resolve(message.uri)
         if resolved is None or resolved[2]:
@@ -1270,9 +1273,7 @@ class ReplayServer:
             return tracks[0] if tracks else None
         return next((track for track in tracks if remainder.endswith(track.control)), None)
 
-    def _setup(
-        self, connection: _Connection, message: RtspMessage, cseq: str
-    ) -> tuple[bytes, bool]:
+    def _setup(self, connection: Connection, message: RtspMessage, cseq: str) -> tuple[bytes, bool]:
         if connection.player is not None:
             return self._error(455, cseq), True
 
@@ -1318,7 +1319,7 @@ class ReplayServer:
         headers = self._base_headers(connection, cseq) | {"Transport": reply}
         return build_response(200, _REASONS[200], headers), True
 
-    def _play(self, connection: _Connection, message: RtspMessage, cseq: str) -> tuple[bytes, bool]:
+    def _play(self, connection: Connection, message: RtspMessage, cseq: str) -> tuple[bytes, bool]:
         del message
         program = connection.program
         if not connection.transports or program is None:
@@ -1332,7 +1333,7 @@ class ReplayServer:
         connection.start_player(player)
         return build_response(200, _REASONS[200], headers), True
 
-    def _rtp_info(self, connection: _Connection, first: dict[str, bytes]) -> str:
+    def _rtp_info(self, connection: Connection, first: dict[str, bytes]) -> str:
         """Tell the reader which sequence number and timestamp to expect first."""
         parts = []
         for control, packet in first.items():
@@ -1345,9 +1346,7 @@ class ReplayServer:
             )
         return ",".join(parts)
 
-    def _pause(
-        self, connection: _Connection, message: RtspMessage, cseq: str
-    ) -> tuple[bytes, bool]:
+    def _pause(self, connection: Connection, message: RtspMessage, cseq: str) -> tuple[bytes, bool]:
         """PAUSE is deliberately unimplemented.
 
         Resuming would have to restart the player mid-timeline with continuous
@@ -1359,7 +1358,7 @@ class ReplayServer:
         return self._error(501, cseq), True
 
     def _teardown(
-        self, connection: _Connection, message: RtspMessage, cseq: str
+        self, connection: Connection, message: RtspMessage, cseq: str
     ) -> tuple[bytes, bool]:
         del message
         headers = self._base_headers(connection, cseq)
@@ -1367,7 +1366,7 @@ class ReplayServer:
         return build_response(200, _REASONS[200], headers), False
 
     def _keepalive(
-        self, connection: _Connection, message: RtspMessage, cseq: str
+        self, connection: Connection, message: RtspMessage, cseq: str
     ) -> tuple[bytes, bool]:
         del message
         return build_response(200, _REASONS[200], self._base_headers(connection, cseq)), True
@@ -1384,6 +1383,7 @@ def _is_loopback(peer: str) -> bool:
 
 
 __all__ = [
+    "Connection",
     "Pacer",
     "Program",
     "Reader",

@@ -415,7 +415,7 @@ def test_a_replay_the_machine_could_not_pace_is_reported(udp_capture, caplog) ->
     server = ReplayServer(source, host="127.0.0.1", port=0)
     local, remote = socket.socketpair()
     try:
-        connection = rtsp_replay._Connection(local, server, "10.0.0.9:5555")
+        connection = rtsp_replay.Connection(local, server, "10.0.0.9:5555")
         player = rtsp_replay._Player(connection)
 
         with caplog.at_level(logging.WARNING):

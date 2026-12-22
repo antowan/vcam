@@ -25,7 +25,7 @@ from vcam.model_v2 import StackV2, to_v1
 from vcam.models import AuthSpec, CameraStack, ReplaySpec, ServerSpec, StreamMode
 from vcam.reconcile import ChangePlan, Rejection, plan_changes
 from vcam.rtsp_messages import RtspMessage
-from vcam.rtsp_replay import Program, ReplayServer, Route, _Connection
+from vcam.rtsp_replay import Connection, Program, ReplayServer, Route
 from vcam.supervisor import CaptureHost, CaptureProgram, ManagedProcess, Supervisor
 
 
@@ -346,7 +346,7 @@ def test_internal_routes_answer_loopback_readers_only(capture_file: Path) -> Non
         for peer, status in (("10.0.0.9:5555", b"404"), ("127.0.0.1:5555", b"200")):
             left, right = socket.socketpair()
             try:
-                response, _ = server.handle_message(_Connection(left, server, peer), message)
+                response, _ = server.handle_message(Connection(left, server, peer), message)
                 assert response.split(b" ", 2)[1] == status
             finally:
                 left.close()
