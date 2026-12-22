@@ -106,7 +106,7 @@ Or install the CLI globally, from a checkout or from the wheel attached to a
 
 ```bash
 uv tool install .
-uv tool install "vcam @ https://github.com/antowan/virtual-rtsp-camera/releases/download/v0.12.1/vcam-0.12.1-py3-none-any.whl"
+uv tool install "vcam @ https://github.com/antowan/vcam/releases/download/v0.12.1/vcam-0.12.1-py3-none-any.whl"
 vcam --help
 ```
 
