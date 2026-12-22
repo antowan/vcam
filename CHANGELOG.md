@@ -27,6 +27,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-22
+
+Two fixes, with no change to the API: a stream with no encoder runs with an
+ffmpeg built without x264 or x265, and the default MediaMTX is one without
+known HIGH vulnerabilities.
+
 ### Fixed
 
 - **A stream with no `encoder` encodes with an ffmpeg that lacks the software
@@ -802,7 +808,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.12.1...HEAD
+[0.12.1]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.9.0...v0.10.0
