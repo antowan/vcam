@@ -129,13 +129,15 @@ from vcam.control_client_v2 import ControlClientV2
 
 client = ControlClientV2.connect("http://127.0.0.1:8765", token=token)
 
+
 def faults(**network):
     streams = [{"name": "main", "sensor": "cam", "network": network}]
     client.patch_camera("gate", {"streams": streams})
 
-faults()                             # a clean copy
-faults(loss=10, loss_burst=5)        # a bad minute
-faults()                             # clean again, same connection
+
+faults()  # a clean copy
+faults(loss=10, loss_burst=5)  # a bad minute
+faults()  # clean again, same connection
 ```
 
 `streams` is a list, and a `PATCH` replaces a list whole: send every stream of
