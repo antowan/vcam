@@ -25,7 +25,7 @@ from vcam.model_v2 import StackV2, to_v1
 from vcam.models import AuthSpec, CameraStack, ReplaySpec, ServerSpec, StreamMode
 from vcam.reconcile import ChangePlan, Rejection, plan_changes
 from vcam.rtsp_messages import RtspMessage
-from vcam.rtsp_replay import Program, ReplayServer, Route, _Connection
+from vcam.rtsp_replay import Connection, Program, ReplayServer, Route
 from vcam.supervisor import CaptureHost, CaptureProgram, ManagedProcess, Supervisor
 
 
@@ -346,7 +346,7 @@ def test_internal_routes_answer_loopback_readers_only(capture_file: Path) -> Non
         for peer, status in (("10.0.0.9:5555", b"404"), ("127.0.0.1:5555", b"200")):
             left, right = socket.socketpair()
             try:
-                response, _ = server.handle_message(_Connection(left, server, peer), message)
+                response, _ = server.handle_message(Connection(left, server, peer), message)
                 assert response.split(b" ", 2)[1] == status
             finally:
                 left.close()
@@ -704,6 +704,8 @@ def test_capture_server_settings_are_for_capture_programs_and_v2_files(tmp_path:
 
     with pytest.raises(ValidationError, match="capture programs only"):
         ReplaySpec(name="r", source=Path("/m/r.pcap"), port=8601, host="10.0.0.5")
+    with pytest.raises(ValidationError, match="capture programs only"):
+        ReplaySpec(name="r", source=Path("/m/r.pcap"), port=8601, udp_ports="8700-8799")
     with pytest.raises(ConfigError, match="version 2"):
         parse_stack_text("capture_max_memory: 1000\nreplays: []\n", None, allow_empty=True)
 
@@ -719,6 +721,40 @@ def test_a_new_captures_host_restarts_every_capture_camera() -> None:
         "door": "the capture server's settings change",
     }
     assert report["disruptive"]
+
+
+def test_a_new_udp_range_restarts_every_capture_camera() -> None:
+    before = stack(capture())
+    after = stack(capture(), captures={"udp_ports": "9100-9199"})
+    plan = plan_changes(to_v1(before), to_v1(after))
+    assert set(plan.replays_updated) == {(8600, "lobby/cam")}
+    report = impact(before, after, plan, ports=(8554, 8554))
+    assert report["cameras"][0]["reason"] == "the capture server's settings change"
+
+
+def test_the_udp_range_reaches_the_capture_server_and_mediamtx_keeps_out_of_it(
+    tmp_path: Path,
+) -> None:
+    from vcam.mediamtx import plan_instances
+
+    served = to_v1(stack(capture(), captures={"udp_ports": "8000-8019"}))
+    program = next(replay for replay in served.replays if replay.capture)
+    assert program.udp_ports == "8000-8019"
+    # MediaMTX's UDP blocks start at 8000 by default: they move past the range.
+    for instance in plan_instances(served):
+        assert instance.rtp_port >= 8020
+    runtime = Supervisor(CameraStack(), None, work_dir=tmp_path / "runtime", allow_empty=True)
+    host = runtime._capture_host(8600, "0.0.0.0", "8000-8019")
+    assert host.process.command[host.process.command.index("--udp-ports") + 1] == "8000-8019"
+    assert runtime._capture_host(8600, "0.0.0.0", "8000-8019") is host
+    assert runtime._capture_host(8600, "0.0.0.0", "8100-8119") is not host
+
+
+@pytest.mark.parametrize("value", ["8700", "8799-8700", "8701-8702", "x"])
+def test_captures_udp_ports_is_a_range_with_room_for_a_pair(value: str) -> None:
+    with pytest.raises(ValidationError, match="port range"):
+        stack(capture(), captures={"udp_ports": value})
+    assert stack(capture()).captures.udp_ports == "8700-8799"
 
 
 def test_a_new_memory_cap_restarts_nothing() -> None:

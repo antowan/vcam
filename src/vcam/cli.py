@@ -1647,19 +1647,28 @@ def capture_server(
     ] = None,
     host: HostOption = None,
     port: Annotated[int, typer.Option("--port", "-p", help="RTSP port to listen on.")] = 8600,
+    udp_ports: Annotated[
+        str | None,
+        typer.Option("--udp-ports", help="UDP ports for readers over UDP, FIRST-LAST."),
+    ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Verbose logging.")] = False,
 ) -> None:
-    """Serve the exact streams of every capture camera (spawned by vcam run)."""
+    """Serve capture cameras and relayed copies on the engine's RTSP port (spawned by vcam run)."""
     _setup_logging(verbose)
 
     import signal
     import threading
 
     from .capture_server import CaptureServer
+    from .rtp_sender import PortRange, parse_port_range
     from .rtsp_replay import ReplayServer
 
     try:
-        server = ReplayServer(host=host or "0.0.0.0", port=port, loopback=True)
+        ports = PortRange(*parse_port_range(udp_ports)) if udp_ports else None
+    except ValueError as exc:
+        raise _fail(str(exc)) from exc
+    try:
+        server = ReplayServer(host=host or "0.0.0.0", port=port, loopback=True, udp_ports=ports)
     except OSError as exc:
         raise _fail(f"could not bind RTSP port {port}: {exc}") from exc
     stop = threading.Event()

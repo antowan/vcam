@@ -111,6 +111,7 @@ captures:
   port: 8600                  # the capture port; default shown
   # host: 192.168.1.20        # listen address; default server.host
   # max_memory: 2GB           # cap on the parsed captures held in memory
+  # udp_ports: 8700-8799      # where readers over UDP get their packets from
 cameras:
   - id: lobby
     sensors: [{id: cam, source: media/lobby.pcap}]
@@ -183,10 +184,11 @@ Rule 6 of the model, "A camera has one RTSP port", becomes:
 | `captures.port` | `8600` | Must differ from every camera, server and replay port |
 | `captures.host` | `server.host` | The address the capture server listens on: an IPv4 address of this machine or a host name. Unless it is `0.0.0.0` or `127.0.0.1`, the server also listens on `127.0.0.1` at the same port, for derived streams. Exact-stream URLs name it |
 | `captures.max_memory` | `2GB` | Cap on the parsed captures the capture server holds, as bytes or with a unit (`512MB`, `1GiB`) |
+| `captures.udp_ports` | `8700-8799` | UDP ports, `FIRST-LAST`, the capture server sends from to readers that ask for UDP: two per track and reader, so the default serves 50 at once. A container or a firewall opens this range; MediaMTX's UDP ports never overlap it. A reader that finds every pair taken gets `500` to its `SETUP` and can read over TCP |
 
-A new `captures.host` restarts every capture camera, derived streams
-included, like a new `captures.port`; the plan gives them the reason `the
-capture server's settings change`. A plan whose `captures.host` is not an
+A new `captures.host` or `captures.udp_ports` restarts every capture camera,
+derived streams included, like a new `captures.port`; the plan gives them the
+reason `the capture server's settings change`. A plan whose `captures.host` is not an
 address of this machine is refused with `409 listener_unavailable`. A new
 `captures.max_memory` restarts nothing: admission checks the next plans
 against it.

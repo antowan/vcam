@@ -35,7 +35,12 @@ ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/cam1
 ```
 
 Capture cameras serve their exact streams on port 8600: add `-p 8600:8600`
-(or the port in `captures.port`) when you use them.
+(or the port in `captures.port`) when you use them. A reader of those streams
+that asks for UDP gets its packets from the ports in `captures.udp_ports`
+(8700-8799 by default): publish them too, `-p 8700-8799:8700-8799/udp`, or
+read over TCP (`-rtsp_transport tcp`). With Docker Desktop (macOS, Windows),
+packets over UDP do not come back to a reader on the host, whatever is
+published: read over TCP there.
 
 Generate throwaway sample clips without a local ffmpeg:
 

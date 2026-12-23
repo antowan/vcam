@@ -27,6 +27,16 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`captures.udp_ports`: a fixed UDP range for the engine's RTSP port.** A
+  reader of a capture camera's exact stream that asks for UDP now gets its
+  packets from a port of `captures.udp_ports`, `8700-8799` by default, instead
+  of any free port, so a container or a firewall can open them. The image
+  declares the range; publish it with `-p 8700-8799:8700-8799/udp`. MediaMTX's
+  UDP ports never overlap it, and a new range restarts the capture cameras
+  (#161).
+
 ### Removed
 
 - **Python 3.11 is no longer supported; vcam requires Python 3.12 or later.**

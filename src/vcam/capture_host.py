@@ -44,6 +44,8 @@ class CaptureHost:
     status_file: Path
     bind: str = "0.0.0.0"
     """The address it listens on (``captures.host``); it serves loopback as well."""
+    udp_ports: str | None = None
+    """Where its readers over UDP get their server ports (``captures.udp_ports``)."""
     programs: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def write(self) -> None:

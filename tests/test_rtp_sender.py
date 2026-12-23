@@ -6,7 +6,9 @@ import socket
 import threading
 import time
 
-from vcam.rtp_sender import Pacer, RtpSender, bind_rtp_pair
+import pytest
+
+from vcam.rtp_sender import Pacer, PortRange, RtpSender, bind_rtp_pair, parse_port_range
 
 
 def test_wait_until_blocks_until_the_deadline() -> None:
@@ -138,3 +140,40 @@ def test_bind_rtp_pair_is_even_then_odd() -> None:
     finally:
         rtp_sender.close()
         rtcp_sender.close()
+
+
+def test_a_port_range_is_first_dash_last_with_a_pair_in_it() -> None:
+    assert parse_port_range("8700-8799") == (8700, 8799)
+    for value in ("8700", "8799-8700", "a-b", "0-10", "8701-8702", "70000-70010"):
+        with pytest.raises(ValueError, match="port range"):
+            parse_port_range(value)
+
+
+def test_a_port_range_hands_out_even_pairs_until_it_runs_out() -> None:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    probe.bind(("127.0.0.1", 0))
+    base = probe.getsockname()[1] // 2 * 2 + 100
+    probe.close()
+    ports = PortRange(base, base + 3)
+    pairs = [ports.bind("127.0.0.1"), ports.bind("127.0.0.1")]
+    try:
+        assert sorted(rtp_sender.port for rtp_sender, _ in pairs) == [base, base + 2]
+        assert all(rtcp.port == rtp_sender.port + 1 for rtp_sender, rtcp in pairs)
+        with pytest.raises(OSError, match="in use"):
+            ports.bind("127.0.0.1")
+    finally:
+        for rtp_sender, rtcp in pairs:
+            rtp_sender.close()
+            rtcp.close()
+    again = ports.bind("127.0.0.1")
+    again[0].close()
+    again[1].close()
+
+
+def test_a_port_from_a_range_is_never_shared() -> None:
+    first = RtpSender("127.0.0.1", 0, reuse=False)
+    try:
+        with pytest.raises(OSError):
+            RtpSender("127.0.0.1", first.port, reuse=False)
+    finally:
+        first.close()
