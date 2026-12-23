@@ -27,6 +27,15 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Removed
+
+- **Python 3.11 is no longer supported; vcam requires Python 3.12 or later.**
+  A new `uv tool install` picks a suitable Python by itself. One made with
+  Python 3.11 keeps it and refuses this version: install again with
+  `--python 3.12`. Tests now run on the versions vcam ships with, 3.12 and
+  3.14, and on the newest release, 3.15; 3.13 is expected to work and is not
+  tested (#175).
+
 ## [0.12.1] - 2026-12-22
 
 Two fixes, with no change to the API: a stream with no encoder runs with an
