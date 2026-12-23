@@ -53,6 +53,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **A reader over TCP that pauses gets its stream back.** On the engine's own
+  RTSP port, a reader of a capture camera's exact stream, or of a capture
+  replay, that took nothing for half a second never got another packet, on a
+  connection that stayed open. It now goes on where it was, and one that takes
+  nothing for 10 seconds is disconnected, as on MediaMTX's port (#181).
+
 - **Packets over TCP from the engine's own RTSP port leave at once.** On
   Linux, about 5 % of the packets of a capture camera's exact stream, or of a
   capture replay, reached a TCP reader some 40 ms late: the end of a frame

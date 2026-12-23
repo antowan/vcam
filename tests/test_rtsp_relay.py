@@ -17,7 +17,7 @@ import pytest
 
 from captures import rtp_packet, rtp_series, write_udp_capture
 from test_rtsp_replay import RtspClient
-from vcam import replay_source, rtp, rtsp_relay
+from vcam import replay_source, rtp, rtsp_relay, rtsp_replay
 from vcam.capture_server import CaptureServer, read_json, write_json
 from vcam.netfaults import NetworkFaults
 from vcam.rtp_sender import PortRange
@@ -303,31 +303,24 @@ def test_a_slow_reader_holds_back_nobody(relay, upstream) -> None:
         stuck.close()
 
 
-def test_the_packets_a_slow_reader_loses_are_reported(relay, tmp_path, monkeypatch) -> None:
-    """A reader that stops reading, then reads on, misses what its entry says and no more."""
-    monkeypatch.setattr(rtsp_relay, "QUEUE_LIMIT", 50)
-    path = tmp_path / "large.pcap"
-    large = [
+@pytest.fixture
+def heavy(tmp_path, monkeypatch) -> Iterator[ReplayServer]:
+    """A clean stream of 2.8 MB/s, which fills a reader's socket buffers in a moment.
+
+    The server's read poll is shortened, so a blocked reader outlasts it many times.
+    """
+    monkeypatch.setattr(rtsp_replay, "READ_TIMEOUT", 0.05)
+    path = tmp_path / "heavy.pcap"
+    packets = [
         rtp_packet(sequence=1000 + n, timestamp=90000 + 3000 * n, payload=bytes(1400))
         for n in range(PACKETS)
     ]
-    write_udp_capture(path, packets=large, interval=0.0005)
+    write_udp_capture(path, packets=packets, interval=0.0005)
     server = ReplayServer(host="127.0.0.1", port=0)
     server.start()
-    try:
-        publish(server, replay_source.load(path))
-        copy(relay, server, faults=NetworkFaults())
-        reader = play_tcp(relay)
-        first = sequences(reader.interleaved(1))
-        # It reads nothing: the socket buffers fill, then its queue in the relay.
-        assert wait_for(lambda: slow_drops(relay) > 100, timeout=20)
-        # It catches up: past the queue, every packet comes again.
-        read = first + sequences(reader.interleaved(4000))
-        lost = slow_drops(relay)
-        assert gaps(read) == lost > 100
-        reader.close()
-    finally:
-        server.shutdown()
+    publish(server, replay_source.load(path))
+    yield server
+    server.shutdown()
 
 
 def slow_drops(server: ReplayServer) -> int:
@@ -335,6 +328,48 @@ def slow_drops(server: ReplayServer) -> int:
     dropped = entry["slow_drops"]
     assert isinstance(dropped, int)
     return dropped
+
+
+def test_the_packets_a_slow_reader_loses_are_reported(relay, heavy, monkeypatch) -> None:
+    """A reader that stops reading, then reads on, misses what its entry says and no more."""
+    monkeypatch.setattr(rtsp_relay, "QUEUE_LIMIT", 50)
+    copy(relay, heavy, faults=NetworkFaults())
+    reader = play_tcp(relay)
+    try:
+        read = sequences(reader.interleaved(1))
+        # It reads nothing: the socket buffers fill, then its queue in the relay.
+        assert wait_for(lambda: slow_drops(relay) > 1000, timeout=20)
+
+        def caught_up() -> bool:
+            read.extend(sequences(reader.interleaved(500)))
+            return gaps(read) == slow_drops(relay)
+
+        assert wait_for(caught_up, timeout=20)
+        assert gaps(read) > 1000
+    finally:
+        reader.close()
+
+
+def test_a_reader_of_a_capture_that_pauses_misses_nothing(heavy) -> None:
+    reader = play_tcp(heavy)
+    try:
+        read = sequences(reader.interleaved(1))
+        time.sleep(3)  # longer than the socket buffers hold, and than many read polls
+        read += sequences(reader.interleaved(8000))
+        assert gaps(read) == 0
+    finally:
+        reader.close()
+
+
+def test_a_reader_that_takes_nothing_for_long_is_disconnected(relay, heavy, monkeypatch) -> None:
+    monkeypatch.setattr(rtsp_replay, "WRITE_TIMEOUT", 0.3)
+    copy(relay, heavy, faults=NetworkFaults())
+    reader = play_tcp(relay)
+    try:
+        assert relay.readers("gate/main") == 1
+        assert wait_for(lambda: relay.readers("gate/main") == 0, timeout=20)
+    finally:
+        reader.close()
 
 
 # -- authentication ---------------------------------------------------------------
