@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from . import devices, encoders
-from .capture_host import CaptureHost, CaptureProgram, program_routes
+from .capture_host import CaptureHost, CaptureProgram, program_routes, served_copies
 from .errors import SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
@@ -35,6 +35,7 @@ from .mediamtx import (
 from .models import (
     CameraSpec,
     CameraStack,
+    NetworkCopySpec,
     ReplaySpec,
     SimulationMode,
     SimulationSpec,
@@ -441,10 +442,30 @@ class Supervisor:
         self.capture_hosts[port] = host
         return host
 
+    def _sync_copies(self, stack: CameraStack | None) -> None:
+        """Serve the faulted copies ``stack`` declares (none for ``None``), in place.
+
+        Each capture server gets its new copies in one rewrite of its programs
+        file: a copy added, changed or removed restarts nothing, its stream
+        included, and the readers of a copy whose faults change stay connected.
+        """
+        wanted = served_copies(stack) if stack is not None else {}
+        for copy in stack.enabled_copies if stack is not None else []:
+            self._capture_host(copy.port, copy.host or self.stack.server.host, copy.udp_ports)
+        for port, host in self.capture_hosts.items():
+            host.set_copies(wanted.get(port, {}))
+
+    def copy_report(self, copy: NetworkCopySpec) -> dict[str, Any]:
+        """The observed state of a faulted copy, as its capture server reports it."""
+        host = self.capture_hosts.get(copy.port)
+        if host is None:
+            return {"state": "stopped"}
+        return host.copy_report(copy.name)
+
     def _prune_capture_hosts(self) -> None:
-        """Stop capture servers left with no program, freeing their ports."""
+        """Stop capture servers left with nothing to serve, freeing their ports."""
         for port, host in list(self.capture_hosts.items()):
-            if not host.programs:
+            if not host.serves:
                 host.process.stop()
                 del self.capture_hosts[port]
 
@@ -472,6 +493,7 @@ class Supervisor:
                 replay.port, replay.host or stack.server.host, replay.udp_ports
             ),
             spec=spec,
+            path=replay.path,
         )
         return ReplayRuntime(
             replay=replay,
@@ -766,6 +788,7 @@ class Supervisor:
                 continue
             if not self._start_replay(replay) and strict:
                 raise SupervisorError(f"could not start replay {replay.replay.name}")
+        self._sync_copies(self.stack)
 
         if self.verify:
             self._verify_streams()
@@ -897,6 +920,7 @@ class Supervisor:
             *(process.stop for process, _ in self._publishers()),
             *(group.stop for group in self.sync_groups),
             *(server.stop for server in self.servers),
+            lambda: self._sync_copies(None),
             self._prune_capture_hosts,
         ]
         errors = []
@@ -1322,6 +1346,7 @@ class Supervisor:
             self.replays.append(replay)
             if not self._start_replay(replay):
                 failures[f"replay {key[1]}@{key[0]}"] = "replay failed to start"
+        self._sync_copies(stack)
         self._prune_capture_hosts()
         if failures:
             raise ApplyError(failures)
@@ -1686,6 +1711,11 @@ class Supervisor:
                     "held": replay.process.held,
                 }
                 for replay in self.replays
+            ],
+            "network_copies": [
+                {"name": copy.name, "url": self.stack.copy_url(copy, with_credentials=False)}
+                | self.copy_report(copy)
+                for copy in self.stack.enabled_copies
             ],
             **(
                 {

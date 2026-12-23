@@ -34,6 +34,7 @@ from .models import (
     CameraStack,
     ControlSpec,
     IngestSpec,
+    NetworkCopySpec,
     ReplaySpec,
     SensorFormat,
     ServerSpec,
@@ -44,6 +45,7 @@ from .models import (
     VideoSettings,
     render_problems,
 )
+from .netfaults import NetworkFaults
 from .rtp_sender import parse_port_range
 from .sources import (
     CAPTURE_SUFFIXES,
@@ -205,6 +207,35 @@ class SensorSpec(BaseModel):
         )
 
 
+class StreamNetwork(NetworkFaults):
+    """A stream's faulted copy: the faults of its link, and where it is served.
+
+    The copy is served by the engine's own RTSP port (``captures.port``),
+    beside the stream, which stays untouched. ``network: {}`` serves a copy
+    with no fault yet (docs/camera-model.md, "Network faults").
+    """
+
+    path: str | None = Field(
+        default=None,
+        description=(
+            "Where the copy is served on the capture port: the stream's own path when "
+            "unset, `<path>-net` for a capture camera's exact stream"
+        ),
+    )
+
+    @field_validator("path")
+    @classmethod
+    def _check_path(cls, value: str | None) -> str | None:
+        if value is not None and not PATH_RE.fullmatch(value):
+            raise ValueError(f"network path {value!r} must be ID segments joined by '/'")
+        return value
+
+    @property
+    def faults(self) -> NetworkFaults:
+        """The faults alone, without where the copy is served."""
+        return NetworkFaults.model_validate(self.model_dump(exclude={"path"}))
+
+
 class StreamSpec(BaseModel):
     """One published rendition of one sensor at one RTSP path."""
 
@@ -218,6 +249,10 @@ class StreamSpec(BaseModel):
     video: VideoSettings | None = None
     audio: bool = False
     transport: Transport = Transport.TCP
+    network: StreamNetwork | None = Field(
+        default=None,
+        description="A faulted copy of the stream, on the engine's own RTSP port",
+    )
 
     @field_validator("name")
     @classmethod
@@ -694,6 +729,17 @@ class StackV2(BaseModel):
                 if key in seen:
                     raise ValueError(f"duplicate stream path: rtsp://...:{key[0]}/{key[1]}")
                 seen.add(key)
+        for camera in self.cameras:
+            for stream in camera.streams:
+                if stream.network is None:
+                    continue
+                key = (self.captures.port, self.network_path(camera, stream))
+                if key in seen:
+                    raise ValueError(
+                        f"camera {camera.id!r}: stream {stream.name!r}: the path of its network "
+                        f"copy, rtsp://...:{key[0]}/{key[1]}, is already used; set network.path"
+                    )
+                seen.add(key)
         self._check_capture_port()
 
         cameras = {camera.id: camera for camera in self.cameras}
@@ -915,6 +961,24 @@ class StackV2(BaseModel):
         """Where ``stream`` is served: exact streams on the capture port."""
         return self.captures.port if camera.is_exact(stream) else self.effective_port(camera)
 
+    @property
+    def has_network(self) -> bool:
+        """Whether any stream has a faulted copy, which the capture server serves."""
+        return any(
+            stream.network is not None for camera in self.cameras for stream in camera.streams
+        )
+
+    def network_path(self, camera: CameraV2, stream: StreamSpec) -> str:
+        """Where ``stream``'s faulted copy is served on the capture port.
+
+        Its own path, which is free there, unless it is an exact stream,
+        which is already served on that port: then ``<path>-net``.
+        """
+        if stream.network is not None and stream.network.path is not None:
+            return stream.network.path
+        path = camera.stream_path(stream)
+        return f"{path}-net" if camera.is_exact(stream) else path
+
     def ports_in_use(self) -> dict[int, str]:
         """The RTSP and API ports the document takes, other than the capture port, by owner."""
         taken = {
@@ -928,7 +992,7 @@ class StackV2(BaseModel):
         return taken
 
     def _check_capture_port(self) -> None:
-        if not any(camera.kind == "capture" for camera in self.cameras):
+        if not any(camera.kind == "capture" for camera in self.cameras) and not self.has_network:
             return
         port = self.captures.port
         taken = self.ports_in_use()
@@ -1164,6 +1228,7 @@ def to_v1(stack: StackV2) -> CameraStack:
         )
     cameras: list[CameraSpec] = []
     captures: list[ReplaySpec] = []
+    copies = [copy for camera in stack.cameras for copy in network_copies(stack, camera)]
     for camera in stack.cameras:
         if camera.kind == "capture":
             programs, derived = _capture_camera(stack, camera)
@@ -1224,8 +1289,44 @@ def to_v1(stack: StackV2) -> CameraStack:
         control=stack.control,
         cameras=cameras,
         replays=[*replays, *captures],
+        network_copies=copies,
         capture_max_memory=int(stack.captures.max_memory) if captures else None,
     )
+
+
+def network_copies(stack: StackV2, camera: CameraV2) -> list[NetworkCopySpec]:
+    """The faulted copy of each of ``camera``'s streams with a ``network`` block.
+
+    An exact stream's copy is a route of the capture program that plays it;
+    any other stream's is a relay of its MediaMTX path, read where MediaMTX
+    listens (loopback when it listens on every interface) with the
+    credentials its readers need.
+    """
+    host = stack.server.host
+    host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    if ":" in host:
+        host = f"[{host}]"
+    copies: list[NetworkCopySpec] = []
+    for stream in camera.streams:
+        if stream.network is None:
+            continue
+        exact = camera.is_exact(stream)
+        path = camera.stream_path(stream)
+        copies.append(
+            NetworkCopySpec(
+                name=f"{camera.id}/{stream.name}@network",
+                port=stack.captures.port,
+                path=stack.network_path(camera, stream),
+                faults=stream.network.faults,
+                enabled=camera.enabled,
+                auth=camera.auth,
+                host=stack.captures.host,
+                udp_ports=stack.captures.udp_ports,
+                program=f"{camera.id}/{stream.sensor}" if exact else None,
+                upstream=None if exact else f"rtsp://{host}:{stack.effective_port(camera)}/{path}",
+            )
+        )
+    return copies
 
 
 def _runtime_mode(stream: StreamSpec, *, device: bool, clocked: bool) -> StreamMode:

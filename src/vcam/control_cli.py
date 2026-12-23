@@ -38,6 +38,7 @@ from .control_cli_plan import print_plan
 from .control_client import ControlClient, ControlClientError
 from .control_client_v2 import Action, ControlClientV2, served_versions
 from .errors import SupervisorError
+from .network_table import network_rows, network_table
 from .sources import display_source, is_input_ref, parse_input_ref, parse_source
 
 console = Console()
@@ -648,16 +649,26 @@ def list_online(remote: Remote, host: str | None, as_json: bool) -> None:
         cameras = remote.get("cameras")
         replays = remote.get("replays")
         links = remote.get(_urls_path(host, True)) if host else None
+        copies = network_rows(remote.v2.cameras()) if remote.v2_config and remote.v2 else []
     camera_rows = _items(cameras, "cameras")
     replay_rows = _items(replays, "replays")
     if links is not None:
         _readdress(camera_rows, replay_rows, links)
     if as_json:
-        _emit({"revision": cameras.get("revision"), "cameras": camera_rows, "replays": replay_rows})
+        _emit(
+            {
+                "revision": cameras.get("revision"),
+                "cameras": camera_rows,
+                "replays": replay_rows,
+                **({"network": copies} if copies else {}),
+            }
+        )
         return
     print_cameras(camera_rows)
     if replay_rows:
         print_replays(replay_rows)
+    if copies:
+        console.print(network_table(copies))
 
 
 def urls_online(remote: Remote, host: str | None, all_cameras: bool, as_json: bool) -> None:

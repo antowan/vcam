@@ -18,6 +18,7 @@ from pydantic import (
     model_validator,
 )
 
+from .netfaults import NetworkFaults
 from .rtp_sender import parse_port_range
 from .sources import LIVE_READ_TIMEOUT, is_device_source, is_live_source, parse_source
 
@@ -497,6 +498,44 @@ class ReplaySpec(BaseModel):
         return self.name
 
 
+class NetworkCopySpec(BaseModel):
+    """A stream's faulted copy, on the capture server's port. Set by version 2 configurations.
+
+    A copy of a capture camera's exact stream is one more route of the
+    capture program that plays it (``program``); a copy of any other stream
+    is a relay program that reads the stream from MediaMTX on loopback
+    (``upstream``). Either way its readers get their packets through their
+    own fault stage (``faults``), and the stream itself is left untouched.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(description="`<camera>/<stream>@network`, the copy's program name")
+    port: int = Field(gt=0, le=65535, description="The capture server's port")
+    path: str = Field(description="Where the copy is served on `port`")
+    faults: NetworkFaults
+    enabled: bool = True
+    auth: AuthSpec | None = Field(
+        default=None, description="Credentials readers of the copy need, in place of the server's"
+    )
+    host: str | None = Field(default=None, description="The capture server's address")
+    udp_ports: str | None = Field(default=None, description="The capture server's UDP range")
+    program: str | None = Field(
+        default=None, description="The capture program that serves the copy in-process"
+    )
+    upstream: str | None = Field(
+        default=None, description="The stream's loopback URL, which a relay program reads"
+    )
+
+    @model_validator(mode="after")
+    def _check_source(self) -> NetworkCopySpec:
+        if (self.program is None) == (self.upstream is None):
+            raise ValueError(f"network copy {self.name!r} needs one of program and upstream")
+        if not PATH_RE.fullmatch(self.path):
+            raise ValueError(f"network copy path {self.path!r} must be ID segments joined by '/'")
+        return self
+
+
 class ServerSpec(BaseModel):
     """MediaMTX server settings shared by all cameras."""
 
@@ -672,6 +711,10 @@ class CameraStack(BaseModel):
     control: ControlSpec = Field(default_factory=ControlSpec)
     cameras: list[CameraSpec] = Field(default_factory=list)
     replays: list[ReplaySpec] = Field(default_factory=list)
+    network_copies: list[NetworkCopySpec] = Field(
+        default_factory=list,
+        description="Faulted copies of streams. Set by version 2 configurations (`network`).",
+    )
     capture_max_memory: int | None = Field(
         default=None,
         gt=0,
@@ -750,6 +793,22 @@ class CameraStack(BaseModel):
                 raise ValueError(f"port {replay.port} is claimed by two replays")
             replay_ports.add(replay.port)
         replay_ports |= capture_ports
+        programs = {(r.port, r.name) for r in self.replays if r.capture}
+        for copy in self.network_copies:
+            if copy.program is not None and (copy.port, copy.program) not in programs:
+                raise ValueError(
+                    f"network copy {copy.name!r} names capture program {copy.program!r}, "
+                    f"which is not on port {copy.port}"
+                )
+            if copy.port in camera_ports or copy.port in replay_ports - capture_ports:
+                raise ValueError(
+                    f"network copy {copy.name!r} uses port {copy.port}, which is not the "
+                    "capture server's"
+                )
+            if (copy.port, copy.path) in capture_paths:
+                raise ValueError(f"duplicate capture path: rtsp://...:{copy.port}/{copy.path}")
+            capture_paths.add((copy.port, copy.path))
+        replay_ports |= {copy.port for copy in self.network_copies}
         if self.ingest is not None and self.ingest.rtsp_port in camera_ports | replay_ports:
             raise ValueError("ingest RTSP port must not overlap camera or replay ports")
         return self
@@ -761,6 +820,25 @@ class CameraStack(BaseModel):
     @property
     def enabled_replays(self) -> list[ReplaySpec]:
         return [replay for replay in self.replays if replay.enabled]
+
+    @property
+    def enabled_copies(self) -> list[NetworkCopySpec]:
+        return [copy for copy in self.network_copies if copy.enabled]
+
+    def copy_auth(self, copy: NetworkCopySpec) -> AuthSpec | None:
+        """Credentials a reader of ``copy`` needs: its camera's own, else the server's."""
+        return copy.auth or self.server.auth
+
+    def copy_url(
+        self, copy: NetworkCopySpec, host: str | None = None, *, with_credentials: bool = True
+    ) -> str:
+        """Public URL of a stream's faulted copy, on the capture server."""
+        display_host = host or self.display_host(copy.host)
+        credentials = ""
+        auth = self.copy_auth(copy)
+        if with_credentials and auth is not None:
+            credentials = f"{quote(auth.username, safe='')}:{quote(auth.password, safe='')}@"
+        return f"rtsp://{credentials}{display_host}:{copy.port}/{copy.path}"
 
     def effective_port(self, camera: CameraSpec) -> int:
         """RTSP port actually used by a camera (its override or the server's default)."""

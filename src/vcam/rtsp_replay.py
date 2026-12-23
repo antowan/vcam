@@ -981,6 +981,15 @@ class ReplayServer:
         program = self.programs.get(name)
         return len(self._connections_of(program)) if program is not None else 0
 
+    def readers_by_path(self, name: str) -> dict[str, int]:
+        """How many readers program ``name`` has on each of its paths."""
+        program = self.programs.get(name)
+        counts: dict[str, int] = {}
+        for connection in self._connections_of(program) if program is not None else []:
+            if connection.route is not None:
+                counts[connection.route.path] = counts.get(connection.route.path, 0) + 1
+        return counts
+
     def faulted_readers(self, name: str) -> list[dict[str, object]]:
         """What the network faults did to each reader of program ``name`` that has some."""
         program = self.programs.get(name)

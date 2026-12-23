@@ -33,6 +33,7 @@ from .model_v2 import (
     StackV2,
     StreamSpec,
     migrate_v1,
+    network_copies,
 )
 from .models import CameraSpec, CameraStack, SimulationSpec, StreamMode, VideoSettings
 from .reconcile import CameraKey, ChangePlan, Rejection, capture_memory
@@ -62,6 +63,7 @@ CAPABILITIES = [
     "ingest-feeds",
     "input-previews",
     "media-paths",
+    "network-faults",
     "network-inputs",
     "onvif-discovery",
     "onvif-host-match",
@@ -148,6 +150,7 @@ class V2Views:
         self.engine_running = snapshot.get("engine") == "running"
         self.live = {(c["port"], c["name"]): c for c in snapshot.get("cameras", [])}
         self.live_replays = {(r["port"], r["name"]): r for r in snapshot.get("replays", [])}
+        self.live_copies: dict[str, dict[str, Any]] = snapshot.get("network_copies") or {}
         self.v1_cameras = {(target.effective_port(c), c.name): c for c in target.cameras}
 
     # -- helpers ------------------------------------------------------------------
@@ -184,7 +187,42 @@ class V2Views:
         """The capture-server program that plays ``camera``'s capture ``sensor``."""
         return (self.stack.captures.port, f"{camera.id}/{sensor}")
 
+    def network_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any] | None:
+        """The faulted copy of ``stream``, as its capture server reports it.
+
+        ``readers`` counts the copy's readers, which the stream's own count
+        leaves out; ``connections`` gives, per reader, what its faults did:
+        packets ``sent`` and ``dropped`` (``lost``, ``queue_drops``,
+        ``outage_drops``), ``duplicated``, ``reordered``, the ``queued``
+        depth, and its ``outage`` (``up``, ``stalled`` or ``reset``).
+        """
+        if stream.network is None:
+            return None
+        live = self.live_copies.get(f"{camera.id}/{stream.name}@network")
+        if not camera.enabled:
+            status = "stopped"
+        elif live is not None:
+            status = stream_status(live.get("state"))
+        else:
+            status = "starting" if self.engine_running else "stopped"
+        return {
+            "status": status,
+            "url": self.url(
+                self.stack.captures.port, self.stack.network_path(camera, stream), exact=True
+            ),
+            "readers": live.get("readers", 0) if live else 0,
+            "connections": live.get("connections", []) if live else [],
+            # A relay's read of the stream itself: reading, connecting or idle.
+            "upstream": live.get("upstream") if live else None,
+            "last_error": (live.get("last_error") or live.get("upstream_error")) if live else None,
+        }
+
     def stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
+        state = self._stream_state(camera, stream)
+        state["network"] = self.network_state(camera, stream)
+        return state
+
+    def _stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
         port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
         if camera.is_exact(stream):
             return self._exact_state(camera, stream, port, path)
@@ -398,6 +436,20 @@ class V2Views:
                     }
                     for stream in camera.streams
                 ]
+                links += [
+                    {
+                        "camera": camera.id,
+                        "stream": stream.name,
+                        "kind": "network",
+                        "url": self.url(
+                            self.stack.captures.port,
+                            self.stack.network_path(camera, stream),
+                            exact=True,
+                        ),
+                    }
+                    for stream in camera.streams
+                    if stream.network is not None
+                ]
         links += [
             {
                 "replay": replay.id,
@@ -568,6 +620,11 @@ def _stream(stack: StackV2, camera: CameraV2, stream: StreamSpec) -> dict[str, A
         "video": stream.video.model_dump(mode="json") if stream.video else None,
         "audio": stream.audio,
         "transport": stream.transport.value,
+        "network": (
+            stream.network.model_dump(mode="json", exclude_defaults=True)
+            if stream.network is not None
+            else None
+        ),
     }
 
 
@@ -707,6 +764,8 @@ def camera_document(
                 stream["video"] = _compact(stream["video"])
                 if stream["video"] == _compact(VideoSettings().model_dump(mode="json")):
                     stream["video"] = None
+            if isinstance(stream.get("network"), dict):
+                stream["network"] = _compact(stream["network"])
             kept = stored_streams.get(stream.get("name"))
             if "source" not in stream and kept is not None and kept.get("source") is not None:
                 stream["source"] = kept["source"]
@@ -981,6 +1040,7 @@ def impact(
             {"port": port, "effect": "restart" if everything else "none"} for port in server_ports
         ],
         "replays": replays,
+        "network": network_effects(before, after),
         "restart_required": list(plan.restart_required),
         "media_paths": [
             {
@@ -995,6 +1055,43 @@ def impact(
         **notes,
         **(capture_notes(after, target) if target is not None else {}),
     }
+
+
+def _copies_by_stream(stack: StackV2, camera: CameraV2) -> list[tuple[StreamSpec, Any]]:
+    streams = [stream for stream in camera.streams if stream.network is not None]
+    return list(zip(streams, network_copies(stack, camera), strict=True))
+
+
+def network_effects(before: StackV2, after: StackV2) -> list[dict[str, Any]]:
+    """What happens to each stream's faulted copy: ``add``, ``update`` or ``remove``.
+
+    Each applies in place: the stream itself never restarts for it, and the
+    readers of a copy whose faults change stay connected. A copy is compared
+    as the engine serves it, so a new camera port or credentials, which the
+    copy reads its stream with, is an ``update`` too.
+    """
+
+    def copies(stack: StackV2) -> dict[tuple[str, str], Any]:
+        return {
+            (camera.id, stream.name): copy.model_dump(mode="json")
+            for camera in stack.cameras
+            if camera.enabled
+            for stream, copy in _copies_by_stream(stack, camera)
+        }
+
+    old, new = copies(before), copies(after)
+    effects: list[dict[str, Any]] = []
+    for key in [*old, *(k for k in new if k not in old)]:
+        if key not in new:
+            effect = "remove"
+        elif key not in old:
+            effect = "add"
+        elif old[key] != new[key]:
+            effect = "update"
+        else:
+            continue
+        effects.append({"camera": key[0], "stream": key[1], "effect": effect})
+    return effects
 
 
 def capture_notes(stack: StackV2, target: CameraStack) -> dict[str, dict[str, Any]]:

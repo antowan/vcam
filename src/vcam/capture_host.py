@@ -2,7 +2,10 @@
 
 The server itself is :mod:`vcam.capture_server`. A :class:`CaptureHost` owns its
 process and the programs file it reads; a :class:`CaptureProgram` is one capture
-sensor on it, which the supervisor starts and stops like any replay.
+sensor on it, which the supervisor starts and stops like any replay. A stream's
+faulted copy (:class:`~vcam.models.NetworkCopySpec`) is a route of a capture
+program or a relay program of its own; the host keeps them apart from the
+programs, so a change of faults rewrites the file once and restarts nothing.
 """
 
 from __future__ import annotations
@@ -15,8 +18,11 @@ from pathlib import Path
 from typing import Any
 
 from .capture_server import read_json, spec_hash, write_json
-from .models import AuthSpec, ReplaySpec
+from .models import AuthSpec, CameraStack, NetworkCopySpec, ReplaySpec
 from .processes import ManagedProcess
+
+#: What a reader of a faulted copy meets, as the observed state names it.
+OUTAGE_STATES = {"up": "up", "stall": "stalled", "reset": "reset"}
 
 
 def program_routes(replay: ReplaySpec, auth: AuthSpec | None) -> list[dict[str, Any]]:
@@ -28,6 +34,52 @@ def program_routes(replay: ReplaySpec, auth: AuthSpec | None) -> list[dict[str, 
     if replay.internal:
         routes.append({"path": replay.internal_path, "loopback_only": True, "track": replay.track})
     return routes
+
+
+def copy_route(copy: NetworkCopySpec, auth: AuthSpec | None) -> dict[str, Any]:
+    """The route that serves ``copy``, with the credentials its readers need."""
+    credentials = {"username": auth.username, "password": auth.password} if auth else {}
+    return {
+        "path": copy.path,
+        **credentials,
+        "network": copy.faults.model_dump(mode="json", exclude_defaults=True),
+    }
+
+
+def relay_program(
+    copy: NetworkCopySpec, auth: AuthSpec | None, upstream_auth: AuthSpec | None
+) -> dict[str, Any]:
+    """The relay program that serves ``copy`` of a MediaMTX stream."""
+    assert copy.upstream is not None
+    credentials = (
+        {"username": upstream_auth.username, "password": upstream_auth.password}
+        if upstream_auth
+        else {}
+    )
+    return {
+        "name": copy.name,
+        "relay": {"url": copy.upstream, **credentials},
+        "routes": [copy_route(copy, auth)],
+    }
+
+
+def served_copies(stack: CameraStack) -> dict[int, dict[str, NetworkCopy]]:
+    """The faulted copies ``stack`` declares, by capture port and name, as hosts serve them.
+
+    A copy of an exact stream is a route of its capture program; any other
+    copy is a relay program that reads its stream as its readers would.
+    """
+    wanted: dict[int, dict[str, NetworkCopy]] = {}
+    for copy in stack.enabled_copies:
+        auth = stack.copy_auth(copy)
+        route = copy_route(copy, auth)
+        entry = (
+            NetworkCopy(route=route, program=copy.program)
+            if copy.program is not None
+            else NetworkCopy(route=route, relay=relay_program(copy, auth, auth))
+        )
+        wanted.setdefault(copy.port, {})[copy.name] = entry
+    return wanted
 
 
 @dataclass
@@ -47,23 +99,54 @@ class CaptureHost:
     udp_ports: str | None = None
     """Where its readers over UDP get their server ports (``captures.udp_ports``)."""
     programs: dict[str, dict[str, Any]] = field(default_factory=dict)
+    copies: dict[str, NetworkCopy] = field(default_factory=dict)
+    """The faulted copies it serves, by name: routes of programs, or relays."""
+
+    @property
+    def serves(self) -> bool:
+        return bool(self.programs or self.copies)
+
+    def spec(self, name: str) -> dict[str, Any] | None:
+        """Program ``name`` as the server gets it: with the routes of its copies."""
+        relay = self.copies.get(name)
+        if relay is not None and relay.relay is not None:
+            return relay.relay
+        spec = self.programs.get(name)
+        if spec is None:
+            return None
+        routes = [c.route for c in self.copies.values() if c.program == name]
+        return {**spec, "routes": [*spec.get("routes", []), *routes]} if routes else spec
 
     def write(self) -> None:
-        write_json(self.programs_file, {"programs": list(self.programs.values())})
+        names = [*self.programs, *(n for n, c in self.copies.items() if c.relay is not None)]
+        write_json(self.programs_file, {"programs": [self.spec(name) for name in names]})
 
     def put(self, name: str, spec: dict[str, Any]) -> None:
         self.programs[name] = spec
         self.write()
-        if self.process.process is None:
-            self.process.start()
+        self._start()
 
     def drop(self, name: str) -> None:
         if self.programs.pop(name, None) is not None:
             self.write()
 
+    def set_copies(self, copies: dict[str, NetworkCopy]) -> bool:
+        """Serve ``copies`` instead of the current ones, in one rewrite; True if any changed."""
+        if copies == self.copies:
+            return False
+        self.copies = dict(copies)
+        self.write()
+        if self.copies:
+            self._start()
+        return True
+
+    def _start(self) -> None:
+        if self.process.process is None:
+            self.process.start()
+
     def status(self, name: str) -> dict[str, Any] | None:
         """What the server reported for program ``name``'s current spec, if it has yet."""
-        spec = self.programs.get(name)
+        spec = self.spec(name)
         if spec is None or not self.process.running:
             return None
         report = read_json(self.status_file)
@@ -73,6 +156,46 @@ class CaptureHost:
         if not isinstance(program, dict) or program.get("spec") != spec_hash(spec):
             return None  # Not applied yet: the server still plays the previous spec.
         return program
+
+    def copy_report(self, name: str) -> dict[str, Any]:
+        """The observed state of copy ``name``: its readers and what its faults did to each."""
+        copy = self.copies.get(name)
+        if copy is None or (copy.program is not None and copy.program not in self.programs):
+            # Not declared, or its capture program is stopped: so is the copy.
+            return {"state": "stopped"}
+        status = self.status(copy.program or name)
+        if status is None:
+            return {"state": "starting"}
+        if status.get("status") != "running":
+            return {"state": "failed", "last_error": status.get("error")}
+        path = copy.route["path"]
+        readers = [
+            {
+                "peer": entry.get("peer"),
+                "sent": entry.get("sent", 0),
+                "dropped": sum(
+                    int(entry.get(key, 0)) for key in ("lost", "queue_drops", "outage_drops")
+                ),
+                "lost": entry.get("lost", 0),
+                "queue_drops": entry.get("queue_drops", 0),
+                "outage_drops": entry.get("outage_drops", 0),
+                "duplicated": entry.get("duplicated", 0),
+                "reordered": entry.get("reordered", 0),
+                "queued": entry.get("queued", 0),
+                "outage": OUTAGE_STATES.get(str(entry.get("outage")), entry.get("outage")),
+            }
+            for entry in status.get("network", [])
+            if isinstance(entry, dict) and entry.get("path") == path
+        ]
+        report: dict[str, Any] = {
+            "state": "running",
+            "readers": int(status.get("paths", {}).get(path, len(readers))),
+            "connections": readers,
+        }
+        if copy.relay is not None and isinstance(status.get("relay"), dict):
+            report["upstream"] = status["relay"].get("upstream")
+            report["upstream_error"] = status["relay"].get("error")
+        return report
 
     def wait_applied(self, names: set[str], timeout: float, stop: threading.Event) -> None:
         """Wait until the server serves (or failed to serve) every program in ``names``.
@@ -84,6 +207,17 @@ class CaptureHost:
             names = {name for name in names if self.status(name) is None}
             if names:
                 stop.wait(0.1)
+
+
+@dataclass(frozen=True)
+class NetworkCopy:
+    """One faulted copy as its host serves it."""
+
+    route: dict[str, Any]
+    program: str | None = None
+    """The capture program it is a route of, for a copy of an exact stream."""
+    relay: dict[str, Any] | None = None
+    """Its own relay program, for a copy of a MediaMTX stream."""
 
 
 @dataclass
@@ -98,6 +232,8 @@ class CaptureProgram(ManagedProcess):
 
     host: CaptureHost | None = None
     spec: Callable[[], dict[str, Any]] | None = field(default=None, repr=False)
+    path: str | None = None
+    """Its exact stream's path, whose readers it reports (not its copies' or derived streams')."""
 
     @property
     def running(self) -> bool:
@@ -131,9 +267,15 @@ class CaptureProgram(ManagedProcess):
             return {"state": "starting"}
         if status.get("status") != "running":
             return {"state": "failed", "last_error": status.get("error")}
+        paths = status.get("paths")
+        readers = (
+            paths.get(self.path, 0)
+            if isinstance(paths, dict) and self.path is not None
+            else status.get("readers", 0)
+        )
         return {
             "state": "running",
-            "readers": status.get("readers", 0),
+            "readers": readers,
             "late_packets": status.get("late_packets", 0),
             "loops": status.get("loops", 0),
         }
