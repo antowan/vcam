@@ -40,7 +40,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   network`, `vcam list` shows them, and a stream's state reports the copy's
   readers and, per reader, the packets sent, dropped, duplicated and
   reordered, the queue and the outage. A version 1 file that sets `network`
-  is refused (#162).
+  is refused (#162). The guide is [Network faults](docs/network-faults.md)
+  (#163).
 
 - **`captures.udp_ports`: a fixed UDP range for the engine's RTSP port.** A
   reader of a capture camera's exact stream that asks for UDP now gets its
@@ -49,6 +50,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   declares the range; publish it with `-p 8700-8799:8700-8799/udp`. MediaMTX's
   UDP ports never overlap it, and a new range restarts the capture cameras
   (#161).
+
+### Fixed
+
+- **Packets over TCP from the engine's own RTSP port leave at once.** On
+  Linux, about 5 % of the packets of a capture camera's exact stream, or of a
+  capture replay, reached a TCP reader some 40 ms late: the end of a frame
+  waited for the reader to acknowledge its start (#163).
 
 ## [0.12.1] - 2026-12-22
 
