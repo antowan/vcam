@@ -24,7 +24,6 @@ import random
 import re
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Generic, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -130,18 +129,15 @@ class FaultCounters:
         return dict(self.__dict__)
 
 
-T = TypeVar("T")
-
-
 @dataclass
-class _Held(Generic[T]):
+class _Held[T]:
     item: T
     size: int
     remaining: int
 
 
 @dataclass
-class FaultStage(Generic[T]):
+class FaultStage[T]:
     """The faults between a server and one reader.
 
     ``item`` is whatever the caller needs to send a packet later (here, the

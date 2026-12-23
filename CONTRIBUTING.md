@@ -54,12 +54,27 @@ pull request.
 
 | When | What runs |
 |---|---|
-| Pull request, ready for review (not a draft, not only docs) | lint, mypy, tests on Ubuntu (Python 3.11–3.15) and macOS (3.11, 3.12, 3.15), live RTSP checks, Docker build, smoke tests and vulnerability scan |
+| Pull request, ready for review (not a draft, not only docs) | lint, mypy, tests on Ubuntu (Python 3.12, 3.14, 3.15) and macOS (3.12), live RTSP checks, Docker build, smoke tests and vulnerability scan |
 | Merge to `main` | the same, then the multi-arch `konekuto/vcam:main` image push |
 | Tag `vX.Y.Z` (`release.yml`) | tests on Ubuntu and macOS, wheel, Docker smoke tests and scan, multi-arch image push, GitHub Release |
 
 CI can also be started by hand (Actions ▸ CI ▸ Run workflow). Mark a pull
 request as a draft while it is not ready: drafts run no CI.
+
+### Python versions
+
+vcam supports Python 3.12 and later. CI tests the versions vcam ships with,
+plus the newest one:
+
+| Python | Why | Tested on |
+|---|---|---|
+| 3.12 | the oldest supported, and the standalone macOS engine's | Ubuntu, macOS |
+| 3.14 | the Docker image's | Ubuntu, with the live RTSP checks |
+| 3.15 | the newest release | Ubuntu |
+
+A version in between (3.13) is expected to work and is not tested. When a new
+Python comes out, it replaces the newest one here. The minimum moves up only
+when the standalone macOS engine changes Python.
 
 ## Pull request checklist
 
