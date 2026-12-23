@@ -4,7 +4,7 @@ Pre-built multi-arch images (amd64 + arm64) are published to Docker Hub as
 [`konekuto/vcam`](https://hub.docker.com/r/konekuto/vcam):
 
 ```bash
-docker pull konekuto/vcam:latest   # or pin a version, e.g. konekuto/vcam:0.12.1 (or 0.12)
+docker pull konekuto/vcam:latest   # or pin a version, e.g. konekuto/vcam:0.13.0 (or 0.13)
 ```
 
 The repo also ships a `Dockerfile` (plus a `docker-compose.yml`) so you can build and
@@ -132,7 +132,7 @@ docker run --rm -p 8554:8554 \
   -v vcam-renders:/home/vcam/.cache/vcam/renders \
   -v "$PWD/cameras.yaml:/vcam/cameras.yaml:ro" \
   -v "$PWD/videos:/vcam/videos:ro" \
-  konekuto/vcam:0.12.1 run --config /vcam/cameras.yaml
+  konekuto/vcam:0.13.0 run --config /vcam/cameras.yaml
 ```
 
 Do not mount the whole `/home/vcam/.cache/vcam`: it also holds the MediaMTX
