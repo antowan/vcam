@@ -1427,7 +1427,8 @@ keep.
                    "connections": [
                      {"peer": "10.0.0.9:51234", "sent": 4890, "dropped": 102,
                       "lost": 102, "queue_drops": 0, "outage_drops": 0,
-                      "duplicated": 0, "reordered": 0, "queued": 0, "outage": "up"}
+                      "slow_drops": 0, "duplicated": 0, "reordered": 0,
+                      "queued": 0, "outage": "up"}
                    ]}}
     ]
   }
@@ -1451,8 +1452,9 @@ A stream's `network` is its [faulted copy](#network-faults) (`null` without
 one): `status` as for a stream, its `url`, the copy's `readers` (which the
 stream's own count leaves out), and per reader, in `connections`, the packets
 `sent` and `dropped` (`lost` to `loss`, `queue_drops` behind `rate`,
-`outage_drops` during an outage), `duplicated` and `reordered`, the `queued`
-depth, and its `outage`: `up`, `stalled` or `reset`. A copy of a MediaMTX
+`outage_drops` during an outage, `slow_drops` when the reader reads too slowly
+over TCP), `duplicated` and `reordered`, the `queued` depth, and its `outage`:
+`up`, `stalled` or `reset`. A copy of a MediaMTX
 stream reads it only while it has readers: `upstream` is `reading`,
 `connecting` or `idle` (`null` for a copy of an exact stream).
 

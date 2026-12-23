@@ -174,11 +174,13 @@ class CaptureHost:
                 "peer": entry.get("peer"),
                 "sent": entry.get("sent", 0),
                 "dropped": sum(
-                    int(entry.get(key, 0)) for key in ("lost", "queue_drops", "outage_drops")
+                    int(entry.get(key, 0))
+                    for key in ("lost", "queue_drops", "outage_drops", "slow_drops")
                 ),
                 "lost": entry.get("lost", 0),
                 "queue_drops": entry.get("queue_drops", 0),
                 "outage_drops": entry.get("outage_drops", 0),
+                "slow_drops": entry.get("slow_drops", 0),
                 "duplicated": entry.get("duplicated", 0),
                 "reordered": entry.get("reordered", 0),
                 "queued": entry.get("queued", 0),

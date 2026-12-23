@@ -38,10 +38,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   values reaches the copy's connected readers without reconnecting them.
   Capability `network-faults`; `GET /urls` lists each copy with `kind:
   network`, `vcam list` shows them, and a stream's state reports the copy's
-  readers and, per reader, the packets sent, dropped, duplicated and
-  reordered, the queue and the outage. A version 1 file that sets `network`
-  is refused (#162). The guide is [Network faults](docs/network-faults.md)
-  (#163).
+  readers and, per reader, the packets sent, dropped (those a slow TCP reader
+  misses included, #181), duplicated and reordered, the queue and the outage.
+  A version 1 file that sets `network` is refused (#162). The guide is
+  [Network faults](docs/network-faults.md) (#163).
 
 - **`captures.udp_ports`: a fixed UDP range for the engine's RTSP port.** A
   reader of a capture camera's exact stream that asks for UDP now gets its

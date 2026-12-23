@@ -197,6 +197,15 @@ class ServedTrack:
 class Reader(threading.Thread):
     """Sends a program to one reader, until stopped or the program ends."""
 
+    @property
+    def slow_drops(self) -> int:
+        """Packets the reader never got because it reads too slowly.
+
+        Read from other threads while this one may be blocked on that reader's
+        socket. 0 for a program that waits for its reader instead.
+        """
+        return 0
+
     def stop(self) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
@@ -1004,12 +1013,14 @@ class ReplayServer:
             if stage is None or route is None or route.faults is None:
                 continue
             outage = program.outage(route)
+            player = connection.player
             report.append(
                 {
                     "path": route.path,
                     "peer": connection.peer,
                     "queued": stage.queued,
                     "outage": outage.value if outage is not None else "up",
+                    "slow_drops": player.slow_drops if player is not None else 0,
                     **stage.counters.as_dict(),
                 }
             )

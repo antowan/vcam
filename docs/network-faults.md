@@ -158,16 +158,25 @@ the copy and disconnects the copy's readers.
   "last_error": null,
   "connections": [
     {"peer": "127.0.0.1:57543", "sent": 1463, "dropped": 14, "lost": 14,
-     "queue_drops": 0, "outage_drops": 0, "duplicated": 9, "reordered": 13,
-     "queued": 0, "outage": "up"}
+     "queue_drops": 0, "outage_drops": 0, "slow_drops": 0, "duplicated": 9,
+     "reordered": 13, "queued": 0, "outage": "up"}
   ]
 }
 ```
 
 `connections` has one entry per reader, so a test can compare what the engine
 dropped with what the reader noticed. `dropped` is the sum of `lost` (by
-`loss`), `queue_drops` (behind `rate`) and `outage_drops`. `queued` is the
-number of packets waiting now, and `outage` is `up`, `stalled` or `reset`.
+`loss`), `queue_drops` (behind `rate`), `outage_drops` and `slow_drops`.
+`queued` is the number of packets waiting now, and `outage` is `up`, `stalled`
+or `reset`.
+
+`slow_drops` is not a fault you set: it counts what a reader over TCP missed
+because it reads more slowly than the stream runs. The engine keeps up to 2048
+packets for each reader of a copy, then drops the oldest, so one slow reader
+holds back nobody else. An engine over its [budget](#cost) loses packets the
+same way, for readers over UDP too. A copy of a capture camera waits for its reader
+instead, and its `slow_drops` stays 0.
+
 `upstream` is the copy's own read of the stream: `reading`, `connecting`, or
 `idle` while the copy has no reader. It is `null` for a capture camera, whose
 copy has no upstream.

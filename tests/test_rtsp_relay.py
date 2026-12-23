@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from captures import rtp_series, write_udp_capture
+from captures import rtp_packet, rtp_series, write_udp_capture
 from test_rtsp_replay import RtspClient
 from vcam import replay_source, rtp, rtsp_relay
 from vcam.capture_server import CaptureServer, read_json, write_json
@@ -301,6 +301,40 @@ def test_a_slow_reader_holds_back_nobody(relay, upstream) -> None:
     finally:
         reader.close()
         stuck.close()
+
+
+def test_the_packets_a_slow_reader_loses_are_reported(relay, tmp_path, monkeypatch) -> None:
+    """A reader that stops reading, then reads on, misses what its entry says and no more."""
+    monkeypatch.setattr(rtsp_relay, "QUEUE_LIMIT", 50)
+    path = tmp_path / "large.pcap"
+    large = [
+        rtp_packet(sequence=1000 + n, timestamp=90000 + 3000 * n, payload=bytes(1400))
+        for n in range(PACKETS)
+    ]
+    write_udp_capture(path, packets=large, interval=0.0005)
+    server = ReplayServer(host="127.0.0.1", port=0)
+    server.start()
+    try:
+        publish(server, replay_source.load(path))
+        copy(relay, server, faults=NetworkFaults())
+        reader = play_tcp(relay)
+        first = sequences(reader.interleaved(1))
+        # It reads nothing: the socket buffers fill, then its queue in the relay.
+        assert wait_for(lambda: slow_drops(relay) > 100, timeout=20)
+        # It catches up: past the queue, every packet comes again.
+        read = first + sequences(reader.interleaved(4000))
+        lost = slow_drops(relay)
+        assert gaps(read) == lost > 100
+        reader.close()
+    finally:
+        server.shutdown()
+
+
+def slow_drops(server: ReplayServer) -> int:
+    (entry,) = server.faulted_readers("gate/main")
+    dropped = entry["slow_drops"]
+    assert isinstance(dropped, int)
+    return dropped
 
 
 # -- authentication ---------------------------------------------------------------
