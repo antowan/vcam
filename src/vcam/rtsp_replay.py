@@ -54,8 +54,8 @@ START_DELAY = 0.05
 #: How long a reader's socket blocks in ``recv`` before the handler re-checks
 #: whether the server is stopping. This is what makes shutdown prompt.
 READ_TIMEOUT = 0.5
-#: How long a reader over TCP may take nothing before it is disconnected, as
-#: MediaMTX does for the readers of the clean stream (its ``writeTimeout``).
+#: How long a reader over TCP may take nothing before it is disconnected. The
+#: default of ``server.write_timeout``, which sets MediaMTX's and not this one.
 WRITE_TIMEOUT = 10.0
 #: How long stopping a reader waits for its player thread to unwind. The pacer
 #: checks for a stop between packets, so this only has to cover one send.

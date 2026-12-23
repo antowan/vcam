@@ -176,7 +176,8 @@ packets for each reader of a copy, then drops the oldest, so one slow reader
 holds back nobody else. An engine over its [budget](#cost) loses packets the
 same way, for readers over UDP too. A copy of a capture camera waits for its
 reader instead, and its `slow_drops` stays 0. A reader that takes nothing at
-all for 10 seconds is disconnected.
+all for 10 seconds is disconnected (`server.write_timeout` applies to port
+8554 only).
 
 `upstream` is the copy's own read of the stream: `reading`, `connecting`, or
 `idle` while the copy has no reader. It is `null` for a capture camera, whose
