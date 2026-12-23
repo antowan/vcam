@@ -1,5 +1,10 @@
 # Network chaos testing (Toxiproxy)
 
+> The engine has [network faults](network-faults.md) of its own: loss, delay,
+> jitter, reordering, a bandwidth cap and outages, per stream, for UDP readers
+> as well as TCP ones, with nothing else to run. Use Toxiproxy if your tests
+> already drive it, or for a version 1 file.
+
 While simulation modes fake video-level artifacts (such as noise or freezes), you can test
 **network-layer transport failures** (latency spikes, bandwidth starvation, silent TCP disconnects)
 by running an optional [Toxiproxy](https://github.com/shopify/toxiproxy) sidecar.

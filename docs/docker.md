@@ -34,8 +34,9 @@ docker compose up -d --build
 ffprobe -rtsp_transport tcp rtsp://127.0.0.1:8554/cam1
 ```
 
-Capture cameras serve their exact streams on port 8600: add `-p 8600:8600`
-(or the port in `captures.port`) when you use them. A reader of those streams
+The engine's own RTSP port, 8600, serves the exact streams of capture cameras
+and the faulted copies of [network faults](network-faults.md): add
+`-p 8600:8600` (or the port in `captures.port`) when you use them. A reader there
 that asks for UDP gets its packets from the ports in `captures.udp_ports`
 (8700-8799 by default): publish them too, `-p 8700-8799:8700-8799/udp`, or
 read over TCP (`-rtsp_transport tcp`). With Docker Desktop (macOS, Windows),

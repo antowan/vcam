@@ -530,7 +530,9 @@ copy: the same stream, served by the engine's own RTSP port (`captures.port`,
 8600), whose readers each get their packets through their own faults, as over
 a bad link. The stream itself is untouched: adding, changing or removing the
 block never restarts it, never moves its URL and never disconnects its
-readers.
+readers. This section is the reference;
+[Network faults](network-faults.md) is the guide: what a reader sees over UDP
+and TCP, outages compared with `flaky`, and what copies cost.
 
 ```yaml
 streams:
@@ -565,8 +567,8 @@ streams:
 - `PATCH /cameras/{id}` with new fault values applies them to the copy's
   connected readers, without reconnecting them.
 - `outage: stall` keeps every connection open and sends nothing, RTSP replies
-  included; `reset` resets every connection and refuses new ones for
-  `duration` seconds, every `interval` seconds of healthy link.
+  included; `reset` resets every connection, new ones included. Each outage
+  lasts `duration` seconds, after `interval` seconds of healthy link.
 - RTCP takes the delay but is never lost, reordered or capped.
 - A version 1 file that sets `network` is refused: migrate it with
   `vcam config migrate`.
