@@ -72,9 +72,13 @@ def record_capture(clip: Path, capture: Path, sdp: Path) -> None:
                     packets.append((time.time(), data))
         finally:
             sender.wait(10)
-    with PcapWriter(capture) as writer:
+    if sender.returncode or not packets:
+        raise RuntimeError(f"ffmpeg did not send {clip.name} as RTP")
+    partial = capture.with_name(f".{os.getpid()}.{capture.name}")
+    with PcapWriter(partial) as writer:
         for ts, data in packets:
             writer.write_udp(data, ts, src=("192.168.1.10", 40000), dst=("192.168.1.50", 60000))
+    os.replace(partial, capture)  # A run cut short leaves no half capture behind.
 
 
 def cpu_seconds(pid: int) -> float:
@@ -157,11 +161,15 @@ def _probe(urls: dict[str, str], ready: Any, measure: Any, stop: Any, out: Any) 
     seen: dict[str, list[tuple[str, float]]] = {name: [] for name in urls}
 
     def read(name: str, client: Any) -> None:
-        for frame in client.frames():
-            if stop.is_set():
-                return
-            if frame.channel == 0 and measure.is_set():
-                seen[name].append((_key(frame.payload), time.perf_counter()))
+        try:
+            for frame in client.frames():
+                if stop.is_set():
+                    return
+                if frame.channel == 0 and measure.is_set():
+                    seen[name].append((_key(frame.payload), time.perf_counter()))
+        except Exception as exc:  # what it noted would cover a part of the run only
+            if not stop.is_set():
+                out.put(("error", f"the {name} reader stopped: {exc}"))
 
     try:
         clients = {name: _open(url) for name, url in urls.items()}
