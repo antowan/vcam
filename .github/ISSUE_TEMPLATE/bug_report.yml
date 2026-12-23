@@ -12,7 +12,7 @@ body:
     attributes:
       label: Environment
       description: OS, Python version, install method, and whether you use Docker
-      placeholder: "Ubuntu 24.04, Python 3.11, uv tool install, Docker no"
+      placeholder: "Ubuntu 24.04, Python 3.12, uv tool install, Docker no"
     validations:
       required: true
   - type: textarea

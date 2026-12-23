@@ -18,7 +18,7 @@ healthy peers. A single FFmpeg process is not assumed to provide this contract.
 
 ## Run locally
 
-From a checkout, with Python >=3.11:
+From a checkout, with Python >=3.12:
 
 ```bash
 uv sync --extra prototype
