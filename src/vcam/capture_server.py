@@ -21,6 +21,8 @@ Programs file::
         "loop_period": null,
         "routes": [
             {"path": "lobby/main", "username": "u", "password": "p"},
+            {"path": "lobby/main-net", "username": "u", "password": "p",
+             "network": {"loss": 2, "delay_ms": 80}},   # a faulted copy
             {"path": "_vcam/lobby/cam", "loopback_only": true}
         ]
     }]}
@@ -41,6 +43,7 @@ from typing import Any
 
 from . import replay_source
 from .errors import VcamError
+from .netfaults import NetworkFaults
 from .rtsp_replay import Program, ReplayServer, Route
 
 logger = logging.getLogger("vcam")
@@ -101,6 +104,7 @@ def _routes(spec: dict[str, Any]) -> tuple[Route, ...]:
             route.get("password"),
             loopback_only=bool(route.get("loopback_only", False)),
             track=route.get("track"),
+            faults=NetworkFaults.model_validate(route["network"]) if "network" in route else None,
         )
         for route in spec.get("routes", [])
     )
@@ -203,6 +207,9 @@ class CaptureServer:
                 "late_packets": program.late_packets,
                 "loops": program.shared.loops(time.monotonic_ns()) if program.shared else 0,
             }
+            faulted = self.server.faulted_readers(name)
+            if faulted:
+                report[name]["network"] = faulted
         return {"pid": os.getpid(), "port": self.server.port, "programs": report}
 
     def write_status(self) -> None:

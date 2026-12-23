@@ -21,12 +21,14 @@ import logging
 import secrets
 import socket
 import socketserver
+import struct
 import threading
 import time
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from . import rtp
+from .netfaults import FaultStage, NetworkFaults, OutageMode, outage_down
 from .replay_source import ReplaySource, ReplayTrack, TimelineEntry, find_track
 from .replay_timeline import Join, SharedTimeline
 from .rtp_sender import Pacer, RtpSender, bind_rtp_pair
@@ -126,6 +128,12 @@ class Route:
     """Only readers on this host may use it (derived streams read it)."""
     track: int | str | None = None
     """Serve this track alone (see :func:`find_track`); None serves every track."""
+    faults: NetworkFaults | None = field(default=None, compare=False)
+    """Network faults between the server and each reader of this route.
+
+    Left out of equality on purpose: new values reach the readers already
+    connected instead of disconnecting them (see :meth:`ReplayServer.add_program`).
+    """
 
     @classmethod
     def build(
@@ -136,6 +144,7 @@ class Route:
         *,
         loopback_only: bool = False,
         track: int | str | None = None,
+        faults: NetworkFaults | None = None,
     ) -> Route:
         if (username is None) != (password is None):
             raise ValueError("username and password must be given together")
@@ -148,7 +157,7 @@ class Route:
             if username is not None
             else None
         )
-        return cls(path.strip("/"), credentials, loopback_only, track)
+        return cls(path.strip("/"), credentials, loopback_only, track, faults)
 
     def tracks(self, source: ReplaySource) -> list[ReplayTrack]:
         """The tracks served here: every one, or the one ``track`` names if the capture has it."""
@@ -176,6 +185,8 @@ class Program:
     shared: SharedTimeline | None = field(init=False, repr=False)
     late_packets: int = field(default=0, init=False)
     """Packets sent after their deadline, over every reader so far."""
+    started_ns: int = field(default_factory=time.monotonic_ns, init=False)
+    """When the program was made: where its outages count from without an epoch."""
 
     def __post_init__(self) -> None:
         source, loop = self.source, self.loop
@@ -240,6 +251,19 @@ class Program:
 
         return steps
 
+    def outage(self, route: Route | None) -> OutageMode | None:
+        """The outage ``route`` is in now, or None while its link is up.
+
+        Counted from the program's timeline, so every reader of the route meets
+        the same outage at the same time, as they would behind one failed link.
+        """
+        if route is None or route.faults is None or route.faults.outage is None:
+            return None
+        start = self.epoch_ns if self.epoch_ns is not None else self.started_ns
+        elapsed = (time.monotonic_ns() - start) / 1e9
+        outage = route.faults.outage
+        return outage.mode if outage_down(outage, elapsed) else None
+
     def same_playback(self, other: Program) -> bool:
         """Whether ``other`` plays exactly what this program plays, routes aside."""
         return (
@@ -292,18 +316,19 @@ class _Player(threading.Thread):
 
         while not self._pacer.stopped:
             for position, entry in enumerate(timeline):
-                if not self._pacer.wait_until(base + entry.offset / speed):
+                deadline = base + entry.offset / speed
+                if not self._wait(deadline):
                     return
-                transport = self._connection.transport_for(entry.track_index)
-                if transport is None:
-                    continue
-                transport.send_rtp(self._packet(entry, position, iteration, steps))
+                if not self._send(entry, self._packet(entry, position, iteration, steps), deadline):
+                    return
 
             if not program.loop or loop_period <= 0:
                 break
             iteration += 1
             base += loop_period / speed
 
+        if not self._drain():
+            return
         logger.debug("replay: playback finished for %s", self._connection.peer)
         if not self._pacer.stopped:
             # The capture is exhausted and we are not looping, so nothing will
@@ -327,12 +352,79 @@ class _Player(threading.Thread):
             base = epoch + iteration * shared.period
             for position in range(start, len(timeline)):
                 entry = timeline[position]
-                if not self._pacer.wait_until(base + entry.offset / speed):
+                deadline = base + entry.offset / speed
+                if not self._wait(deadline):
                     return
-                transport = self._connection.transport_for(entry.track_index)
-                if transport is not None:
-                    transport.send_rtp(self._packet(entry, position, iteration, steps))
+                if not self._send(entry, self._packet(entry, position, iteration, steps), deadline):
+                    return
             iteration, start = iteration + 1, 0
+
+    # -- through the reader's network faults -----------------------------------
+
+    def _wait(self, deadline: float) -> bool:
+        """Wait for ``deadline``, sending what the reader's faults release meanwhile."""
+        stage = self._connection.stage
+        if stage is not None:
+            while (due := stage.next_due()) is not None and due < deadline:
+                if due > time.perf_counter() and not self._pacer.wait_until(due):
+                    return False
+                if not self._link_up(stage):
+                    if self._connection.aborted:
+                        return False
+                    break  # Stalled: the queue is gone, wait for the next packet.
+                self._flush(stage, max(due, time.perf_counter()))
+        return self._pacer.wait_until(deadline)
+
+    def _drain(self) -> bool:
+        """Send what the reader's faults still hold once the timeline is over."""
+        stage = self._connection.stage
+        if stage is None:
+            return True
+        stage.release_held()
+        while (due := stage.next_due()) is not None:
+            if not self._pacer.wait_until(due):
+                return False
+            if not self._link_up(stage):
+                return not self._connection.aborted
+            self._flush(stage, max(due, time.perf_counter()))
+        return True
+
+    def _link_up(self, stage: FaultStage[tuple[int, bytes]]) -> bool:
+        """Whether the reader's link is up; act on its outage when it is not."""
+        outage = self._program.outage(self._connection.route)
+        if outage is OutageMode.RESET:
+            self._connection.abort()
+            return False
+        if outage is OutageMode.STALL:
+            stage.clear()
+            return False
+        return True
+
+    def _send(self, entry: TimelineEntry, packet: bytes, at: float) -> bool:
+        """Send ``packet``, or hand it to the reader's faults; False once the reader is gone."""
+        connection = self._connection
+        stage = connection.stage
+        if stage is None:
+            transport = connection.transport_for(entry.track_index)
+            if transport is not None:
+                transport.send_rtp(packet)
+            return True
+        if connection.transport_for(entry.track_index) is None:
+            return True
+        if not self._link_up(stage):
+            if connection.aborted:
+                return False
+            stage.drop()
+            return True
+        stage.push((entry.track_index, packet), len(packet), at, faulted=not rtp.is_rtcp(packet))
+        self._flush(stage, at)
+        return True
+
+    def _flush(self, stage: FaultStage[tuple[int, bytes]], now: float) -> None:
+        for track_index, packet in stage.pop_due(now):
+            transport = self._connection.transport_for(track_index)
+            if transport is not None:
+                transport.send_rtp(packet)
 
     def _report_pacing(self) -> None:
         """Tell the operator if this machine could not keep up with the capture.
@@ -397,6 +489,10 @@ class _Connection:
         self.program: Program | None = server.default_program
         """What this reader plays: bound by its first DESCRIBE or SETUP."""
         self.route: Route | None = None
+        self.stage: FaultStage[tuple[int, bytes]] | None = None
+        """This reader's network faults, made when it starts playing a route that has some."""
+        self.aborted = False
+        """Reset by an outage: the handler closes the socket at once, without a FIN."""
         self._write_lock = threading.Lock()
         self._close_lock = threading.Lock()
 
@@ -412,8 +508,23 @@ class _Connection:
 
     def start_player(self, join: Join | None = None) -> None:
         self.stop_player()
+        faults = self.route.faults if self.route is not None else None
+        self.stage = FaultStage.build(faults) if faults is not None else None
         self.player = _Player(self, join)
         self.player.start()
+
+    def follow(self, route: Route) -> None:
+        """Keep playing under ``route``, the same path with new faults (or none)."""
+        self.route = route
+        stage = self.stage
+        if route.faults is None:
+            if stage is not None:
+                stage.update(NetworkFaults())
+        elif stage is not None:
+            stage.update(route.faults)
+        elif self.player is not None:
+            # Assigned once, read by the player on its next packet.
+            self.stage = FaultStage.build(route.faults)
 
     def stop_player(self) -> None:
         # Deliberately *not* cleared before the join. close() is reached from
@@ -462,6 +573,22 @@ class _Connection:
             self.socket.shutdown(socket.SHUT_RDWR)
         self.close()
 
+    def abort(self) -> None:
+        """Reset the connection (a TCP RST, not a FIN), as a failing link does.
+
+        Safe from the player thread. Only the handler thread closes the socket,
+        in its cleanup: closing it here could free the descriptor while the
+        handler still waits on it, for another reader's socket to reuse. A
+        linger of zero makes that close a reset, and shutting down the reading
+        half wakes the handler without sending anything.
+        """
+        self.aborted = True
+        with contextlib.suppress(OSError):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        self.close()
+        with contextlib.suppress(OSError):
+            self.socket.shutdown(socket.SHUT_RD)
+
     def end_of_stream(self) -> None:
         """Hang up once the capture has been played out in full.
 
@@ -496,6 +623,8 @@ class _RtspHandler(socketserver.BaseRequestHandler):
                 try:
                     chunk = self.request.recv(4096)
                 except TimeoutError:
+                    if connection.aborted:
+                        break
                     continue
                 except OSError:
                     break
@@ -523,6 +652,10 @@ class _RtspHandler(socketserver.BaseRequestHandler):
                 connection.close()
             finally:
                 server.unregister(connection)
+            if connection.aborted:
+                # Before socketserver's own shutdown(SHUT_WR), which would send a FIN.
+                with contextlib.suppress(OSError):
+                    self.request.close()
             logger.info("replay: reader disconnected from %s", peer)
 
 
@@ -663,12 +796,17 @@ class ReplayServer:
         if old is None:
             return
         if old.same_playback(program):
-            kept = set(program.routes)
+            program.started_ns = old.started_ns  # outages keep their phase
+            # Routes compare without their faults, so a reader of a route whose
+            # faults alone changed stays, and follows the new values.
+            kept = {route: route for route in program.routes}
             for connection in self._connections_of(old):
                 if connection.route is not None and connection.route not in kept:
                     connection.disconnect()
-                else:
-                    connection.program = program
+                    continue
+                connection.program = program
+                if connection.route is not None:
+                    connection.follow(kept[connection.route])
             return
         for connection in self._connections_of(old):
             connection.disconnect()
@@ -689,6 +827,28 @@ class ReplayServer:
         """How many readers program ``name`` has."""
         program = self.programs.get(name)
         return len(self._connections_of(program)) if program is not None else 0
+
+    def faulted_readers(self, name: str) -> list[dict[str, object]]:
+        """What the network faults did to each reader of program ``name`` that has some."""
+        program = self.programs.get(name)
+        if program is None:
+            return []
+        report: list[dict[str, object]] = []
+        for connection in self._connections_of(program):
+            stage, route = connection.stage, connection.route
+            if stage is None or route is None or route.faults is None:
+                continue
+            outage = program.outage(route)
+            report.append(
+                {
+                    "path": route.path,
+                    "peer": connection.peer,
+                    "queued": stage.queued,
+                    "outage": outage.value if outage is not None else "up",
+                    **stage.counters.as_dict(),
+                }
+            )
+        return sorted(report, key=lambda item: (str(item["path"]), str(item["peer"])))
 
     # -- lifecycle -----------------------------------------------------------
 
@@ -832,6 +992,12 @@ class ReplayServer:
         cseq = message.headers.get("cseq", "0")
         method = message.method or ""
         if method == "OPTIONS":
+            # A reader already on a route meets its outage here too: OPTIONS is
+            # a common keep-alive. A newcomer meets it on its first DESCRIBE.
+            program = connection.program
+            outage = program.outage(connection.route) if program is not None else None
+            if outage is not None:
+                return self._outage(connection, outage)
             return self._options(connection, message, cseq)
 
         resolved = self._resolve(message.uri)
@@ -854,6 +1020,13 @@ class ReplayServer:
                 True,
             )
 
+        # Only once the reader may see the route: an outage must not tell a
+        # stranger that a path exists.
+        program = resolved[0] if resolved is not None else connection.program
+        outage = program.outage(route) if program is not None else None
+        if outage is not None:
+            return self._outage(connection, outage)
+
         handlers = {
             "DESCRIBE": self._describe,
             "SETUP": self._setup,
@@ -869,6 +1042,13 @@ class ReplayServer:
         if handler is None:
             return self._error(501, cseq), True
         return handler(connection, message, cseq)
+
+    @staticmethod
+    def _outage(connection: _Connection, outage: OutageMode) -> tuple[bytes, bool]:
+        if outage is OutageMode.STALL:
+            return b"", True  # A stalled link answers nothing, keep-alives included.
+        connection.abort()
+        return b"", False
 
     @staticmethod
     def _authorised(route: Route, message: RtspMessage) -> bool:
