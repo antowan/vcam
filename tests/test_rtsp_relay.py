@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import socket
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -333,19 +334,25 @@ def slow_drops(server: ReplayServer) -> int:
 def test_the_packets_a_slow_reader_loses_are_reported(relay, heavy, monkeypatch) -> None:
     """A reader that stops reading, then reads on, misses what its entry says and no more."""
     monkeypatch.setattr(rtsp_relay, "QUEUE_LIMIT", 50)
-    copy(relay, heavy, faults=NetworkFaults())
+    program = copy(relay, heavy, faults=NetworkFaults())
     reader = play_tcp(relay)
     try:
         read = sequences(reader.interleaved(1))
         # It reads nothing: the socket buffers fill, then its queue in the relay.
         assert wait_for(lambda: slow_drops(relay) > 1000, timeout=20)
+        # From here nothing more is dropped, however slow this machine is, so
+        # the count stands still while the reader reads past its last gap.
+        (subscription,) = program.feed._subscribers
+        subscription.limit = sys.maxsize
+        lost = slow_drops(relay)
 
         def caught_up() -> bool:
             read.extend(sequences(reader.interleaved(500)))
-            return gaps(read) == slow_drops(relay)
+            return gaps(read) >= lost
 
         assert wait_for(caught_up, timeout=20)
-        assert gaps(read) > 1000
+        read.extend(sequences(reader.interleaved(500)))
+        assert gaps(read) == slow_drops(relay)
     finally:
         reader.close()
 
