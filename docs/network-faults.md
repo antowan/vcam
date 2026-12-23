@@ -186,4 +186,48 @@ copy has no upstream.
 
 ## Cost
 
-@@COST@@
+A copy costs one read of the stream, then work for every packet sent to every
+reader. All of it, and the pacing of capture cameras, runs in one engine
+process. What counts is the total number of packets it sends per second.
+
+**Budget: stay under 35,000 packets per second to all readers together**, about
+one CPU core. That is some 90 readers of a 720p stream of 400 packets/s, or 40
+of a 1080p stream of 820 packets/s. Within it, a copy adds less than 5 ms
+(median), and capture cameras on the same port are not sent later than without
+any copy. Past it, copies and captures both get late: spread the readers over
+several engines.
+
+`scripts/network_load.py` measures it. It starts an engine with N file cameras
+that each have a copy, plus one capture camera, and reads everything over TCP
+on the same machine for 15 s:
+
+| Host | Copies | Readers | Packets/s | CPU, % of a core | Added delay p50 / p95 | Capture lateness p95 / p99 |
+| --- | --- | --- | --- | --- | --- | --- |
+| Linux VM | none | 0 | 0 | 1 | - | 4.7 / 6.1 ms |
+| Linux VM | 8 × 720p | 24 | 8,700 | 34 | 1.8 / 4.9 ms | 3.1 / 4.8 ms |
+| Linux VM | 8 × 720p, faults | 24 | 8,600 | 32 | 87.6 / 115.5 ms | 0.6 / 1.0 ms |
+| Linux VM | 8 × 1080p | 24 | 15,100 | 44 | 0.6 / 1.4 ms | 1.8 / 3.1 ms |
+| Linux VM | 16 × 720p | 48 | 17,500 | 45 | 0.4 / 2.3 ms | 1.1 / 2.3 ms |
+| Linux VM | 16 × 720p | 96 | 34,800 | 83 | 0.7 / 3.4 ms | 1.7 / 3.1 ms |
+| Linux VM | 16 × 720p | 160 | 58,400 | 128 | 2.9 / 95.9 ms | 53.0 / 148.5 ms |
+| macOS | none | 0 | 0 | 1 | - | 9.9 / 10.0 ms |
+| macOS | 4 × 720p | 12 | 4,500 | 18 | 1.0 / 2.6 ms | 10.0 / 10.1 ms |
+| macOS | 8 × 720p | 24 | 9,500 | 31 | 0.6 / 2.0 ms | 9.9 / 10.2 ms |
+| macOS | 16 × 720p | 48 | 18,800 | 59 | 0.8 / 3.0 ms | 9.8 / 10.8 ms |
+| macOS | 8 × 1080p | 24 | 18,800 | 65 | 2.5 / 8.2 ms | 10.0 / 11.3 ms |
+| macOS | 16 × 1080p | 48 | 39,400 | 108 | 2.4 / 6.8 ms | 9.9 / 12.8 ms |
+| macOS | 16 × 1080p, faults | 48 | 38,300 | 102 | 89.3 / 114.9 ms | 9.9 / 13.2 ms |
+| macOS | 16 × 720p | 96 | 38,700 | 104 | 1.4 / 3.9 ms | 9.7 / 10.8 ms |
+| macOS | 16 × 720p | 192 | 73,800 | 199 | 3.7 / 89.3 ms | 46.0 / 66.0 ms |
+
+"Added delay" is how long after the clean stream each packet of a copy arrives.
+"Capture lateness" is how long after its place in the capture each packet of
+the capture camera arrives; the rows with no reader are the baseline. On macOS
+that baseline is already 10 ms, because the system groups the timers the
+engine waits on. The rows marked "faults" set `loss`, `delay_ms: 80`,
+`jitter_ms: 30`, `reorder`, `duplicate` and `rate` together: they cost no more
+than a copy without faults, and their delay is the one asked for.
+
+macOS 26.6 on arm64 with 18 CPUs, and the Linux image in Docker Desktop's VM on
+the same machine (4 CPUs, readers in the VM too). Not measured: a dedicated
+Linux host, UDP readers, and readers across a real network.
