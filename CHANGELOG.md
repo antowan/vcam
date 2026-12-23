@@ -27,6 +27,15 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-23
+
+Network faults: a copy of any version 2 stream with loss, delay, reordering,
+a bandwidth cap or timed outages, beside the clean stream.
+
+Before upgrading: vcam now needs Python 3.12 or later, and a reader over UDP
+of a capture camera's exact stream gets its packets from ports `8700-8799`.
+Publish them from a container, or open them in a firewall.
+
 ### Added
 
 - **Network faults on a version 2 stream (`network`).** A stream with a
@@ -854,7 +863,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/vcam/compare/v0.12.1...HEAD
+[Unreleased]: https://github.com/antowan/vcam/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/antowan/vcam/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/antowan/vcam/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.10.0...v0.11.0

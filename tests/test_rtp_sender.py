@@ -152,7 +152,7 @@ def test_a_port_range_is_first_dash_last_with_a_pair_in_it() -> None:
 def test_a_port_range_hands_out_even_pairs_until_it_runs_out() -> None:
     probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     probe.bind(("127.0.0.1", 0))
-    base = probe.getsockname()[1] // 2 * 2 + 100
+    base = probe.getsockname()[1] // 2 * 2 - 100  # below it: above could pass 65535
     probe.close()
     ports = PortRange(base, base + 3)
     pairs = [ports.bind("127.0.0.1"), ports.bind("127.0.0.1")]

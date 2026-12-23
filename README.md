@@ -103,11 +103,11 @@ uv run vcam doctor      # check your environment
 
 Or install the CLI globally, from a checkout or from the wheel attached to a
 [GitHub release](https://github.com/antowan/virtual-rtsp-camera/releases)
-(replace `0.12.1` with the release you want):
+(replace `0.13.0` with the release you want):
 
 ```bash
 uv tool install .
-uv tool install "vcam @ https://github.com/antowan/vcam/releases/download/v0.12.1/vcam-0.12.1-py3-none-any.whl"
+uv tool install "vcam @ https://github.com/antowan/vcam/releases/download/v0.13.0/vcam-0.13.0-py3-none-any.whl"
 vcam --help
 ```
 

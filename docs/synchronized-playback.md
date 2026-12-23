@@ -53,7 +53,7 @@ the same config, video mounts, ports and `run` entrypoint as independent cameras
 docker run --rm -p 8554:8554 \
   -v "$PWD/cameras.yaml:/vcam/cameras.yaml:ro" \
   -v "$PWD/videos:/vcam/videos:ro" \
-  konekuto/vcam:0.12.1 run --config /vcam/cameras.yaml
+  konekuto/vcam:0.13.0 run --config /vcam/cameras.yaml
 ```
 
 Renders of transcoded members are cached in the container
