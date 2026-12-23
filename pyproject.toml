@@ -3,7 +3,7 @@ name = "vcam"
 version = "0.12.1"
 description = "Virtual RTSP camera CLI: serve looping video files as multiplexed RTSP feeds"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 dependencies = [
     "typer>=0.29.1",
@@ -40,12 +40,12 @@ dev = [
 ]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 100
 src = ["src", "tests"]
 
 [tool.ruff.lint]
-# E/F: pyflakes + pycodestyle. I: import order. UP: keep us on the 3.11 floor
+# E/F: pyflakes + pycodestyle. I: import order. UP: keep us on the 3.12 floor
 # rather than 3.8 habits. B: bugbear. SIM: obvious simplifications.
 select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 # The prose in docstrings and comments uses real typographic dashes on purpose;
@@ -60,7 +60,7 @@ ignore = ["RUF001", "RUF002", "RUF003", "UP042"]
 "src/vcam/cli.py" = ["B008"]
 
 [tool.mypy]
-python_version = "3.11"
+python_version = "3.12"
 files = ["src/vcam"]
 ignore_missing_imports = true
 warn_unused_ignores = true

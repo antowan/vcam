@@ -8,7 +8,7 @@
 #                                        (Linux, its own ports) instead of on this machine
 #   scripts/preflight.sh --all           everything above
 #   scripts/preflight.sh --only live     one step: public | lint | types | tests | tests-docker | live | docker
-#   scripts/preflight.sh --python 3.11   test with another Python (default: the project's)
+#   scripts/preflight.sh --python 3.12   test with another Python (default: the project's)
 #
 # CI runs these checks too (ci.yml, on Ubuntu and macOS); running them here
 # first finds a failure before a push does. The summary at the end is
