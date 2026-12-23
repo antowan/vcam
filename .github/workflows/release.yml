@@ -15,11 +15,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: true
-      # Oldest and newest supported Python, plus 3.12 on macOS: the Python
-      # the frozen macOS engine is built with.
+      # The same four jobs as ci.yml, which says why.
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.11", "3.15"]
+        os: [ubuntu-latest]
+        python-version: ["3.12", "3.14", "3.15"]
         include:
           - os: macos-latest
             python-version: "3.12"
