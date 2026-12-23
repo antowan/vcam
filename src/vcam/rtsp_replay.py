@@ -763,6 +763,9 @@ class _RtspHandler(socketserver.BaseRequestHandler):
         # Without a timeout `recv` blocks forever and the loop condition below
         # is only tested when the reader happens to speak.
         self.request.settimeout(READ_TIMEOUT)
+        # Each packet is a small write. Buffered (Nagle), the last ones of a frame
+        # would wait for the reader's delayed ACK, 40 ms on Linux.
+        self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         server.register(connection)
         try:
             while not server.stopping:

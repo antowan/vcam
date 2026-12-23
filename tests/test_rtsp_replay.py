@@ -12,7 +12,7 @@ import socket
 import struct
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -711,3 +711,15 @@ def test_reader_is_disconnected_when_a_non_looping_capture_ends(tmp_path: Path) 
     finally:
         client.close()
         server.shutdown()
+
+
+def test_packets_leave_without_waiting_for_the_readers_ack(
+    server_factory: Callable[..., ReplayServer], udp_capture: tuple[Path, list[bytes]]
+) -> None:
+    """With Nagle on, the end of each frame reached a Linux reader 40 ms late (#163)."""
+    server = server_factory(udp_capture[0])
+    client = RtspClient("127.0.0.1", server.port, "replay")
+    assert client.request("OPTIONS").status == 200
+    (connection,) = server._connections
+    assert connection.socket.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY)
+    client.close()

@@ -53,6 +53,11 @@ cameras:
       filters: gblur=sigma=4  # any ffmpeg filter chain, applied on top
 ```
 
+These modes change what the camera produces; the wire to its readers stays
+perfect. For packets lost, late or out of order, a slow link, or a connection
+that stalls or is reset, see [network faults](network-faults.md), which
+combine with every mode.
+
 Notes worth knowing:
 
 - **Everything but `flaky` happens inside one ffmpeg filter graph.** The publisher is

@@ -40,8 +40,9 @@ docker run --rm -p 8554:8554 -v "$PWD/videos:/vcam/videos:ro" \
 - **No cameras needed** — serve many cameras from one port, one path per camera
   (`rtsp://host:8554/cam1`, `/cam2`, …), looping forever and paced in real time.
 - **Break things on purpose** — [seven simulation modes](docs/simulation-modes.md)
-  (noise, frozen, blackout, flaky, …) reproduce camera faults deterministically, and an
-  optional [Toxiproxy sidecar](docs/network-chaos.md) injects network-layer chaos.
+  (noise, frozen, blackout, flaky, …) reproduce camera faults deterministically, and
+  [network faults](docs/network-faults.md) serve a copy of a stream with packets lost,
+  late or reordered, a slow link, or a connection that stalls or is reset.
 - **Replay the real thing** — [replay packet captures](docs/capture-replay.md) from
   actual cameras byte for byte when a synthetic feed is not faithful enough.
 - **Publish a real camera too** — [device cameras](docs/device-cameras.md) serve the
@@ -259,6 +260,7 @@ for authentication, timeout and synthetic-publisher verification.
 | [Simulation modes](docs/simulation-modes.md) | noise, degraded, frozen, blackout, flaky, stutter, custom filters |
 | [Capture replay](docs/capture-replay.md) | replay `tcpdump` captures byte for byte, looping, redaction |
 | [Capture cameras](docs/capture-cameras.md) | a `.pcap` as a v2 sensor: exact replay on port 8600, re-encoded streams, scenes |
+| [Network faults](docs/network-faults.md) | a faulted copy of a stream: loss, delay, jitter, reordering, bandwidth cap, outages, over UDP and TCP |
 | [Network chaos](docs/network-chaos.md) | Toxiproxy sidecar: latency, bandwidth, stalls, disconnects |
 | [Configuration](docs/configuration.md) | full `cameras.yaml` reference, auth, health file, server binary |
 | [Clock sync](docs/clock-sync.md) | RTCP NTP timestamps, visible system-clock adjustment and skew testing |
