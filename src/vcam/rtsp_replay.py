@@ -54,6 +54,9 @@ START_DELAY = 0.05
 #: How long a reader's socket blocks in ``recv`` before the handler re-checks
 #: whether the server is stopping. This is what makes shutdown prompt.
 READ_TIMEOUT = 0.5
+#: How long a reader over TCP may take nothing before it is disconnected. The
+#: default of ``server.write_timeout``, which sets MediaMTX's and not this one.
+WRITE_TIMEOUT = 10.0
 #: How long stopping a reader waits for its player thread to unwind. The pacer
 #: checks for a stop between packets, so this only has to cover one send.
 PLAYER_JOIN_TIMEOUT = 2.0
@@ -196,6 +199,15 @@ class ServedTrack:
 
 class Reader(threading.Thread):
     """Sends a program to one reader, until stopped or the program ends."""
+
+    @property
+    def slow_drops(self) -> int:
+        """Packets the reader never got because it reads too slowly.
+
+        Read from other threads while this one may be blocked on that reader's
+        socket. 0 for a program that waits for its reader instead.
+        """
+        return 0
 
     def stop(self) -> None:  # pragma: no cover - interface
         raise NotImplementedError
@@ -639,15 +651,51 @@ class Connection:
         """This reader's network faults, made when it starts playing a route that has some."""
         self.aborted = False
         """Reset by an outage: the handler closes the socket at once, without a FIN."""
+        self._closing = False
+        """Being closed: a send waiting for the reader gives up."""
         self._write_lock = threading.Lock()
         self._close_lock = threading.Lock()
 
     def send_raw(self, data: bytes) -> None:
+        """Send all of ``data``, waiting for a reader that is slow to take it.
+
+        A reader that takes nothing for :data:`WRITE_TIMEOUT` is disconnected:
+        what it got ends in the middle of a frame, so nothing can follow.
+        """
         with self._write_lock:
             try:
-                self.socket.sendall(data)
+                taken = self._send_all(data)
             except OSError:
                 self.stop_player()
+                return
+        if not taken:
+            if not self._closing:
+                logger.warning(
+                    "replay: disconnecting reader %s: it took nothing for %g s",
+                    self.peer,
+                    WRITE_TIMEOUT,
+                )
+            self.disconnect()
+
+    def _send_all(self, data: bytes) -> bool:
+        """Send ``data``; False when the reader stopped taking it, or is being closed.
+
+        Not ``sendall``: the socket's timeout is the handler's, for ``recv``, and
+        ``sendall`` gives up after it without saying how much it sent.
+        """
+        left = memoryview(data)
+        blocked_since: float | None = None
+        while left:
+            try:
+                left = left[self.socket.send(left) :]
+                blocked_since = None
+            except TimeoutError:
+                now = time.monotonic()
+                if blocked_since is None:
+                    blocked_since = now
+                if self._closing or now - blocked_since >= WRITE_TIMEOUT:
+                    return False
+        return True
 
     def transport_for(self, track_index: int) -> _Transport | None:
         return self.transports.get(track_index)
@@ -694,6 +742,7 @@ class Connection:
             self.player = None
 
     def close(self) -> None:
+        self._closing = True
         self.stop_player()
         # close() races with itself: the handler's cleanup, shutdown() and now
         # end_of_stream() can all reach it at once. Take the transports out of
@@ -713,7 +762,7 @@ class Connection:
         re-checks whether the server is stopping.
 
         The socket is shut down *before* the transports so a player blocked in
-        ``sendall`` on a full buffer fails fast instead of holding up the join.
+        a send on a full buffer fails fast instead of holding up the join.
         """
         with contextlib.suppress(OSError):
             self.socket.shutdown(socket.SHUT_RDWR)
@@ -1004,12 +1053,14 @@ class ReplayServer:
             if stage is None or route is None or route.faults is None:
                 continue
             outage = program.outage(route)
+            player = connection.player
             report.append(
                 {
                     "path": route.path,
                     "peer": connection.peer,
                     "queued": stage.queued,
                     "outage": outage.value if outage is not None else "up",
+                    "slow_drops": player.slow_drops if player is not None else 0,
                     **stage.counters.as_dict(),
                 }
             )

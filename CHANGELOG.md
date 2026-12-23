@@ -38,10 +38,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   values reaches the copy's connected readers without reconnecting them.
   Capability `network-faults`; `GET /urls` lists each copy with `kind:
   network`, `vcam list` shows them, and a stream's state reports the copy's
-  readers and, per reader, the packets sent, dropped, duplicated and
-  reordered, the queue and the outage. A version 1 file that sets `network`
-  is refused (#162). The guide is [Network faults](docs/network-faults.md)
-  (#163).
+  readers and, per reader, the packets sent, dropped (those a slow TCP reader
+  misses included, #181), duplicated and reordered, the queue and the outage.
+  A version 1 file that sets `network` is refused (#162). The guide is
+  [Network faults](docs/network-faults.md) (#163).
 
 - **`captures.udp_ports`: a fixed UDP range for the engine's RTSP port.** A
   reader of a capture camera's exact stream that asks for UDP now gets its
@@ -52,6 +52,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (#161).
 
 ### Fixed
+
+- **A reader over TCP that pauses gets its stream back.** On the engine's own
+  RTSP port, a reader of a capture camera's exact stream, or of a capture
+  replay, that took nothing for half a second never got another packet, on a
+  connection that stayed open. It now goes on where it was, and one that takes
+  nothing for 10 seconds is disconnected, as MediaMTX does by default (#181).
 
 - **Packets over TCP from the engine's own RTSP port leave at once.** On
   Linux, about 5 % of the packets of a capture camera's exact stream, or of a

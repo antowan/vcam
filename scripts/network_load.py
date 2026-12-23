@@ -381,7 +381,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "readers_ended": results["drain"],
         "links": {
             key: sum(int(link.get(key) or 0) for link in links)
-            for key in ("sent", "dropped", "lost", "queue_drops", "duplicated", "reordered")
+            for key in (
+                "sent",
+                "dropped",
+                "lost",
+                "queue_drops",
+                "slow_drops",
+                "duplicated",
+                "reordered",
+            )
         },
         "connected": len(links),
     }

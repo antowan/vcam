@@ -349,6 +349,7 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
         "lost": 2,
         "queue_drops": 1,
         "outage_drops": 1,
+        "slow_drops": 3,
         "duplicated": 0,
         "reordered": 1,
     }
@@ -384,10 +385,11 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
             {
                 "peer": "10.0.0.9:5555",
                 "sent": 6,
-                "dropped": 4,
+                "dropped": 7,
                 "lost": 2,
                 "queue_drops": 1,
                 "outage_drops": 1,
+                "slow_drops": 3,
                 "duplicated": 0,
                 "reordered": 1,
                 "queued": 2,

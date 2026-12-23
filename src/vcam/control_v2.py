@@ -193,8 +193,8 @@ class V2Views:
         ``readers`` counts the copy's readers, which the stream's own count
         leaves out; ``connections`` gives, per reader, what its faults did:
         packets ``sent`` and ``dropped`` (``lost``, ``queue_drops``,
-        ``outage_drops``), ``duplicated``, ``reordered``, the ``queued``
-        depth, and its ``outage`` (``up``, ``stalled`` or ``reset``).
+        ``outage_drops``, ``slow_drops``), ``duplicated``, ``reordered``, the
+        ``queued`` depth, and its ``outage`` (``up``, ``stalled`` or ``reset``).
         """
         if stream.network is None:
             return None

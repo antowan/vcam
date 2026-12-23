@@ -65,7 +65,7 @@ class Subscription:
     """One reader's queue of upstream packets: ``(track index, packet, is RTCP)``."""
 
     tracks: frozenset[int]
-    limit: int = QUEUE_LIMIT
+    limit: int
     dropped: int = 0
     """Packets dropped because this reader fell behind by ``limit``."""
     closed: bool = False
@@ -145,7 +145,7 @@ class RelayFeed:
         with self._lock:
             if self._session is None or self._closed:
                 return None
-            subscription = Subscription(frozenset(tracks))
+            subscription = Subscription(frozenset(tracks), QUEUE_LIMIT)
             self._subscribers.add(subscription)
             return subscription
 
@@ -356,6 +356,11 @@ class _RelayPlayer(Reader):
         self._link = ReaderLink(connection, program)
         self._stop = threading.Event()
         self._subscription: Subscription | None = None
+
+    @property
+    def slow_drops(self) -> int:
+        subscription = self._subscription
+        return subscription.dropped if subscription is not None else 0
 
     def stop(self) -> None:
         self._stop.set()
