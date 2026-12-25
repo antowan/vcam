@@ -646,7 +646,9 @@ with these differences:
   they are in `slow_drops`. `bytes` is MediaMTX's own count.
 - `report` has `lost`; `loss` and `jitter_ms` are always `null`, since MediaMTX
   does not pass them on. `at` is when the engine saw the report, to the second.
-  `report` is `null` while the reader has sent none.
+  `report` is `null` while the reader has sent none. MediaMTX says that RTCP
+  came, not what it held, so the engine takes a reader's first packet as its
+  greeting and shows a report from the second on.
 - A connection shorter than a second can be missed, and the time of a
   disconnection is known to the second.
 - MediaMTX ends the connection of a client that vanished after about 15 seconds

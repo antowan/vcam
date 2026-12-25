@@ -42,6 +42,8 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **MediaMTX killed in the middle of an answer to the engine no longer stops
+  the engine**: the engine restarts it, as after any other crash.
 - **A reader that vanishes leaves the engine's own RTSP port.** One over UDP
   that lost power or its network stayed connected, and was sent packets, until
   the engine stopped. Its connection is now probed and ended within a minute.

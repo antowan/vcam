@@ -794,7 +794,8 @@ class Controller:
                 instance.rtsp_port: (instance.api_url, server.pid)
                 for instance, server in zip(supervisor.instances, supervisor.servers, strict=True)
                 if server.running and not instance.ingest
-            }
+            },
+            supervisor.stack.server.host,
         )
         stack = supervisor.stack
         cameras = []

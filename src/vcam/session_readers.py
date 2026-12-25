@@ -24,6 +24,10 @@ from .rtsp_messages import ENGINE_USER_AGENT, is_loopback, peer_host
 #: Seconds between two looks at one server.
 POLL_INTERVAL = 1.0
 
+#: MediaMTX counts a session's RTCP packets without saying what they held, and
+#: ffmpeg opens its UDP port with an empty one: a report is one of the next.
+_FIRST_REPORT = 2
+
 _ENGINE_AGENTS = frozenset({ENGINE_USER_AGENT, RELAY_USER_AGENT})
 
 
@@ -47,9 +51,13 @@ class SessionReaders:
         self._sessions: dict[str, _Session] = {}
         self._connections: dict[str, list[dict[str, Any]]] = {}
 
-    def observe(self, items: list[dict[str, Any]], now: float) -> None:
-        """Take one session list, read at ``now`` (seconds since the epoch)."""
-        reading = {item["id"]: item for item in items if _is_reader(item)}
+    def observe(self, items: list[dict[str, Any]], now: float, host: str = "") -> None:
+        """Take one session list, read at ``now`` (seconds since the epoch).
+
+        ``host`` is the address the server listens on. The engine reads its
+        streams there, so its own sessions come from it when it is not loopback.
+        """
+        reading = {item["id"]: item for item in items if _is_reader(item, host)}
         # Who left first: one that came back between two looks is a reconnection.
         for gone in self._sessions.keys() - reading.keys():
             session = self._sessions.pop(gone)
@@ -58,7 +66,7 @@ class SessionReaders:
         for key, item in sorted(reading.items(), key=lambda entry: str(entry[1].get("created"))):
             session = self._sessions.get(key) or self._opened(key, item)
             reports = _count(item, "inboundRTCPPackets")
-            if reports > session.reports:
+            if reports > session.reports and reports >= _FIRST_REPORT:
                 session.reports, session.reported_at = reports, now
             connections.setdefault(session.path, []).append(_connection(item, session, now))
         self._connections = connections
@@ -81,13 +89,15 @@ class SessionReaders:
         }
 
 
-def _is_reader(item: dict[str, Any]) -> bool:
+def _is_reader(item: dict[str, Any], host: str) -> bool:
     """Whether ``item`` is a client's session: not a publisher, nor the engine's own read."""
     if item.get("state") != "read" or not all(
         isinstance(item.get(field), str) for field in ("id", "path", "remoteAddr")
     ):
         return False
-    return not (item.get("userAgent") in _ENGINE_AGENTS and is_loopback(item["remoteAddr"]))
+    peer = item["remoteAddr"]
+    local = is_loopback(peer) or peer_host(peer).strip("[]") == host
+    return not (local and item.get("userAgent") in _ENGINE_AGENTS)
 
 
 def _connection(item: dict[str, Any], session: _Session, now: float) -> dict[str, Any]:
@@ -113,10 +123,13 @@ def _connection(item: dict[str, Any], session: _Session, now: float) -> dict[str
 
 
 def _signed_loss(lost: int) -> int:
-    """RTCP carries the loss as a signed 24-bit number, which MediaMTX reads as unsigned.
+    """The packets missing, over all the tracks of a session.
 
-    Below zero, duplicates outnumber the packets lost: none is missing.
+    RTCP carries a track's loss as a signed 24-bit number, which MediaMTX reads
+    as unsigned before it adds the tracks up. Below zero, duplicates outnumber
+    the packets lost: none is missing.
     """
+    lost %= 1 << 24
     return 0 if lost >= 1 << 23 else lost
 
 
@@ -157,8 +170,13 @@ class SessionPoll:
         except MediaMTXAPIError:
             return None
 
-    def sample(self, servers: dict[int, Server]) -> dict[int, dict[str, dict[str, Any]]]:
-        """The readers of each port, by path. ``servers`` are those that run now."""
+    def sample(
+        self, servers: dict[int, Server], host: str = ""
+    ) -> dict[int, dict[str, dict[str, Any]]]:
+        """The readers of each port, by path.
+
+        ``servers`` are those that run now, and ``host`` the address they listen on.
+        """
         now = time.monotonic()
         for port in self._servers.keys() | servers.keys():
             if self._servers.get(port) != servers.get(port) and port in self._readers:
@@ -170,7 +188,7 @@ class SessionPoll:
             del self._pending[port]
             found = future.result()
             if found is not None and servers.get(port) == server:
-                self._readers.setdefault(port, SessionReaders()).observe(found, time.time())
+                self._readers.setdefault(port, SessionReaders()).observe(found, time.time(), host)
         for port, server in servers.items():
             due = now - self._asked.get(port, -math.inf) >= POLL_INTERVAL
             if due and port not in self._pending:

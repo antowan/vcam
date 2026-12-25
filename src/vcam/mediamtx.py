@@ -8,6 +8,7 @@ import socket
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -388,7 +389,8 @@ class MediaMTXClient:
                 status, raw = response.status, response.read()
         except HTTPError as exc:
             status, raw = exc.code, exc.read()
-        except (URLError, TimeoutError, OSError) as exc:
+        except (URLError, TimeoutError, OSError, HTTPException) as exc:
+            # HTTPException: it stopped in the middle of its answer.
             raise MediaMTXAPIError(f"MediaMTX API unreachable: {exc}") from exc
         try:
             payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else None
