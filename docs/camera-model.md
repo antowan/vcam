@@ -309,6 +309,7 @@ What each path supports:
 | One read per sensor (`shared-pipeline`) | Yes | Each stream is a member of the clock | One program per sensor |
 | Camera `auth` | Yes | Yes | Yes, per path |
 | Network faults (`network`) | Yes: a relay on the capture port reads the stream from MediaMTX and faults each reader's copy | Yes, as `ffmpeg` | Yes, in-process: the capture program serves the copy at `<path>-net` |
+| Reader measures (`reader-metrics`) | Readers of its faulted copy only | Readers of its faulted copy only | Yes, for the exact stream and its copy |
 
 A setting the stream's path cannot use is refused when the configuration is
 validated, with `422 validation_failed` on `/api/v2` and the same message from
@@ -577,6 +578,53 @@ streams:
 "network", "url"}`, after the stream's row; `vcam list` shows them in a
 "Network copies" table. The stream's `state` carries the copy's observed state
 in `network` (see [Resources](#resources)).
+
+## Reader measures
+
+Capability `reader-metrics`. For each reader of the engine's own RTSP port
+(`captures.port`, 8600), a stream's state says what the engine sent it and what
+it reports it received. That covers the exact stream of a capture camera (in
+the stream's own state) and every faulted copy (in its `network`). Readers of
+the other streams, on the camera port, are not measured yet, and a stream
+without measures has no `connections` in its state. v1 `replays:` are not
+measured either.
+
+```json
+"connections": [
+  {"peer": "10.0.0.9:51234", "transport": "udp", "connected_at": 1782380471.52,
+   "packets": 4890, "bytes": 5312400,
+   "report": {"at": 1782380598.1, "lost": 12, "loss": 0.39, "jitter_ms": 1.84}}
+],
+"clients": [
+  {"address": "10.0.0.9", "connected": 1, "disconnections": 2,
+   "reconnections": 2, "last_disconnected_at": 1782380470.9}
+]
+```
+
+`connections` has one entry per reader that plays now:
+
+- `peer` is its address and port, and `transport` is `tcp` (RTP interleaved in
+  the RTSP connection) or `udp`. The protocol is always RTSP.
+- `connected_at` is when it connected. Times are in seconds since the epoch.
+- `packets` and `bytes` count the RTP packets sent to it since then, headers
+  included, without RTCP. On a faulted copy, that is after the faults: a lost
+  packet is not counted, a duplicated one counts twice. Over UDP, sent does not
+  mean received.
+- `report` is the reader's last RTCP receiver report: packets `lost` since it
+  started, `loss` in % since its report before, and `jitter_ms`. With several
+  tracks, `lost` is their sum and the other two are the worst track's. `report`
+  is `null` when the reader has sent none, which means unknown and not zero:
+  ffmpeg sends none over TCP, for one.
+
+`clients` counts by address, since a reader comes back on a new port: how many
+connections play now, how often one ended, and how many `reconnections` made up
+for one that ended. Two readers side by side on one host are not a
+reconnection, and readers behind one NAT count as one client. Stopping or
+changing the camera keeps the counts; restarting the engine clears them. The
+engine keeps the last 1000 clients, over all of its streams.
+
+The values are refreshed about once a second, and a reader over UDP can have
+its report taken up to half a second after it came.
 
 ## Control API v2
 
@@ -1425,10 +1473,18 @@ keep.
        "network": {"status": "running", "url": "rtsp://host:8600/gate/main",
                    "readers": 1, "upstream": "reading", "last_error": null,
                    "connections": [
-                     {"peer": "10.0.0.9:51234", "sent": 4890, "dropped": 102,
+                     {"peer": "10.0.0.9:51234", "transport": "udp",
+                      "connected_at": 1782380471.52, "packets": 4870,
+                      "bytes": 5312400, "report": null,
+                      "sent": 4890, "dropped": 102,
                       "lost": 102, "queue_drops": 0, "outage_drops": 0,
                       "slow_drops": 0, "duplicated": 0, "reordered": 0,
                       "queued": 0, "outage": "up"}
+                   ],
+                   "clients": [
+                     {"address": "10.0.0.9", "connected": 1,
+                      "disconnections": 0, "reconnections": 0,
+                      "last_disconnected_at": null}
                    ]}}
     ]
   }
@@ -1454,7 +1510,9 @@ stream's own count leaves out), and per reader, in `connections`, the packets
 `sent` and `dropped` (`lost` to `loss`, `queue_drops` behind `rate`,
 `outage_drops` during an outage, `slow_drops` when the reader reads too slowly
 over TCP), `duplicated` and `reordered`, the `queued` depth, and its `outage`:
-`up`, `stalled` or `reset`. A copy of a MediaMTX
+`up`, `stalled` or `reset`. `sent` includes the RTCP that `packets` leaves
+out. The other fields, and `clients`, are the [reader
+measures](#reader-measures). A copy of a MediaMTX
 stream reads it only while it has readers: `upstream` is `reading`,
 `connecting` or `idle` (`null` for a copy of an exact stream).
 
@@ -1625,6 +1683,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
 | `device-cameras` | Cameras of the engine's host as sensor sources (`device://`, `/devices`), listed only when the engine's ffmpeg can open them ([Device cameras](device-cameras.md)) |
 | `network-faults` | A faulted copy of a stream on the engine's own RTSP port (`network`), its `kind: network` URL and its observed state ([Network faults](#network-faults)) |
+| `reader-metrics` | What each reader of the engine's own RTSP port was sent and reports, and who left and came back: `connections` and `clients` ([Reader measures](#reader-measures)) |
 | `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
@@ -1632,7 +1691,8 @@ the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
-`asset-depth` and `onvif-host-match` in 0.12.0, and `network-faults` in 0.13.0.
+`asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
+and `reader-metrics` in 0.14.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

@@ -438,6 +438,8 @@ def test_the_capture_server_follows_its_programs_file(tmp_path: Path, capture_fi
             "spec": spec_hash(spec),
             "readers": 0,
             "paths": {},
+            "connections": [],
+            "clients": {"lobby/main": []},
             "late_packets": 0,
             "loops": 0,
         }
@@ -547,6 +549,8 @@ def test_the_capture_server_runs_from_the_engines_own_install(
             "spec": spec_hash(spec),
             "readers": 0,
             "paths": {},
+            "connections": [],
+            "clients": {"lobby/main": []},
             "late_packets": 0,
             "loops": 0,
         }
@@ -596,6 +600,33 @@ def test_the_supervisor_logs_a_capture_as_its_server_reports_it(
         assert program.report() == {"state": "failed", "last_error": reported.get("error")}
 
 
+def test_a_program_reports_the_readers_of_its_exact_stream_alone(tmp_path: Path) -> None:
+    process = ManagedProcess(name="capture", command=["true"], kind="server")
+    process.process = _Up()  # type: ignore[assignment]
+    host = CaptureHost(8600, process, tmp_path / "p.json", tmp_path / "s.json")
+    spec = {"name": "a/cam", "source": "/m/a.pcap", "routes": []}
+    program = CaptureProgram(
+        name="a/cam", kind="replay", command=[], host=host, spec=lambda: spec, path="a/main"
+    )
+    program.start()
+    measures = {"transport": "tcp", "connected_at": 1.5, "packets": 6, "bytes": 600, "report": None}
+    reader = {"path": "a/main", "peer": "10.0.0.9:5555", **measures}
+    client = {"address": "10.0.0.9", "connected": 1}
+    status = {
+        "status": "running",
+        "spec": spec_hash(spec),
+        "readers": 2,
+        "paths": {"a/main": 1, "_vcam/a/cam": 1},
+        "connections": [reader, {**reader, "path": "_vcam/a/cam"}],
+        "clients": {"a/main": [client], "_vcam/a/cam": [client, client]},
+    }
+    write_json(host.status_file, {"pid": 4242, "programs": {"a/cam": status}})
+    report = program.report()
+    assert report["readers"] == 1
+    assert report["connections"] == [{"peer": "10.0.0.9:5555", **measures}]
+    assert report["clients"] == [client]
+
+
 # -- API views -------------------------------------------------------------------
 
 
@@ -611,6 +642,8 @@ def test_views_report_exact_streams_on_the_capture_port() -> None:
                 "state": "running",
                 "capture": True,
                 "readers": 2,
+                "connections": [{"peer": "10.0.0.9:5555", "packets": 6}],
+                "clients": [{"address": "10.0.0.9", "connected": 1}],
                 "late_packets": 3,
             }
         ],
@@ -629,6 +662,9 @@ def test_views_report_exact_streams_on_the_capture_port() -> None:
         "exact",
         2,
     )
+    assert states[0]["connections"] == [{"peer": "10.0.0.9:5555", "packets": 6}]
+    assert states[0]["clients"] == [{"address": "10.0.0.9", "connected": 1}]
+    assert "connections" not in states[1], "not measured on a MediaMTX stream"
     assert states[1]["url"] == "rtsp://cams.local:8554/lobby/sub"
     assert camera["state"]["status"] == "running"
     assert [link["url"] for link in views.urls(False)] == [

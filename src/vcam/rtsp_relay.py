@@ -302,6 +302,11 @@ class RelayFeed:
             subscription.close()
 
 
+def _clock_rate(media: sdp.MediaDescription) -> int:
+    types = media.payload_types
+    return media.clock_rate(types[0]) if types else sdp.DEFAULT_CLOCK_RATE
+
+
 @dataclass(eq=False)
 class RelayProgram:
     """A live stream relayed at the server's routes; see :class:`vcam.rtsp_replay.Served`."""
@@ -330,7 +335,10 @@ class RelayProgram:
                 if route.track in (index, media.media_type):
                     indexes = range(index, index + 1)
                     break
-        return [ServedTrack(index, f"trackID={index}") for index in indexes]
+        return [
+            ServedTrack(index, f"trackID={index}", _clock_rate(description.media[index]))
+            for index in indexes
+        ]
 
     def sdp(self, route: Route) -> str:
         description = self.feed.description() or sdp.SessionDescription()

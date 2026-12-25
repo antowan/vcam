@@ -157,15 +157,24 @@ the copy and disconnects the copy's readers.
   "upstream": "reading",
   "last_error": null,
   "connections": [
-    {"peer": "127.0.0.1:57543", "sent": 1463, "dropped": 14, "lost": 14,
+    {"peer": "127.0.0.1:57543", "transport": "udp",
+     "connected_at": 1782380471.52, "packets": 1461, "bytes": 1602300,
+     "report": {"at": 1782380480.02, "lost": 14, "loss": 0.78, "jitter_ms": 4.1},
+     "sent": 1463, "dropped": 14, "lost": 14,
      "queue_drops": 0, "outage_drops": 0, "slow_drops": 0, "duplicated": 9,
      "reordered": 13, "queued": 0, "outage": "up"}
+  ],
+  "clients": [
+    {"address": "127.0.0.1", "connected": 1, "disconnections": 0,
+     "reconnections": 0, "last_disconnected_at": null}
   ]
 }
 ```
 
 `connections` has one entry per reader, so a test can compare what the engine
-dropped with what the reader noticed. `dropped` is the sum of `lost` (by
+dropped with what the reader noticed: `report` is the reader's own count of
+what it missed, when it sends one, and `clients` says who left and came back
+([Reader measures](camera-model.md#reader-measures)). `dropped` is the sum of `lost` (by
 `loss`), `queue_drops` (behind `rate`), `outage_drops` and `slow_drops`.
 `queued` is the number of packets waiting now, and `outage` is `up`, `stalled`
 or `reset`.

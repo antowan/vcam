@@ -280,7 +280,9 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
   the capture port, and `GET /urls` lists it with that port.
 - **State.** `state.streams[]` of an exact stream gives the program's
   `status`, `readers` (of the exact stream: its [faulted copy](camera-model.md#network-faults)
-  and the derived streams' loopback read are not counted), `late_packets` (the count the replay server already
+  and the derived streams' loopback read are not counted), what each was sent
+  and reports in `connections` and `clients`
+  ([Reader measures](camera-model.md#reader-measures)), `late_packets` (the count the replay server already
   logs as a warning) and `loops`, the loops its timeline has completed since
   the program started (or since its scene's epoch), whether read or not. The
   capture server reports them every second, so they can lag a little.

@@ -186,7 +186,11 @@ its encoder. See [Encoders](camera-model.md#encoders). With capability
 `device-cameras`, `GET /devices` lists the cameras of the engine's host,
 `POST /devices/probe` the formats one offers, `PUT /devices` turns devices
 on or off, and a sensor can read one as `device://<id>`; see
-[Device cameras](device-cameras.md#control-api-v2). v2 events (`camera`, `stream`, `scene`, plus `engine`
+[Device cameras](device-cameras.md#control-api-v2). With capability
+`reader-metrics`, the state of an exact stream and of a faulted copy lists each
+reader with the packets and bytes sent to it, the loss and jitter it reports,
+and who left and came back; see
+[Reader measures](camera-model.md#reader-measures). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

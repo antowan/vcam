@@ -32,10 +32,12 @@ from urllib.parse import urlsplit
 
 from . import rtp
 from .netfaults import FaultStage, NetworkFaults, OutageMode, outage_down
+from .reader_stats import ReaderHistory, ReaderStats
 from .replay_source import ReplaySource, ReplayTrack, TimelineEntry, find_track
 from .replay_timeline import Join, SharedTimeline
 from .rtp_sender import Pacer, PortRange, RtpSender, bind_rtp_pair
 from .rtsp_messages import (
+    InterleavedFrame,
     RtspFramingError,
     RtspMessage,
     RtspStreamParser,
@@ -77,13 +79,17 @@ _REASONS = {
 
 
 class _Transport:
-    """Where one track's packets go for one reader."""
+    """Where one track's packets go for one reader, and where its RTCP comes from."""
 
     def send_rtp(self, data: bytes) -> None:  # pragma: no cover - interface
         raise NotImplementedError
 
     def send_rtcp(self, data: bytes) -> None:  # pragma: no cover - interface
         raise NotImplementedError
+
+    def receive_rtcp(self) -> list[bytes]:
+        """What the reader sent on a port of its own since the last call."""
+        return []
 
     def close(self) -> None:
         pass
@@ -107,9 +113,8 @@ class _UdpTransport(_Transport):
     A capture's packets all go from *sender*: they are replayed as recorded.
     *rtcp* sends a relayed stream's RTCP, and is held in any case: RFC 3550
     pairs each even RTP port with the odd port above it, and clients derive the
-    RTCP port that way rather than being told it. Dropping the socket would
-    leave that port free for the OS to hand to another stream, whose receiver
-    reports would then arrive here.
+    RTCP port that way rather than being told it: their receiver reports arrive
+    there.
     """
 
     def __init__(
@@ -133,6 +138,9 @@ class _UdpTransport(_Transport):
 
     def send_rtcp(self, data: bytes) -> None:
         self._rtcp.send_to(data, self.rtcp_address)
+
+    def receive_rtcp(self) -> list[bytes]:
+        return self._rtcp.receive_from(self.address[0])
 
     def close(self) -> None:
         self._sender.close()
@@ -195,6 +203,8 @@ class ServedTrack:
 
     index: int
     control: str
+    clock_rate: int
+    """Units of its RTP timestamps per second, which its readers' jitter is in."""
 
 
 class Reader(threading.Thread):
@@ -358,7 +368,10 @@ class Program:
         )
 
     def tracks(self, route: Route) -> list[ServedTrack]:
-        return [ServedTrack(track.index, track.control) for track in route.tracks(self.source)]
+        return [
+            ServedTrack(track.index, track.control, track.clock_rate)
+            for track in route.tracks(self.source)
+        ]
 
     def sdp(self, route: Route) -> str:
         served = route.tracks(self.source)
@@ -459,8 +472,12 @@ class ReaderLink:
             return
         if rtcp:
             transport.send_rtcp(packet)
-        else:
-            transport.send_rtp(packet)
+            return
+        transport.send_rtp(packet)
+        if not rtp.is_rtcp(packet):  # A capture may have recorded some among its RTP.
+            stats = self.connection.stats
+            stats.packets += 1
+            stats.octets += len(packet)
 
 
 class _Player(Reader):
@@ -649,6 +666,9 @@ class Connection:
         self.route: Route | None = None
         self.stage: FaultStage[tuple[int, bytes, bool]] | None = None
         """This reader's network faults, made when it starts playing a route that has some."""
+        self.stats = ReaderStats()
+        self.played_path: str | None = None
+        """The path the server's history counts this reader at, once it played."""
         self.aborted = False
         """Reset by an outage: the handler closes the socket at once, without a FIN."""
         self._closing = False
@@ -697,11 +717,37 @@ class Connection:
                     return False
         return True
 
+    @property
+    def address(self) -> str:
+        """The reader's host, without its port."""
+        return self.peer.rsplit(":", 1)[0]
+
     def transport_for(self, track_index: int) -> _Transport | None:
         return self.transports.get(track_index)
 
+    def set_up(self, track: ServedTrack, transport: _Transport, protocol: str) -> None:
+        self.transports[track.index] = transport
+        self.stats.set_up(track.index, protocol, track.clock_rate)
+
+    def read_reports(self, frame: InterleavedFrame | None = None) -> None:
+        """Take the reader's RTCP: ``frame`` over TCP, else what waits on its UDP ports."""
+        with self._close_lock:
+            transports = list(self.transports.items())
+        for index, transport in transports:
+            if frame is None:
+                for data in transport.receive_rtcp():
+                    self.stats.reported(index, data)
+            elif (
+                isinstance(transport, _InterleavedTransport)
+                and frame.channel == transport.channel + 1
+            ):
+                self.stats.reported(index, frame.payload)
+
     def start_player(self, player: Reader) -> None:
         self.stop_player()
+        if self.played_path is None and self.route is not None:
+            self.played_path = self.route.path
+            self.server.history.connected(self.played_path, self.address)
         faults = self.route.faults if self.route is not None else None
         self.stage = FaultStage.build(faults) if faults is not None else None
         self.player = player
@@ -818,6 +864,7 @@ class _RtspHandler(socketserver.BaseRequestHandler):
         server.register(connection)
         try:
             while not server.stopping:
+                connection.read_reports()
                 try:
                     chunk = self.request.recv(4096)
                 except TimeoutError:
@@ -835,7 +882,8 @@ class _RtspHandler(socketserver.BaseRequestHandler):
                     return
                 for item in items:
                     if not isinstance(item, RtspMessage):
-                        continue  # readers do not send us interleaved data
+                        connection.read_reports(item)
+                        continue
                     response, keep_open = server.handle_message(connection, item)
                     if response:
                         connection.send_raw(response)
@@ -927,6 +975,8 @@ class ReplayServer:
         self._stopping = threading.Event()
         self._connections: set[Connection] = set()
         self._connections_lock = threading.Lock()
+        self.history = ReaderHistory()
+        """Who read each path, kept while the server runs, whatever it stops serving."""
         self._server = _ThreadedRtspServer((host, port), _RtspHandler)
         self._server.replay = self
         self._listeners = [self._server]
@@ -1042,8 +1092,21 @@ class ReplayServer:
                 counts[connection.route.path] = counts.get(connection.route.path, 0) + 1
         return counts
 
+    def clean_readers(self, name: str) -> list[dict[str, object]]:
+        """What each reader playing program ``name`` without network faults was sent."""
+        program = self.programs.get(name)
+        report: list[dict[str, object]] = []
+        for connection in self._connections_of(program) if program is not None else []:
+            route = connection.route
+            if connection.played_path is None or route is None or route.faults is not None:
+                continue
+            report.append(
+                {"path": route.path, "peer": connection.peer, **connection.stats.as_dict()}
+            )
+        return sorted(report, key=lambda item: (str(item["path"]), str(item["peer"])))
+
     def faulted_readers(self, name: str) -> list[dict[str, object]]:
-        """What the network faults did to each reader of program ``name`` that has some."""
+        """What each reader of program ``name`` with network faults was sent, and they did to it."""
         program = self.programs.get(name)
         if program is None:
             return []
@@ -1058,6 +1121,7 @@ class ReplayServer:
                 {
                     "path": route.path,
                     "peer": connection.peer,
+                    **connection.stats.as_dict(),
                     "queued": stage.queued,
                     "outage": outage.value if outage is not None else "up",
                     "slow_drops": player.slow_drops if player is not None else 0,
@@ -1078,7 +1142,11 @@ class ReplayServer:
 
     def unregister(self, connection: Connection) -> None:
         with self._connections_lock:
+            known = connection in self._connections
             self._connections.discard(connection)
+        # Reached twice by a reader hung up on at the end of its stream.
+        if known and connection.played_path is not None:
+            self.history.disconnected(connection.played_path, connection.address)
 
     @property
     def port(self) -> int:
@@ -1356,7 +1424,7 @@ class ReplayServer:
 
         if "TCP" in specifier or interleaved is not None or "interleaved" in transport:
             channels = interleaved or (track.index * 2, track.index * 2 + 1)
-            connection.transports[track.index] = _InterleavedTransport(connection, channels[0])
+            connection.set_up(track, _InterleavedTransport(connection, channels[0]), "tcp")
             reply = f"RTP/AVP/TCP;unicast;interleaved={channels[0]}-{channels[1]}"
         else:
             client_ports = parse_port_pair(transport.get("client_port", ""))
@@ -1366,11 +1434,11 @@ class ReplayServer:
                 rtp_sender, rtcp_sender = bind_rtp_pair(self.host, ports=self.udp_ports)
             except OSError:
                 return self._error(500, cseq), True
-            address = connection.peer.rsplit(":", 1)[0]
+            address = connection.address
             udp = _UdpTransport(
                 rtp_sender, rtcp_sender, (address, client_ports[0]), (address, client_ports[1])
             )
-            connection.transports[track.index] = udp
+            connection.set_up(track, udp, "udp")
             reply = (
                 f"RTP/AVP;unicast;client_port={client_ports[0]}-{client_ports[1]};"
                 f"server_port={udp.server_port}-{udp.server_port + 1}"

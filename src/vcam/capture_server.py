@@ -239,6 +239,10 @@ class CaptureServer:
                 "spec": spec_hash(spec),
                 "readers": self.server.readers(name),
                 "paths": self.server.readers_by_path(name),
+                "connections": self.server.clean_readers(name),
+                "clients": {
+                    route.path: self.server.history.clients(route.path) for route in program.routes
+                },
                 "late_packets": program.late_packets,
                 "loops": shared.loops(time.monotonic_ns()) if shared is not None else 0,
             }

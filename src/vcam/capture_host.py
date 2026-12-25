@@ -24,6 +24,23 @@ from .processes import ManagedProcess
 #: What a reader of a faulted copy meets, as the observed state names it.
 OUTAGE_STATES = {"up": "up", "stall": "stalled", "reset": "reset"}
 
+#: What the server measured of each reader (:class:`~vcam.reader_stats.ReaderStats`).
+READER_MEASURES = ("transport", "connected_at", "packets", "bytes", "report")
+
+
+def _reader(entry: dict[str, Any]) -> dict[str, Any]:
+    return {"peer": entry.get("peer"), **{key: entry.get(key) for key in READER_MEASURES}}
+
+
+def _at(status: dict[str, Any], key: str, path: str | None) -> list[dict[str, Any]]:
+    """The readers of ``path`` alone in a program's ``key`` list."""
+    return [e for e in status.get(key, []) if isinstance(e, dict) and e.get("path") == path]
+
+
+def _clients(status: dict[str, Any], path: str | None) -> list[dict[str, Any]]:
+    clients = status.get("clients")
+    return clients.get(path, []) if isinstance(clients, dict) else []
+
 
 def program_routes(replay: ReplaySpec, auth: AuthSpec | None) -> list[dict[str, Any]]:
     """The routes of a program's spec: its exact stream, and the path derived streams read."""
@@ -171,7 +188,7 @@ class CaptureHost:
         path = copy.route["path"]
         readers = [
             {
-                "peer": entry.get("peer"),
+                **_reader(entry),
                 "sent": entry.get("sent", 0),
                 "dropped": sum(
                     int(entry.get(key, 0))
@@ -186,13 +203,13 @@ class CaptureHost:
                 "queued": entry.get("queued", 0),
                 "outage": OUTAGE_STATES.get(str(entry.get("outage")), entry.get("outage")),
             }
-            for entry in status.get("network", [])
-            if isinstance(entry, dict) and entry.get("path") == path
+            for entry in _at(status, "network", path)
         ]
         report: dict[str, Any] = {
             "state": "running",
             "readers": int(status.get("paths", {}).get(path, len(readers))),
             "connections": readers,
+            "clients": _clients(status, path),
         }
         if copy.relay is not None and isinstance(status.get("relay"), dict):
             report["upstream"] = status["relay"].get("upstream")
@@ -257,7 +274,11 @@ class CaptureProgram(ManagedProcess):
             self.host.drop(self.name)
 
     def report(self) -> dict[str, Any]:
-        """``state`` (as for streams), ``last_error``, ``readers``, ``late_packets``, ``loops``."""
+        """``state`` (as for streams), ``last_error``, and what the server reports of the program.
+
+        Its ``readers``, each one's measures in ``connections``, those who left
+        in ``clients``, its ``late_packets`` and ``loops``.
+        """
         host = self.host
         if self.held:
             return {"state": "stopped"}
@@ -278,6 +299,8 @@ class CaptureProgram(ManagedProcess):
         return {
             "state": "running",
             "readers": readers,
+            "connections": [_reader(entry) for entry in _at(status, "connections", self.path)],
+            "clients": _clients(status, self.path),
             "late_packets": status.get("late_packets", 0),
             "loops": status.get("loops", 0),
         }

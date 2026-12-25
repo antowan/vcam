@@ -66,7 +66,7 @@ class Pacer:
 
 
 class RtpSender:
-    """UDP socket used to deliver RTP and RTCP to one reader."""
+    """UDP socket used to deliver RTP and RTCP to one reader, and to hear its reports."""
 
     def __init__(self, host: str = "0.0.0.0", port: int = 0, *, reuse: bool = True) -> None:
         """``reuse=False`` for a port taken from a fixed range.
@@ -94,6 +94,20 @@ class RtpSender:
         # A reader that vanished mid-replay must not take the server down.
         with contextlib.suppress(OSError):
             self._socket.sendto(data, address)
+
+    def receive_from(self, host: str, limit: int = 64) -> list[bytes]:
+        """The datagrams ``host`` sent here since the last call, ``limit`` at most, without waiting.
+
+        Anyone can send to the port, so what comes from elsewhere is dropped.
+        """
+        received: list[bytes] = []
+        # Nothing left to read, or closed meanwhile by another thread.
+        with contextlib.suppress(OSError):
+            for _ in range(limit):
+                data, address = self._socket.recvfrom(2048, socket.MSG_DONTWAIT)
+                if address[0] == host:
+                    received.append(data)
+        return received
 
     def close(self) -> None:
         if self._closed:

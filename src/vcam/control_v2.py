@@ -67,6 +67,7 @@ CAPABILITIES = [
     "network-inputs",
     "onvif-discovery",
     "onvif-host-match",
+    "reader-metrics",
     "replay-scenes",
     "scene-actions",
     "scenes",
@@ -191,7 +192,8 @@ class V2Views:
         """The faulted copy of ``stream``, as its capture server reports it.
 
         ``readers`` counts the copy's readers, which the stream's own count
-        leaves out; ``connections`` gives, per reader, what its faults did:
+        leaves out; ``connections`` gives, per reader, its measures
+        (:mod:`vcam.reader_stats`) and what its faults did:
         packets ``sent`` and ``dropped`` (``lost``, ``queue_drops``,
         ``outage_drops``, ``slow_drops``), ``duplicated``, ``reordered``, the
         ``queued`` depth, and its ``outage`` (``up``, ``stalled`` or ``reset``).
@@ -212,6 +214,7 @@ class V2Views:
             ),
             "readers": live.get("readers", 0) if live else 0,
             "connections": live.get("connections", []) if live else [],
+            "clients": live.get("clients", []) if live else [],
             # A relay's read of the stream itself: reading, connecting or idle.
             "upstream": live.get("upstream") if live else None,
             "last_error": (live.get("last_error") or live.get("upstream_error")) if live else None,
@@ -269,6 +272,8 @@ class V2Views:
             "last_error": live.get("last_error") if live else None,
             "reason": None,
             "readers": live.get("readers") if live else None,
+            "connections": live.get("connections", []) if live else [],
+            "clients": live.get("clients", []) if live else [],
             "late_packets": live.get("late_packets") if live else None,
             "loops": live.get("loops") if live else None,
         }
