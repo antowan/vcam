@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import logging
 import secrets
 import socket
@@ -66,6 +67,13 @@ KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES = 30, 10, 3
 #: How long stopping a reader waits for its player thread to unwind. The pacer
 #: checks for a stop between packets, so this only has to cover one send.
 PLAYER_JOIN_TIMEOUT = 2.0
+
+#: Seconds a vanished reader can have been gone when its connection ends: the
+#: probes above, and a margin.
+VANISHED_WITHIN = KEEPALIVE_IDLE + KEEPALIVE_INTERVAL * KEEPALIVE_PROBES + 5.0
+
+#: Errors of a connection whose other end cannot be reached any more.
+_LINK_LOST = frozenset({errno.ETIMEDOUT, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.EHOSTDOWN})
 
 PUBLIC_METHODS = "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER, SET_PARAMETER"
 
@@ -672,9 +680,13 @@ class Connection:
         """This reader's network faults, made when it starts playing a route that has some."""
         self.stats = ReaderStats()
         self.played_path: str | None = None
-        """The path the server's history counts this reader at, once it played."""
+        """The path this reader played first."""
         self.internal = False
-        """The engine reading its own stream, for a thumbnail: no client."""
+        """The engine reading its own stream, for a thumbnail or a derived stream: no client."""
+        self.client_number = 0
+        """Its number in the server's history, once it played."""
+        self.vanished = False
+        """It ended without the reader closing it: a lost link, not a goodbye."""
         self.aborted = False
         """Reset by an outage: the handler closes the socket at once, without a FIN."""
         self._closing = False
@@ -691,11 +703,13 @@ class Connection:
         with self._write_lock:
             try:
                 taken = self._send_all(data)
-            except OSError:
+            except OSError as exc:
+                self.vanished = self.vanished or exc.errno in _LINK_LOST
                 self.stop_player()
                 return
         if not taken:
             if not self._closing:
+                self.vanished = True
                 logger.warning(
                     "replay: disconnecting reader %s: it took nothing for %g s",
                     self.peer,
@@ -749,12 +763,22 @@ class Connection:
             ):
                 self.stats.reported(index, frame.payload)
 
+    def lost_link(self, error: OSError) -> None:
+        """Note whether ``error``, met while waiting for the reader, says it vanished.
+
+        A reset does over UDP, from a host that came back without the
+        connection. Over TCP, closing with packets unread resets it as well.
+        """
+        reset = error.errno == errno.ECONNRESET and self.stats.transport == "udp"
+        self.vanished = self.vanished or reset or error.errno in _LINK_LOST
+
     def start_player(self, player: Reader) -> None:
         self.stop_player()
         if self.played_path is None and self.route is not None:
             self.played_path = self.route.path
+            self.internal = self.internal or self.route.loopback_only
             if not self.internal:
-                self.server.history.connected(self.played_path, self.address)
+                self.client_number = self.server.history.connected(self.played_path, self.address)
         faults = self.route.faults if self.route is not None else None
         self.stage = FaultStage.build(faults) if faults is not None else None
         self.player = player
@@ -891,11 +915,14 @@ class _RtspHandler(socketserver.BaseRequestHandler):
                 connection.read_reports()
                 try:
                     chunk = self.request.recv(4096)
-                except TimeoutError:
-                    if connection.aborted:
-                        break
-                    continue
-                except OSError:
+                except OSError as exc:
+                    # Python's own timeout has no errno; the system's (ETIMEDOUT)
+                    # is a TimeoutError too, and means nobody answers any more.
+                    if isinstance(exc, TimeoutError) and exc.errno is None:
+                        if connection.aborted:
+                            break
+                        continue
+                    connection.lost_link(exc)
                     break
                 if not chunk:
                     break
@@ -1170,7 +1197,12 @@ class ReplayServer:
             self._connections.discard(connection)
         # Reached twice by a reader hung up on at the end of its stream.
         if known and connection.played_path is not None and not connection.internal:
-            self.history.disconnected(connection.played_path, connection.address)
+            self.history.disconnected(
+                connection.played_path,
+                connection.address,
+                connection.client_number,
+                unnoticed=VANISHED_WITHIN if connection.vanished else 0,
+            )
 
     @property
     def port(self) -> int:

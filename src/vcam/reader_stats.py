@@ -126,6 +126,10 @@ class ReaderStats:
 @dataclass
 class _Client:
     connected: int = 0
+    seen: int = 0
+    """Connections so far, which numbers them."""
+    last_seen: float = 0.0
+    """When the latest one came, on the monotonic clock."""
     disconnections: int = 0
     reconnections: int = 0
     last_disconnected_at: float | None = None
@@ -137,7 +141,8 @@ class ReaderHistory:
     A reader comes back on a new port, so only its address tells it is the same
     one. A connection counts as a reconnection when it makes up for an earlier
     disconnection: two readers side by side on one host are not one that
-    reconnected.
+    reconnected. A reader that vanished can be back before its old connection is
+    known to be lost: it is then counted when that one ends.
     """
 
     def __init__(self, limit: int = HISTORY_LIMIT) -> None:
@@ -145,21 +150,33 @@ class ReaderHistory:
         self._lock = threading.Lock()
         self._clients: OrderedDict[tuple[str, str], _Client] = OrderedDict()
 
-    def connected(self, path: str, address: str) -> None:
+    def connected(self, path: str, address: str) -> int:
+        """Count a connection; returns its number, for :meth:`disconnected`."""
         with self._lock:
             client = self._clients.setdefault((path, address), _Client())
             client.connected += 1
+            client.seen += 1
+            client.last_seen = time.monotonic()
             if client.reconnections < client.disconnections:
                 client.reconnections += 1
             self._forget()
+            return client.seen
 
-    def disconnected(self, path: str, address: str) -> None:
+    def disconnected(self, path: str, address: str, number: int, *, unnoticed: float = 0) -> None:
+        """Count the end of connection ``number``.
+
+        ``unnoticed`` is for a reader that vanished: how many seconds it can have
+        been gone. A connection made since then is taken as its return.
+        """
         with self._lock:
             client = self._clients.get((path, address))
             if client is None:
                 return
             client.connected -= 1
             client.disconnections += 1
+            back = client.seen > number and time.monotonic() - client.last_seen < unnoticed
+            if back and client.reconnections < client.disconnections:
+                client.reconnections += 1
             client.last_disconnected_at = time.time()
             self._clients.move_to_end((path, address))
 
@@ -177,6 +194,7 @@ class ReaderHistory:
             known = sorted((key, asdict(client)) for key, client in self._clients.items())
         paths: dict[str, list[dict[str, Any]]] = {}
         for (path, address), client in known:
+            del client["seen"], client["last_seen"]
             paths.setdefault(path, []).append({"address": address, **client})
         return paths
 

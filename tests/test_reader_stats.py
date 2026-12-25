@@ -6,6 +6,7 @@ receiver reports over TCP-interleaved and UDP, leave and come back.
 
 from __future__ import annotations
 
+import errno
 import socket
 import time
 from collections.abc import Iterator
@@ -19,9 +20,17 @@ from vcam import replay_source
 from vcam.capture_server import CaptureServer, read_json, write_json
 from vcam.netfaults import NetworkFaults
 from vcam.reader_stats import ReaderHistory, ReaderStats, parse_receiver_report
-from vcam.rtsp_messages import build_interleaved
+from vcam.rtsp_messages import RtspMessage, build_interleaved
 from vcam.rtsp_relay import RelayFeed, RelayProgram, Upstream
-from vcam.rtsp_replay import Program, ReplayServer, Route
+from vcam.rtsp_replay import (
+    Connection,
+    Program,
+    ReaderLink,
+    ReplayServer,
+    Route,
+    _RtspHandler,
+    _Transport,
+)
 
 #: 100 packets/s, looping: a known stream to count.
 PACKETS = 100
@@ -134,7 +143,9 @@ def test_the_history_tells_a_reconnection_from_a_second_reader() -> None:
     (client,) = history.clients()["gate"]
     assert (client["connected"], client["reconnections"]) == (2, 0), "side by side"
     assert client["last_disconnected_at"] is None
-    history.disconnected("gate", "10.0.0.9")
+    history.disconnected("gate", "10.0.0.9", 1)
+    (client,) = history.clients()["gate"]
+    assert client["reconnections"] == 0, "the other one was there all along"
     history.connected("gate", "10.0.0.9")
     history.connected("gate", "10.0.0.9")
     (client,) = history.clients()["gate"]
@@ -144,14 +155,39 @@ def test_the_history_tells_a_reconnection_from_a_second_reader() -> None:
     assert "door" not in history.clients()
 
 
+def test_a_reader_back_before_its_old_connection_is_known_lost_reconnected() -> None:
+    history = ReaderHistory()
+    old = history.connected("gate", "10.0.0.9")
+    new = history.connected("gate", "10.0.0.9")
+    history.disconnected("gate", "10.0.0.9", old, unnoticed=65)
+    (client,) = history.clients()["gate"]
+    assert (client["connected"], client["disconnections"], client["reconnections"]) == (1, 1, 1)
+    # Gone for good this time: nothing newer took its place.
+    history.disconnected("gate", "10.0.0.9", new, unnoticed=65)
+    (client,) = history.clients()["gate"]
+    assert (client["connected"], client["disconnections"], client["reconnections"]) == (0, 2, 1)
+
+
+def test_a_reader_that_was_there_all_along_is_no_return(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 1000.0
+    monkeypatch.setattr("vcam.reader_stats.time.monotonic", lambda: now)
+    history = ReaderHistory()
+    lost = history.connected("gate", "10.0.0.9")
+    history.connected("gate", "10.0.0.9")
+    now += 66
+    history.disconnected("gate", "10.0.0.9", lost, unnoticed=65)
+    assert history.clients()["gate"][0]["reconnections"] == 0
+
+
 def test_the_history_forgets_who_left_longest_ago_and_nobody_connected() -> None:
-    history = ReaderHistory(limit=2)
-    history.connected("gate", "stays")
-    for address in ("a", "b", "c"):
+    history = ReaderHistory(limit=3)
+    for address in ("stays", "a", "b"):
         history.connected("gate", address)
-        history.disconnected("gate", address)
-    history.connected("gate", "d")
-    assert [client["address"] for client in history.clients()["gate"]] == ["d", "stays"]
+    # a came first and leaves last.
+    for address in ("b", "a"):
+        history.disconnected("gate", address, 1)
+    history.connected("gate", "c")
+    assert [client["address"] for client in history.clients()["gate"]] == ["a", "c", "stays"]
 
 
 # -- on the wire -----------------------------------------------------------------
@@ -198,14 +234,16 @@ def test_a_tcp_readers_packets_bytes_and_report(server: ReplayServer) -> None:
     client = play_tcp(server)
     try:
         packets = client.interleaved(50)
+        # The count follows the packet: the last ones may not be in it yet.
+        assert wait_for(lambda: int(str(server.clean_readers("lobby/cam")[0]["packets"])) >= 50)
         (reader,) = server.clean_readers("lobby/cam")
         host, port = client.socket.getsockname()
         assert (reader["path"], reader["peer"]) == ("lobby/main", f"{host}:{port}")
         assert reader["transport"] == "tcp"
         assert reader["connected_at"] == pytest.approx(time.time(), abs=5)
-        assert 50 <= int(str(reader["packets"])) <= 60
-        # Every packet of the capture has the same size.
-        assert reader["bytes"] == int(str(reader["packets"])) * len(packets[0])
+        # Every packet of the capture has the same size; the next may be half counted.
+        size, late = len(packets[0]), int(str(reader["packets"]))
+        assert reader["bytes"] in {size * late, size * (late - 1), size * (late + 1)}
         assert reader["report"] is None, "no report yet: unknown"
         # On the RTCP channel; the same bytes on the RTP one are not a report.
         client.socket.sendall(build_interleaved(0, receiver_report(block(lost=99))))
@@ -255,10 +293,16 @@ def test_a_faulted_reader_counts_what_was_really_sent(server: ReplayServer) -> N
     client = play_tcp(server, "lobby/main-net")
     try:
         client.interleaved(30)
-        (reader,) = server.faulted_readers("lobby/cam")
         assert server.clean_readers("lobby/cam") == []
+
+        def settled() -> bool:
+            (reader,) = server.faulted_readers("lobby/cam")
+            return reader["packets"] == reader["sent"]  # between two packets
+
+        assert wait_for(settled), "not the packets its faults dropped"
+        (reader,) = server.faulted_readers("lobby/cam")
         assert int(str(reader["lost"])) > 5
-        assert reader["packets"] == reader["sent"], "not the packets its faults dropped"
+        assert int(str(reader["packets"])) < int(str(reader["received"]))
         assert reader["transport"] == "tcp"
     finally:
         client.close()
@@ -274,6 +318,11 @@ def test_a_reader_that_leaves_and_comes_back(server: ReplayServer) -> None:
     probe.close()
     first = play_tcp(server)
     assert client_of("lobby/main")["connected"] == 1
+    first.interleaved(60)
+    (before,) = server.clean_readers("lobby/cam")
+    # PLAY again on the same connection is still one reader.
+    assert first.request("PLAY").status == 200
+    assert client_of("lobby/main")["connected"] == 1
     first.close()
     assert wait_for(lambda: client_of("lobby/main")["connected"] == 0)
     assert client_of("lobby/main")["disconnections"] == 1, "a DESCRIBE alone is no reader"
@@ -283,7 +332,9 @@ def test_a_reader_that_leaves_and_comes_back(server: ReplayServer) -> None:
         assert (client["connected"], client["reconnections"]) == (1, 1)
         assert client_of("lobby/main-net") == {}
         # Its counters start again: they are the connection's.
-        assert int(str(server.clean_readers("lobby/cam")[0]["packets"])) < PACKETS
+        (after,) = server.clean_readers("lobby/cam")
+        assert float(str(after["connected_at"])) > float(str(before["connected_at"]))
+        assert int(str(after["packets"])) < 50
     finally:
         second.close()
 
@@ -301,6 +352,87 @@ def test_the_engines_own_reads_are_no_client(server: ReplayServer) -> None:
     client.close()
     assert wait_for(lambda: server.clean_readers("lobby/cam") == [])
     assert server.history.clients() == {}
+
+
+def test_a_derived_streams_read_is_no_client(capture_file: Path) -> None:
+    server = ReplayServer(host="127.0.0.1", port=0)
+    server.start()
+    routes = (Route.build("_vcam/lobby/cam", loopback_only=True),)
+    server.add_program(Program(replay_source.load(capture_file), name="lobby/cam", routes=routes))
+    try:
+        client = play_tcp(server, "_vcam/lobby/cam")
+        client.interleaved(1)
+        client.close()
+        assert wait_for(lambda: server.readers("lobby/cam") == 0)
+        assert server.history.clients() == {}
+    finally:
+        server.shutdown()
+
+
+def test_only_a_local_reader_can_be_the_engine(server: ReplayServer) -> None:
+    left, right = socket.socketpair()
+    with left, right:
+        options = RtspMessage("OPTIONS * RTSP/1.0", {"user-agent": "vcam-engine"})
+        for peer, internal in (("10.0.0.9:5555", False), ("127.0.0.1:5555", True)):
+            connection = Connection(left, server, peer)
+            server.handle_message(connection, options)
+            assert connection.internal is internal
+
+
+def test_rtcp_is_not_counted(server: ReplayServer) -> None:
+    left, right = socket.socketpair()
+    with left, right:
+        connection = Connection(left, server, "127.0.0.1:5555")
+        program = server.programs["lobby/cam"]
+        track = program.tracks(program.routes[0])[0]
+        connection.set_up(track, _Transport(), "udp")
+        sent: list[bytes] = []
+        connection.transports[0].send_rtp = sent.append  # type: ignore[method-assign]
+        connection.transports[0].send_rtcp = sent.append  # type: ignore[method-assign]
+        link = ReaderLink(connection, program)
+        packet, report = rtp_series(1)[0], receiver_report(block())
+        link.send(0, packet, 0.0)
+        link.send(0, report, 0.0)  # recorded among a capture's RTP
+        link.send(0, report, 0.0, rtcp=True)  # relayed
+        assert sent == [packet, report, report]
+        assert (connection.stats.packets, connection.stats.octets) == (1, len(packet))
+
+
+@pytest.mark.parametrize(
+    ("error", "transport", "vanished"),
+    [
+        (TimeoutError(errno.ETIMEDOUT, "probes unanswered"), "udp", True),
+        (OSError(errno.EHOSTUNREACH, "no route"), "tcp", True),
+        (ConnectionResetError(errno.ECONNRESET, "rebooted"), "udp", True),
+        (ConnectionResetError(errno.ECONNRESET, "closed unread"), "tcp", False),
+    ],
+)
+def test_a_lost_link_ends_the_reader_at_once(
+    server: ReplayServer, error: OSError, transport: str, vanished: bool
+) -> None:
+    """The system's ETIMEDOUT is a TimeoutError too: not the half second between two looks."""
+
+    class Lost:
+        reads = 0
+
+        def recv(self, size: int) -> bytes:
+            self.reads += 1
+            (connection,) = server._connections
+            connection.stats.transport = transport
+            connection.played_path = "lobby/main"
+            connection.client_number = server.history.connected("lobby/main", "10.0.0.9")
+            server.history.connected("lobby/main", "10.0.0.9")  # back already
+            raise error
+
+        def __getattr__(self, name: str) -> object:
+            return lambda *_: None
+
+    sock = Lost()
+    _RtspHandler(sock, ("10.0.0.9", 5555), server._server)
+    assert sock.reads == 1
+    (client,) = server.history.clients()["lobby/main"]
+    assert (client["connected"], client["disconnections"]) == (1, 1)
+    assert client["reconnections"] == int(vanished)
 
 
 def test_a_vanished_reader_is_probed_for(server: ReplayServer) -> None:

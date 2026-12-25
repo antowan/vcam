@@ -177,3 +177,17 @@ def test_a_port_from_a_range_is_never_shared() -> None:
             RtpSender("127.0.0.1", first.port, reuse=False)
     finally:
         first.close()
+
+
+def test_what_a_reader_sent_back_is_read_without_waiting() -> None:
+    receiver = RtpSender("127.0.0.1", 0)
+    with receiver, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reader:
+        assert receiver.receive_from("127.0.0.1") == []
+        for number in range(5):
+            reader.sendto(bytes([number]), ("127.0.0.1", receiver.port))
+        time.sleep(0.05)
+        assert receiver.receive_from("127.0.0.1", limit=2) == [b"\x00", b"\x01"]
+        # Anyone can send to the port: only the reader's own host is heard.
+        assert receiver.receive_from("192.0.2.7", limit=2) == []
+        assert receiver.receive_from("127.0.0.1") == [b"\x04"]
+    assert receiver.receive_from("127.0.0.1") == [], "closed"

@@ -254,6 +254,7 @@ def test_the_stream_reports_its_copy_and_each_readers_counters() -> None:
                 "state": "running",
                 "readers": 1,
                 "connections": [reader],
+                "clients": [{"address": "10.0.0.9", "connected": 1}],
                 "upstream": "reading",
             }
         },
@@ -267,7 +268,7 @@ def test_the_stream_reports_its_copy_and_each_readers_counters() -> None:
         "url": "rtsp://cams.local:8600/gate/main",
         "readers": 1,
         "connections": [reader],
-        "clients": [],
+        "clients": [{"address": "10.0.0.9", "connected": 1}],
         "upstream": "reading",
         "last_error": None,
     }
@@ -411,6 +412,16 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
         "clients": [client],
     }
     assert host.copy_report("missing") == {"state": "stopped"}
+    clients = {"lobby/main-net": [client]}
+    for reported, expected in (
+        ({"status": "failed", "error": "no"}, {"state": "failed", "last_error": "no"}),
+        ({"spec": "an older one"}, {"state": "starting"}),
+    ):
+        entry = {"spec": spec_hash(spec), **reported}
+        write_json(
+            host.status_file, {"pid": 4242, "programs": {"lobby/cam": entry}, "clients": clients}
+        )
+        assert host.copy_report("lobby/main@network") == {**expected, "clients": [client]}
     host.programs.clear()
     assert host.copy_report("lobby/main@network") == {"state": "stopped", "clients": [client]}
 

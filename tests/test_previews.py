@@ -597,6 +597,7 @@ def test_api_serves_thumbnails_and_clips_of_inputs(
     live = api.get("inputs/north-gate/thumbnail")
     assert live.status_code == 200 and live.headers["cache-control"].startswith("private, max-age=")
     assert maker.made[-1][1] == Subject("live", "rtsp://operator:s3cret%20pass@192.0.2.10/stream1")
+    assert not maker.made[-1][1].own
     assert 1 <= int(live.headers["cache-control"].rpartition("=")[2]) <= 30
     kept = api.get("inputs/north-gate/thumbnail", headers={"If-None-Match": live.headers["etag"]})
     assert kept.status_code == 304
@@ -888,6 +889,7 @@ def test_api_serves_thumbnails_and_clips_of_what_a_camera_publishes(
     ):
         assert api.get(f"cameras/{path}/thumbnail").status_code == 200
         assert maker.made[-1] == ("thumbnail", Subject("live", url))
+        assert maker.made[-1][1].own, "not one of the stream's clients"
     # The credentials stay in the engine.
     assert "p@ss" not in api.get("cameras/gate").text
 
