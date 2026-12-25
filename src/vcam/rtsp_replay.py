@@ -622,7 +622,10 @@ class _Player(Reader):
         the original spacing, which is worth knowing before blaming the camera.
         """
         late = self._pacer.late_packets
-        if not late:
+        route = self._connection.route
+        # The engine's own reads are no readers, but what feeds a derived stream is.
+        own_read = self._connection.internal and not (route is not None and route.loopback_only)
+        if not late or own_read:
             return
         self._program.late_packets += late
         logger.warning(
@@ -1131,16 +1134,20 @@ class ReplayServer:
         with self._connections_lock:
             return [c for c in self._connections if c.program is program]
 
+    def _readers_of(self, program: Served) -> list[Connection]:
+        """The connections to ``program``, without the engine's own reads."""
+        return [c for c in self._connections_of(program) if not c.internal]
+
     def readers(self, name: str) -> int:
         """How many readers program ``name`` has."""
         program = self.programs.get(name)
-        return len(self._connections_of(program)) if program is not None else 0
+        return len(self._readers_of(program)) if program is not None else 0
 
     def readers_by_path(self, name: str) -> dict[str, int]:
         """How many readers program ``name`` has on each of its paths."""
         program = self.programs.get(name)
         counts: dict[str, int] = {}
-        for connection in self._connections_of(program) if program is not None else []:
+        for connection in self._readers_of(program) if program is not None else []:
             if connection.route is not None:
                 counts[connection.route.path] = counts.get(connection.route.path, 0) + 1
         return counts
@@ -1149,7 +1156,7 @@ class ReplayServer:
         """What each reader playing program ``name`` without network faults was sent."""
         program = self.programs.get(name)
         report: list[dict[str, object]] = []
-        for connection in self._connections_of(program) if program is not None else []:
+        for connection in self._readers_of(program) if program is not None else []:
             route = connection.route
             if connection.played_path is None or route is None or route.faults is not None:
                 continue

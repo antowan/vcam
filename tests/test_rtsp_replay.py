@@ -20,7 +20,7 @@ import pytest
 from captures import rtp_series, write_interleaved_capture, write_udp_capture
 from vcam import replay_source, rtp, rtsp_replay
 from vcam.rtsp_messages import InterleavedFrame, RtspMessage, RtspStreamParser
-from vcam.rtsp_replay import ReplayServer
+from vcam.rtsp_replay import ReplayServer, Route
 
 
 class RtspClient:
@@ -426,6 +426,16 @@ def test_a_replay_the_machine_could_not_pace_is_reported(udp_capture, caplog) ->
         with caplog.at_level(logging.WARNING):
             player._report_pacing()
         assert "3 packet(s) were sent late to 10.0.0.9:5555" in caplog.text
+        program = server.default_program
+        assert program is not None and program.late_packets == 3
+
+        # The engine measuring the stream is no reader; one feeding a derived stream is.
+        connection.internal = True
+        player._report_pacing()
+        assert program.late_packets == 3
+        connection.route = Route.build("cam/derived", loopback_only=True)
+        player._report_pacing()
+        assert program.late_packets == 6
     finally:
         local.close()
         remote.close()

@@ -216,8 +216,10 @@ process. What counts is the total number of packets it sends per second.
 one CPU core. That is some 90 readers of a 720p stream of 400 packets/s, or 40
 of a 1080p stream of 820 packets/s. Within it, a copy adds less than 5 ms
 (median), and capture cameras on the same port are not sent later than without
-any copy. Past it, copies and captures both get late: spread the readers over
-several engines.
+any copy. The [stream measures](camera-model.md#stream-measures) read every
+exact stream once, clients or not: count one more reader for each, or turn them
+off with `control.stream_metrics: false`. Past the budget, copies and captures
+both get late: spread the readers over several engines.
 
 `scripts/network_load.py` measures it. It starts an engine with N file cameras
 that each have a copy, plus one capture camera, and reads everything over TCP

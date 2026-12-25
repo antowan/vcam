@@ -100,6 +100,8 @@ control:
   allowed_origins: [https://console.example]
   # Directories clients may browse for sources through /api/v2/assets:
   media_roots: [media]
+  # Measure what each stream sends; false on a machine at its limit:
+  stream_metrics: true
 ```
 
 Add any client-facing Host name used with a wildcard bind to `allowed_hosts`;
@@ -190,7 +192,10 @@ on or off, and a sensor can read one as `device://<id>`; see
 `reader-metrics`, the state of a stream and of its faulted copy lists each
 reader with the packets and bytes sent to it, the loss it reports (and its
 jitter, on the engine's own RTSP port), and who left and came back; see
-[Reader measures](camera-model.md#reader-measures). v2 events (`camera`, `stream`, `scene`, plus `engine`
+[Reader measures](camera-model.md#reader-measures). With capability
+`stream-metrics`, it also gives what the stream really sends: frame rate,
+bitrate, keyframes and timestamp jumps; see
+[Stream measures](camera-model.md#stream-measures). v2 events (`camera`, `stream`, `scene`, plus `engine`
 and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 

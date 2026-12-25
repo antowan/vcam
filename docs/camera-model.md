@@ -309,6 +309,7 @@ What each path supports:
 | One read per sensor (`shared-pipeline`) | Yes | Each stream is a member of the clock | One program per sensor |
 | Camera `auth` | Yes | Yes | Yes, per path |
 | Network faults (`network`) | Yes: a relay on the capture port reads the stream from MediaMTX and faults each reader's copy | Yes, as `ffmpeg` | Yes, in-process: the capture program serves the copy at `<path>-net` |
+| Stream measures (`stream-metrics`) | Yes | Yes | Yes, for the exact stream |
 | Reader measures (`reader-metrics`) | Yes; without jitter and loss in %, except on its faulted copy | Yes; without jitter and loss in %, except on its faulted copy | Yes, for the exact stream and its copy |
 
 A setting the stream's path cannot use is refused when the configuration is
@@ -622,9 +623,9 @@ reconnection, and readers behind one NAT count as one client. A client that
 vanishes without closing its connection, as when it loses power or its network,
 counts as disconnected after about a minute; if it is back sooner, both
 connections show until then, and its return is counted when the old one ends.
-The engine's own reads, for
-[thumbnails and previews](#thumbnails-and-previews), are left out of `clients`;
-while one lasts, it shows in `connections`.
+The engine's own reads, for [thumbnails and previews](#thumbnails-and-previews)
+and for the [stream measures](#stream-measures), are left out of `readers`,
+`connections` and `clients`.
 
 Stopping a camera with an action keeps its counts, and its state still shows
 them. The server behind the port keeps them, by path, for the last 1000
@@ -654,10 +655,65 @@ with these differences:
 - MediaMTX ends the connection of a client that vanished after about 15 seconds
   over TCP and a minute over UDP. If the client is back before, both connections
   show until then, and its return is not counted.
-- The engine's own reads are left out of `connections` and `readers` too.
 - The counts are kept by the engine, for the last 1000 clients of each port,
   and start again with it only. When MediaMTX restarts, every reader counts as
   disconnected.
+
+## Stream measures
+
+Capability `stream-metrics`. A stream's state says in `metrics` what the stream
+really sends. The engine reads every running stream back on its own machine, as
+a client would, so the measures are the same for every [media
+path](#media-paths). v1 `replays:` and faulted copies are not measured: a copy
+is its stream with the faults that each reader's `connections` entry counts.
+
+```json
+"metrics": {
+  "since": 1782380471.52,
+  "codec": "H264", "profile": "High", "width": 1280, "height": 720,
+  "fps": 29.98, "bitrate": 2753730,
+  "frames": 18210, "keyframes": 607, "keyframe_interval": 1.0,
+  "missing_packets": 0, "timestamp_jumps": {"back": 0, "ahead": 0}
+}
+```
+
+- `codec`, `profile`, `width` and `height` are what the stream declares when it
+  is opened. A size or profile it does not declare is `null`.
+- `fps` and `bitrate` (bits per second, the video's payload without RTP
+  headers) are those of the last 5 seconds, so `fps` can be off by 0.2. With
+  long keyframe intervals the bitrate moves with each keyframe. What was asked
+  for is in the stream's definition (`video.fps`, `video.bitrate`).
+- `frames` and `keyframes` count since `since`, when the stream was first read.
+  `keyframe_interval` is the time between the last two keyframes, in seconds.
+- `missing_packets` counts the holes in the RTP sequence numbers, of up to 3000
+  packets each; after a longer one, the sender is taken to number again. An
+  exact stream keeps the holes of its capture. On another stream, they can also
+  mean that this machine is too slow to read it back.
+- `timestamp_jumps` counts the RTP timestamps that went `back`, or `ahead` of
+  the time that passed, by more than a second and more than 16 frames. B-frames
+  are sent out of order by less than that, and are not jumps.
+
+`fps` and `bitrate` are `null` while the engine is not reading the stream, as
+when it is stopped or restarting: unknown, which is not `0`, a stream that is
+open and sends nothing. The counts go on when the stream is back, and start
+again with the engine, or when the stream is removed, disabled or moved to
+another path. `metrics` is `null` until the stream was read once.
+
+Only the first video track is measured. `keyframes` and `keyframe_interval` are
+`null` for codecs other than H.264 and H.265.
+
+The measures are refreshed once a second. For 50 streams of 2.7 Mbit/s on an
+Apple silicon Mac, they take about 5 % of a core in the engine, and 17 % in
+MediaMTX. An exact stream is read from the capture port instead, where it takes
+as much as any reader does: 45 % of a core for 50 of them, within that port's
+[budget](network-faults.md#cost). Turn the measures off on a machine at its
+limit; `metrics` is then always `null`. Like the other `control` settings, this takes effect at the next
+`vcam run`:
+
+```yaml
+control:
+  stream_metrics: false
+```
 
 ## Control API v2
 
@@ -1149,12 +1205,12 @@ They need the bearer token, like every endpoint.
   resolution and its effects, such as a fault, noise or a drop-out, and an
   exact stream shows the capture as it is replayed. It is read as a live
   source: the first frame that decodes, and the next seconds for the clip.
-  While it reads, the engine is one more reader of the stream for those few
-  seconds, and may show as one in the stream's state (`readers` of an exact
-  stream). Like any reader of an exact stream, it joins the shared timeline
-  at its next keyframe and is paced on its own, so the timeline and the
-  stream's other readers are unchanged; packets it gets late count in the
-  stream's `late_packets`, as any reader's do. Only a stream whose
+  The engine then reads the stream for those few seconds, which the stream's
+  state does not count: not in `readers`, `connections` or `clients`
+  ([Reader measures](#reader-measures)), nor in `late_packets`. Like any reader
+  of an exact stream, it joins the shared timeline at its next keyframe and is
+  paced on its own, so the timeline and the stream's other readers are
+  unchanged. Only a stream whose
   `state.status` is `running` can be read; otherwise the answer is
   `409 stream_not_publishing`, with the camera's and the stream's status in
   `details` (a stopped or disabled camera, a stream that is starting,
@@ -1504,6 +1560,11 @@ keep.
        "encoder": null, "url": "rtsp://host:8554/gate/main", "generation": 3,
        "restarts": 0, "last_error": null, "reason": null,
        "readers": 0, "connections": [], "clients": [],
+       "metrics": {"since": 1782380471.52, "codec": "H264", "profile": "High",
+                   "width": 1280, "height": 720, "fps": 29.98,
+                   "bitrate": 2753730, "frames": 18210, "keyframes": 607,
+                   "keyframe_interval": 1.0, "missing_packets": 0,
+                   "timestamp_jumps": {"back": 0, "ahead": 0}},
        "network": {"status": "running", "url": "rtsp://host:8600/gate/main",
                    "readers": 1, "upstream": "reading", "last_error": null,
                    "connections": [
@@ -1552,8 +1613,8 @@ stream reads it only while it has readers: `upstream` is `reading`,
 
 Stream `status` is `starting`, `running`, `restarting`, `stopped`, `suspended`,
 `waiting-for-source`, `failed` or `unknown`. Only a `running` stream can be
-shown as a [thumbnail or a preview](#thumbnails-and-previews); while the
-engine reads one, it counts among the stream's readers. The engine normalizes runtime
+shown as a [thumbnail or a preview](#thumbnails-and-previews). Its `metrics` are
+the [stream measures](#stream-measures). The engine normalizes runtime
 states: a synchronized publisher that is `waiting` is `starting`, `publishing`
 is `running`, and `recovering` is `restarting`. `unknown` is not evidence of a
 decoded frame.
@@ -1718,6 +1779,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `device-cameras` | Cameras of the engine's host as sensor sources (`device://`, `/devices`), listed only when the engine's ffmpeg can open them ([Device cameras](device-cameras.md)) |
 | `network-faults` | A faulted copy of a stream on the engine's own RTSP port (`network`), its `kind: network` URL and its observed state ([Network faults](#network-faults)) |
 | `reader-metrics` | What each reader of a stream was sent and reports, and who left and came back: `connections` and `clients` ([Reader measures](#reader-measures)) |
+| `stream-metrics` | What each stream really sends: frame rate, bitrate, keyframes, missing packets and timestamp jumps, in `metrics` ([Stream measures](#stream-measures)) |
 | `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
@@ -1726,7 +1788,7 @@ in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
 `asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
-and `reader-metrics` in 0.14.0.
+and `reader-metrics` and `stream-metrics` in 0.14.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

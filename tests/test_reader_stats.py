@@ -347,10 +347,9 @@ def test_the_engines_own_reads_are_no_client(server: ReplayServer) -> None:
     )
     assert setup.status == 200
     assert client.request("PLAY", User_Agent="vcam-engine").status == 200
-    client.interleaved(1)
-    assert len(server.clean_readers("lobby/cam")) == 1, "it does receive the stream"
+    client.interleaved(1)  # It does receive the stream.
+    assert (server.clean_readers("lobby/cam"), server.readers("lobby/cam")) == ([], 0)
     client.close()
-    assert wait_for(lambda: server.clean_readers("lobby/cam") == [])
     assert server.history.clients() == {}
 
 

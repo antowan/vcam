@@ -39,6 +39,17 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **The same for the readers of every other stream**, from MediaMTX, asked once
   a second: `readers`, `connections` and `clients` in the stream's state. It
   gives the packets lost, not the jitter.
+- **What each stream really sends**, whatever serves it: codec, profile, size,
+  frame rate, bitrate, keyframes and their interval, missing packets and
+  timestamp jumps, in the stream's `metrics`. The engine reads every stream
+  back on its own machine; `control.stream_metrics: false` turns it off.
+  Capability `stream-metrics`; see "Stream measures" in `docs/camera-model.md`.
+
+### Changed
+
+- **The engine's own reads are no longer counted as readers** of a capture
+  camera's exact stream: a thumbnail or a preview does not show in `readers` or
+  `connections`, and what it gets late is not in `late_packets`.
 
 ### Fixed
 

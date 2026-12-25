@@ -35,7 +35,7 @@ from .model_v2 import (
     migrate_v1,
     network_copies,
 )
-from .models import CameraSpec, CameraStack, SimulationSpec, StreamMode, VideoSettings
+from .models import AuthSpec, CameraSpec, CameraStack, SimulationSpec, StreamMode, VideoSettings
 from .reconcile import CameraKey, ChangePlan, Rejection, capture_memory
 from .sources import (
     display_source,
@@ -45,6 +45,7 @@ from .sources import (
     redact_text,
     resolved_path,
 )
+from .stream_monitor import Target
 
 API_VERSIONS = [1, 2]
 CAPABILITIES = [
@@ -74,6 +75,7 @@ CAPABILITIES = [
     "scoped-apply",
     "shared-pipeline",
     "sse",
+    "stream-metrics",
     "sync-transcode",
     "v2-writes",
 ]
@@ -151,6 +153,7 @@ class V2Views:
         self.engine_running = snapshot.get("engine") == "running"
         self.live = {(c["port"], c["name"]): c for c in snapshot.get("cameras", [])}
         self.live_replays = {(r["port"], r["name"]): r for r in snapshot.get("replays", [])}
+        self.metrics = snapshot.get("streams") or {}
         self.live_copies: dict[str, dict[str, Any]] = snapshot.get("network_copies") or {}
         self.v1_cameras = {(target.effective_port(c), c.name): c for c in target.cameras}
 
@@ -166,23 +169,47 @@ class V2Views:
         return self.v1_cameras.get((self.port(camera), camera.stream_path(stream)))
 
     def local_url(self, camera: CameraV2, stream: StreamSpec) -> str:
-        """Where the engine itself reads ``stream`` as a client would, with its credentials.
+        """Where the engine itself reads ``stream`` as a client would, with its credentials."""
+        return self._local_url(camera, stream, self._reader_auth(camera))
 
-        The address the stream's server listens on (loopback when it listens on
-        every interface, never the caller's host), on the camera port or, for an
-        exact stream, the capture port. The credentials are those the server
-        asks this stream's readers for: the camera's own, else the server's.
+    def _reader_auth(self, camera: CameraV2) -> AuthSpec | None:
+        """What the server asks ``camera``'s readers for: the camera's own, else the server's."""
+        return camera.auth or self.target.server.auth
+
+    def _local_url(self, camera: CameraV2, stream: StreamSpec, auth: AuthSpec | None) -> str:
+        """``stream`` on the address its server listens on.
+
+        Loopback when it listens on every interface, never the caller's host, on
+        the camera port or, for an exact stream, the capture port.
         """
         port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
         # The capture server always listens on loopback as well.
         host = "127.0.0.1" if camera.is_exact(stream) else self.target.display_host()
         if ":" in host:
             host = f"[{host}]"
-        auth = camera.auth or self.target.server.auth
         credentials = ""
         if auth is not None:
             credentials = f"{quote(auth.username, safe='')}:{quote(auth.password, safe='')}@"
         return f"rtsp://{credentials}{host}:{port}/{path}"
+
+    def stream_targets(self) -> dict[tuple[int, str], Target]:
+        """Every stream of the enabled cameras, for the engine to read back and measure."""
+        targets = {}
+        for camera in self.stack.cameras:
+            if not camera.enabled:
+                continue
+            auth = self._reader_auth(camera)
+            for stream in camera.streams:
+                state = self._stream_state(camera, stream)
+                key = (self.stack.stream_port(camera, stream), camera.stream_path(stream))
+                targets[key] = Target(
+                    self._local_url(camera, stream, None),
+                    auth.username if auth is not None else None,
+                    auth.password if auth is not None else None,
+                    generation=state["generation"],
+                    published=state["status"] == "running",
+                )
+        return targets
 
     def capture_key(self, camera: CameraV2, sensor: str) -> CameraKey:
         """The capture-server program that plays ``camera``'s capture ``sensor``."""
@@ -222,6 +249,9 @@ class V2Views:
 
     def stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
         state = self._stream_state(camera, stream)
+        state["metrics"] = self.metrics.get(
+            (self.stack.stream_port(camera, stream), camera.stream_path(stream))
+        )
         state["network"] = self.network_state(camera, stream)
         return state
 

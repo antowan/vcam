@@ -623,6 +623,13 @@ class ControlSpec(BaseModel):
             "relative roots resolve next to the config file"
         ),
     )
+    stream_metrics: bool = Field(
+        default=True,
+        description=(
+            "Read every published stream back on this machine to measure its frame rate, "
+            "bitrate, keyframes and timestamps"
+        ),
+    )
 
     @field_validator("media_roots")
     @classmethod

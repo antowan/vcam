@@ -1,8 +1,9 @@
-"""A minimal RTSP reader: one session, every track over TCP-interleaved.
+"""A minimal RTSP reader: one session, its tracks over TCP-interleaved.
 
-The relay (:mod:`vcam.rtsp_relay`) reads a stream from the engine's own
-MediaMTX on loopback with it. It negotiates the session and then yields the
-interleaved frames as they arrive, so the bytes on the wire stay the publisher's.
+The engine reads its own streams on loopback with it. The relay
+(:mod:`vcam.rtsp_relay`) takes the interleaved frames as they arrive, so the
+bytes on the wire stay the publisher's; the stream monitor
+(:mod:`vcam.stream_monitor`) opens the session, then takes the connection over.
 """
 
 from __future__ import annotations
@@ -16,7 +17,13 @@ from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 
 from .errors import RtspFramingError, VcamError
-from .rtsp_messages import InterleavedFrame, RtspMessage, RtspStreamParser, parse_transport
+from .rtsp_messages import (
+    InterleavedFrame,
+    RtspMessage,
+    RtspStreamParser,
+    build_interleaved,
+    parse_transport,
+)
 from .sdp import SessionDescription, parse
 
 USER_AGENT = "vcam-relay"
@@ -37,11 +44,11 @@ class Session:
 
     description: SessionDescription
     channels: dict[int, int]
-    """Interleaved RTP channel of each media block, by its index."""
+    """Interleaved RTP channel of each media block set up, by its index."""
 
 
 class RtspClient:
-    """Read one RTSP URL: DESCRIBE, SETUP every media block, PLAY, then frames."""
+    """Read one RTSP URL: DESCRIBE, SETUP, PLAY, then frames."""
 
     def __init__(
         self,
@@ -50,6 +57,7 @@ class RtspClient:
         password: str | None = None,
         *,
         timeout: float = 3.0,
+        user_agent: str = USER_AGENT,
     ) -> None:
         parts = urlsplit(url)
         if parts.scheme != "rtsp" or not parts.hostname:
@@ -58,6 +66,7 @@ class RtspClient:
         self._address = (parts.hostname, parts.port or DEFAULT_PORT)
         self._username, self._password = username, password
         self._timeout = timeout
+        self._user_agent = user_agent
         self._socket: socket.socket | None = None
         self._parser = RtspStreamParser()
         self._pending: deque[InterleavedFrame] = deque()
@@ -70,8 +79,11 @@ class RtspClient:
 
     # -- session -------------------------------------------------------------
 
-    def open(self) -> Session:
-        """Connect and start playing; the frames follow through :meth:`frames`."""
+    def open(self, *, video_only: bool = False) -> Session:
+        """Connect and start playing; the frames follow through :meth:`frames`.
+
+        Every media block is set up, or with ``video_only`` the first video one.
+        """
         self._socket = socket.create_connection(self._address, timeout=self._timeout)
         self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         reply = self.request("DESCRIBE", self.url, {"Accept": "application/sdp"})
@@ -80,8 +92,13 @@ class RtspClient:
         description = parse(reply.body.decode("utf-8", errors="replace"))
         if not description.media:
             raise RtspClientError(f"{self.url} describes no media")
+        wanted = list(enumerate(description.media))
+        if video_only:
+            wanted = [entry for entry in wanted if entry[1].media_type == "video"][:1]
+            if not wanted:
+                raise RtspClientError(f"{self.url} has no video")
         channels: dict[int, int] = {}
-        for index, media in enumerate(description.media):
+        for index, media in wanted:
             channel = index * 2
             reply = self.request(
                 "SETUP",
@@ -122,6 +139,13 @@ class RtspClient:
     def keepalive(self) -> None:
         """Ask for nothing, so the upstream keeps the session; the reply is skipped."""
         self._send("GET_PARAMETER", self.url, {})
+
+    def detach(self) -> tuple[socket.socket, bytes]:
+        """Hand over the playing connection, and what was read of it but not taken."""
+        sock, self._socket = self._require_socket(), None
+        frames = b"".join(build_interleaved(f.channel, f.payload) for f in self._pending)
+        self._pending.clear()
+        return sock, frames + self._parser.take()
 
     def close(self) -> None:
         sock, self._socket = self._socket, None
@@ -183,7 +207,8 @@ class RtspClient:
 
     def _render(self, method: str, uri: str, headers: dict[str, str]) -> bytes:
         self._cseq += 1
-        lines = [f"{method} {uri} RTSP/1.0", f"CSeq: {self._cseq}", f"User-Agent: {USER_AGENT}"]
+        lines = [f"{method} {uri} RTSP/1.0", f"CSeq: {self._cseq}"]
+        lines.append(f"User-Agent: {self._user_agent}")
         if self._session is not None:
             lines.append(f"Session: {self._session}")
         authorization = self._authorize()
