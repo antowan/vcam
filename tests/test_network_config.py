@@ -254,6 +254,7 @@ def test_the_stream_reports_its_copy_and_each_readers_counters() -> None:
                 "state": "running",
                 "readers": 1,
                 "connections": [reader],
+                "clients": [{"address": "10.0.0.9", "connected": 1}],
                 "upstream": "reading",
             }
         },
@@ -267,6 +268,7 @@ def test_the_stream_reports_its_copy_and_each_readers_counters() -> None:
         "url": "rtsp://cams.local:8600/gate/main",
         "readers": 1,
         "connections": [reader],
+        "clients": [{"address": "10.0.0.9", "connected": 1}],
         "upstream": "reading",
         "last_error": None,
     }
@@ -339,9 +341,18 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
     host.programs["lobby/cam"] = program
     route = {"path": "lobby/main-net", "network": {"loss": 2}}
     host.copies = {"lobby/main@network": NetworkCopy(route=route, program="lobby/cam")}
+    measures = {
+        "transport": "udp",
+        "connected_at": 1.5,
+        "packets": 6,
+        "bytes": 600,
+        "report": {"at": 2.5, "lost": 5, "loss": 1.0, "jitter_ms": 0.2},
+    }
+    client = {"address": "10.0.0.9", "connected": 1, "disconnections": 0}
     entry = {
         "path": "lobby/main-net",
         "peer": "10.0.0.9:5555",
+        **measures,
         "queued": 2,
         "outage": "stall",
         "received": 10,
@@ -368,6 +379,7 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
                     "network": [entry, {**entry, "path": "other"}],
                 }
             },
+            "clients": {"lobby/main": [], "lobby/main-net": [client]},
         },
     )
 
@@ -384,6 +396,7 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
         "connections": [
             {
                 "peer": "10.0.0.9:5555",
+                **measures,
                 "sent": 6,
                 "dropped": 7,
                 "lost": 2,
@@ -396,8 +409,21 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
                 "outage": "stalled",
             }
         ],
+        "clients": [client],
     }
     assert host.copy_report("missing") == {"state": "stopped"}
+    clients = {"lobby/main-net": [client]}
+    for reported, expected in (
+        ({"status": "failed", "error": "no"}, {"state": "failed", "last_error": "no"}),
+        ({"spec": "an older one"}, {"state": "starting"}),
+    ):
+        entry = {"spec": spec_hash(spec), **reported}
+        write_json(
+            host.status_file, {"pid": 4242, "programs": {"lobby/cam": entry}, "clients": clients}
+        )
+        assert host.copy_report("lobby/main@network") == {**expected, "clients": [client]}
+    host.programs.clear()
+    assert host.copy_report("lobby/main@network") == {"state": "stopped", "clients": [client]}
 
 
 def test_the_supervisor_serves_copies_and_changes_them_in_place(tmp_path: Path) -> None:
@@ -530,4 +556,4 @@ def test_a_new_camera_port_or_credentials_updates_its_copy() -> None:
 def test_the_copy_of_a_stopped_capture_program_is_stopped(tmp_path: Path) -> None:
     host = _host(tmp_path)
     host.copies = {"lobby/main@network": NetworkCopy(route={"path": "x"}, program="lobby/cam")}
-    assert host.copy_report("lobby/main@network") == {"state": "stopped"}
+    assert host.copy_report("lobby/main@network") == {"state": "stopped", "clients": []}

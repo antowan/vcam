@@ -2326,7 +2326,7 @@ class Controller:
                     "stream_status": status,
                 },
             )
-        return Subject("live", views.local_url(camera, stream))
+        return Subject("live", views.local_url(camera, stream), own=True)
 
     def _check_input(self, values: dict[str, Any], current: StackV2 | None = None) -> None:
         """Validate an input; with ``current``, refuse a file another input already names."""

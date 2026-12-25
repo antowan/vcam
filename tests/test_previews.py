@@ -87,6 +87,10 @@ def test_a_live_source_is_read_over_tcp_and_a_missing_file_is_told() -> None:
     reading, stdin = previews._reading(Subject("live", "rtsp://u:p@192.0.2.1/s"), "ffprobe", "x")  # type: ignore[arg-type]
     assert stdin is None and reading[-2:] == ["-i", "rtsp://u:p@192.0.2.1/s"]
     assert reading[reading.index("-rtsp_transport") + 1] == "tcp"
+    assert "-user_agent" not in reading, "another server is not told who reads it"
+    own = Subject("live", "rtsp://127.0.0.1:8600/s", own=True)
+    reading, _ = previews._reading(own, "ffprobe", "thumbnail")
+    assert reading[reading.index("-user_agent") + 1] == "vcam-engine"
     with pytest.raises(PreviewError) as failure:
         previews._reading(Subject("file", Path("/nowhere/gate.mp4")), "ffprobe", "thumbnail")
     assert (failure.value.status, failure.value.code) == (502, "preview_failed")
@@ -593,6 +597,7 @@ def test_api_serves_thumbnails_and_clips_of_inputs(
     live = api.get("inputs/north-gate/thumbnail")
     assert live.status_code == 200 and live.headers["cache-control"].startswith("private, max-age=")
     assert maker.made[-1][1] == Subject("live", "rtsp://operator:s3cret%20pass@192.0.2.10/stream1")
+    assert not maker.made[-1][1].own
     assert 1 <= int(live.headers["cache-control"].rpartition("=")[2]) <= 30
     kept = api.get("inputs/north-gate/thumbnail", headers={"If-None-Match": live.headers["etag"]})
     assert kept.status_code == 304
@@ -884,6 +889,7 @@ def test_api_serves_thumbnails_and_clips_of_what_a_camera_publishes(
     ):
         assert api.get(f"cameras/{path}/thumbnail").status_code == 200
         assert maker.made[-1] == ("thumbnail", Subject("live", url))
+        assert maker.made[-1][1].own, "not one of the stream's clients"
     # The credentials stay in the engine.
     assert "p@ss" not in api.get("cameras/gate").text
 

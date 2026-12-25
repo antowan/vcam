@@ -25,7 +25,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Hashable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -33,6 +33,7 @@ from . import __version__, encoders
 from .errors import ProbeError, VcamError
 from .models import ENCODER_BY_CODEC, VideoCodec
 from .probe import probe
+from .rtsp_messages import ENGINE_USER_AGENT
 from .sources import display_source, live_input_options, redact_text
 
 logger = logging.getLogger("vcam")
@@ -106,6 +107,8 @@ class Subject:
     kind: SubjectKind
     source: Path | str
     """The file, or the address with its credentials."""
+    own: bool = field(default=False, compare=False)
+    """A stream this engine serves: it is told its reader is the engine, not a client."""
 
 
 @dataclass(frozen=True)
@@ -251,7 +254,8 @@ def _reading(subject: Subject, ffprobe: str, variant: Variant) -> tuple[list[str
     """FFmpeg's input options for ``subject``, and what to feed it on standard input."""
     source = subject.source
     if subject.kind == "live":
-        return [*live_input_options(source), "-i", str(source)], None
+        agent = ["-user_agent", ENGINE_USER_AGENT] if subject.own else []
+        return [*live_input_options(source), *agent, "-i", str(source)], None
     path = Path(source)
     if not path.is_file():
         raise PreviewError(502, "preview_failed", "the file is not there")

@@ -13,6 +13,10 @@ from dataclasses import dataclass, field
 
 from .errors import RtspFramingError
 
+#: The ``User-Agent`` of the engine's own reads of its streams, which are no
+#: client's: a reader's history leaves them out.
+ENGINE_USER_AGENT = "vcam-engine"
+
 INTERLEAVED_MAGIC = 0x24  # b"$"
 INTERLEAVED_HEADER_LENGTH = 4
 _HEADER_TERMINATOR = b"\r\n\r\n"

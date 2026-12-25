@@ -27,6 +27,22 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **What each reader gets, on the engine's own RTSP port.** The state of a
+  capture camera's exact stream and of every faulted copy lists each reader in
+  `connections`: its address, transport, connection time, the RTP packets and
+  bytes sent, and the loss and jitter of its RTCP receiver reports, which the
+  engine now reads over UDP and TCP (`null` for a reader that sends none).
+  `clients` counts, by address, the disconnections and reconnections.
+  Capability `reader-metrics`; see "Reader measures" in `docs/camera-model.md`.
+
+### Fixed
+
+- **A reader that vanishes leaves the engine's own RTSP port.** One over UDP
+  that lost power or its network stayed connected, and was sent packets, until
+  the engine stopped. Its connection is now probed and ended within a minute.
+
 ## [0.13.0] - 2026-12-23
 
 Network faults: a copy of any version 2 stream with loss, delay, reordering,
