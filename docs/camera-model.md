@@ -649,8 +649,9 @@ with these differences:
   `report` is `null` while the reader has sent none.
 - A connection shorter than a second can be missed, and the time of a
   disconnection is known to the second.
-- A client that vanished and is back before MediaMTX ends its old connection
-  shows two connections until then, and its return is not counted.
+- MediaMTX ends the connection of a client that vanished after about 15 seconds
+  over TCP and a minute over UDP. If the client is back before, both connections
+  show until then, and its return is not counted.
 - The engine's own reads are left out of `connections` and `readers` too.
 - The counts are kept by the engine, for the last 1000 clients of each port,
   and start again with it only. When MediaMTX restarts, every reader counts as
