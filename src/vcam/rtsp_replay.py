@@ -45,8 +45,10 @@ from .rtsp_messages import (
     RtspStreamParser,
     build_interleaved,
     build_response,
+    is_loopback,
     parse_port_pair,
     parse_transport,
+    peer_host,
 )
 
 logger = logging.getLogger("vcam")
@@ -740,7 +742,7 @@ class Connection:
     @property
     def address(self) -> str:
         """The reader's host, without its port."""
-        return self.peer.rsplit(":", 1)[0]
+        return peer_host(self.peer)
 
     def transport_for(self, track_index: int) -> _Transport | None:
         return self.transports.get(track_index)
@@ -1336,7 +1338,7 @@ class ReplayServer:
         if connection.played_path is None:  # Settled once it plays.
             connection.internal = message.headers.get(
                 "user-agent"
-            ) == ENGINE_USER_AGENT and _is_loopback(connection.peer)
+            ) == ENGINE_USER_AGENT and is_loopback(connection.peer)
         if method == "OPTIONS":
             # A reader already on a route meets its outage here too: OPTIONS is
             # a common keep-alive. A newcomer meets it on its first DESCRIBE.
@@ -1350,7 +1352,7 @@ class ReplayServer:
         route = resolved[1] if resolved is not None else connection.route
         if route is None and self.default_program is not None:
             route = self.default_program.routes[0]
-        if route is None or (route.loopback_only and not _is_loopback(connection.peer)):
+        if route is None or (route.loopback_only and not is_loopback(connection.peer)):
             return self._error(404, cseq), True
         if not self._authorised(route, message):
             return (
@@ -1566,11 +1568,6 @@ class ReplayServer:
 def _listens_on_loopback(host: str) -> bool:
     """Whether a listener on ``host`` already accepts readers at ``127.0.0.1``."""
     return host in ("", "0.0.0.0", "127.0.0.1", "localhost")
-
-
-def _is_loopback(peer: str) -> bool:
-    host = peer.rsplit(":", 1)[0].strip("[]")
-    return host in {"127.0.0.1", "::1", "localhost"} or host.startswith(("127.", "::ffff:127."))
 
 
 __all__ = [

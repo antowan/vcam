@@ -236,6 +236,8 @@ class V2Views:
             status = stream_status(live.get("state"))
         else:
             status = "starting" if self.engine_running else "stopped"
+        measures = live.get("measures") if live else None
+        connections = (measures or {}).get("connections", [])
         return {
             "name": stream.name,
             "status": status,
@@ -248,6 +250,10 @@ class V2Views:
             "last_error": live.get("last_error") if live else None,
             # Why a stream waits for its source, such as device_unavailable.
             "reason": live.get("reason") if live else None,
+            # Null until MediaMTX said who reads it.
+            "readers": len(connections) if measures is not None else None,
+            "connections": connections,
+            "clients": (measures or {}).get("clients", []),
         }
 
     def _exact_state(

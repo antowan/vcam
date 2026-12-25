@@ -17,6 +17,18 @@ from .errors import RtspFramingError
 #: client's: a reader's history leaves them out.
 ENGINE_USER_AGENT = "vcam-engine"
 
+
+def peer_host(peer: str) -> str:
+    """The host of a ``host:port`` peer, an IPv6 one in its brackets."""
+    return peer.rsplit(":", 1)[0]
+
+
+def is_loopback(peer: str) -> bool:
+    """Whether a ``host:port`` peer is on this machine."""
+    host = peer_host(peer).strip("[]")
+    return host in {"127.0.0.1", "::1", "localhost"} or host.startswith(("127.", "::ffff:127."))
+
+
 INTERLEAVED_MAGIC = 0x24  # b"$"
 INTERLEAVED_HEADER_LENGTH = 4
 _HEADER_TERMINATOR = b"\r\n\r\n"
