@@ -87,6 +87,10 @@ def test_a_live_source_is_read_over_tcp_and_a_missing_file_is_told() -> None:
     reading, stdin = previews._reading(Subject("live", "rtsp://u:p@192.0.2.1/s"), "ffprobe", "x")  # type: ignore[arg-type]
     assert stdin is None and reading[-2:] == ["-i", "rtsp://u:p@192.0.2.1/s"]
     assert reading[reading.index("-rtsp_transport") + 1] == "tcp"
+    assert "-user_agent" not in reading, "another server is not told who reads it"
+    own = Subject("live", "rtsp://127.0.0.1:8600/s", own=True)
+    reading, _ = previews._reading(own, "ffprobe", "thumbnail")
+    assert reading[reading.index("-user_agent") + 1] == "vcam-engine"
     with pytest.raises(PreviewError) as failure:
         previews._reading(Subject("file", Path("/nowhere/gate.mp4")), "ffprobe", "thumbnail")
     assert (failure.value.status, failure.value.code) == (502, "preview_failed")

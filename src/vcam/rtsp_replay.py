@@ -37,6 +37,7 @@ from .replay_source import ReplaySource, ReplayTrack, TimelineEntry, find_track
 from .replay_timeline import Join, SharedTimeline
 from .rtp_sender import Pacer, PortRange, RtpSender, bind_rtp_pair
 from .rtsp_messages import (
+    ENGINE_USER_AGENT,
     InterleavedFrame,
     RtspFramingError,
     RtspMessage,
@@ -59,6 +60,9 @@ READ_TIMEOUT = 0.5
 #: How long a reader over TCP may take nothing before it is disconnected. The
 #: default of ``server.write_timeout``, which sets MediaMTX's and not this one.
 WRITE_TIMEOUT = 10.0
+#: Seconds of silence before a reader's connection is probed, then between
+#: probes, and how many unanswered ones end it: a minute in all.
+KEEPALIVE_IDLE, KEEPALIVE_INTERVAL, KEEPALIVE_PROBES = 30, 10, 3
 #: How long stopping a reader waits for its player thread to unwind. The pacer
 #: checks for a stop between packets, so this only has to cover one send.
 PLAYER_JOIN_TIMEOUT = 2.0
@@ -669,6 +673,8 @@ class Connection:
         self.stats = ReaderStats()
         self.played_path: str | None = None
         """The path the server's history counts this reader at, once it played."""
+        self.internal = False
+        """The engine reading its own stream, for a thumbnail: no client."""
         self.aborted = False
         """Reset by an outage: the handler closes the socket at once, without a FIN."""
         self._closing = False
@@ -747,7 +753,8 @@ class Connection:
         self.stop_player()
         if self.played_path is None and self.route is not None:
             self.played_path = self.route.path
-            self.server.history.connected(self.played_path, self.address)
+            if not self.internal:
+                self.server.history.connected(self.played_path, self.address)
         faults = self.route.faults if self.route is not None else None
         self.stage = FaultStage.build(faults) if faults is not None else None
         self.player = player
@@ -845,6 +852,22 @@ class Connection:
             self.server.unregister(self)
 
 
+def _keep_alive(sock: socket.socket) -> None:
+    """Have the system end the connection of a reader that vanished, within a minute.
+
+    A reader over UDP that loses power or its network closes nothing, and
+    nothing sent to it over UDP ever fails: only its silent RTSP connection can
+    tell. A live reader's system answers the probes, however idle it is.
+    """
+    # macOS names the idle time TCP_KEEPALIVE, Linux TCP_KEEPIDLE.
+    idle = getattr(socket, "TCP_KEEPIDLE", None) or getattr(socket, "TCP_KEEPALIVE", None)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    if idle is not None:
+        sock.setsockopt(socket.IPPROTO_TCP, idle, KEEPALIVE_IDLE)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, KEEPALIVE_INTERVAL)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, KEEPALIVE_PROBES)
+
+
 class _RtspHandler(socketserver.BaseRequestHandler):
     server: _ThreadedRtspServer
 
@@ -861,6 +884,7 @@ class _RtspHandler(socketserver.BaseRequestHandler):
         # Each packet is a small write. Buffered (Nagle), the last ones of a frame
         # would wait for the reader's delayed ACK, 40 ms on Linux.
         self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        _keep_alive(self.request)
         server.register(connection)
         try:
             while not server.stopping:
@@ -1145,7 +1169,7 @@ class ReplayServer:
             known = connection in self._connections
             self._connections.discard(connection)
         # Reached twice by a reader hung up on at the end of its stream.
-        if known and connection.played_path is not None:
+        if known and connection.played_path is not None and not connection.internal:
             self.history.disconnected(connection.played_path, connection.address)
 
     @property
@@ -1277,6 +1301,10 @@ class ReplayServer:
 
         cseq = message.headers.get("cseq", "0")
         method = message.method or ""
+        if connection.played_path is None:  # Settled once it plays.
+            connection.internal = message.headers.get(
+                "user-agent"
+            ) == ENGINE_USER_AGENT and _is_loopback(connection.peer)
         if method == "OPTIONS":
             # A reader already on a route meets its outage here too: OPTIONS is
             # a common keep-alive. A newcomer meets it on its first DESCRIBE.

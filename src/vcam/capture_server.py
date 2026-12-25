@@ -240,9 +240,6 @@ class CaptureServer:
                 "readers": self.server.readers(name),
                 "paths": self.server.readers_by_path(name),
                 "connections": self.server.clean_readers(name),
-                "clients": {
-                    route.path: self.server.history.clients(route.path) for route in program.routes
-                },
                 "late_packets": program.late_packets,
                 "loops": shared.loops(time.monotonic_ns()) if shared is not None else 0,
             }
@@ -251,7 +248,12 @@ class CaptureServer:
             faulted = self.server.faulted_readers(name)
             if faulted:
                 report[name]["network"] = faulted
-        return {"pid": os.getpid(), "port": self.server.port, "programs": report}
+        return {
+            "pid": os.getpid(),
+            "port": self.server.port,
+            "programs": report,
+            "clients": self.server.history.clients(),
+        }
 
     def write_status(self) -> None:
         if self.status_file is not None:

@@ -37,11 +37,6 @@ def _at(status: dict[str, Any], key: str, path: str | None) -> list[dict[str, An
     return [e for e in status.get(key, []) if isinstance(e, dict) and e.get("path") == path]
 
 
-def _clients(status: dict[str, Any], path: str | None) -> list[dict[str, Any]]:
-    clients = status.get("clients")
-    return clients.get(path, []) if isinstance(clients, dict) else []
-
-
 def program_routes(replay: ReplaySpec, auth: AuthSpec | None) -> list[dict[str, Any]]:
     """The routes of a program's spec: its exact stream, and the path derived streams read."""
     routes: list[dict[str, Any]] = []
@@ -118,6 +113,9 @@ class CaptureHost:
     programs: dict[str, dict[str, Any]] = field(default_factory=dict)
     copies: dict[str, NetworkCopy] = field(default_factory=dict)
     """The faulted copies it serves, by name: routes of programs, or relays."""
+    _read: tuple[tuple[int, int, int] | None, dict[str, Any] | None] = field(
+        default=(None, None), init=False, repr=False
+    )
 
     @property
     def serves(self) -> bool:
@@ -161,13 +159,30 @@ class CaptureHost:
         if self.process.process is None:
             self.process.start()
 
+    def _report(self) -> dict[str, Any] | None:
+        """The status file, if the running server wrote it; parsed once per version of it."""
+        if not self.process.running:
+            return None
+        try:
+            info = self.status_file.stat()
+        except OSError:
+            return None
+        stamp = (info.st_ino, info.st_mtime_ns, info.st_size)
+        if stamp != self._read[0]:
+            self._read = (stamp, read_json(self.status_file))
+        report = self._read[1]
+        return report if report is not None and report.get("pid") == self.process.pid else None
+
+    def clients(self, path: str | None) -> list[dict[str, Any]]:
+        """Who read ``path`` since the server started, whether it is served now or not."""
+        clients = (self._report() or {}).get("clients")
+        return clients.get(path, []) if isinstance(clients, dict) else []
+
     def status(self, name: str) -> dict[str, Any] | None:
         """What the server reported for program ``name``'s current spec, if it has yet."""
         spec = self.spec(name)
-        if spec is None or not self.process.running:
-            return None
-        report = read_json(self.status_file)
-        if report is None or report.get("pid") != self.process.pid:
+        report = self._report() if spec is not None else None
+        if spec is None or report is None:
             return None
         program = report.get("programs", {}).get(name)
         if not isinstance(program, dict) or program.get("spec") != spec_hash(spec):
@@ -177,15 +192,18 @@ class CaptureHost:
     def copy_report(self, name: str) -> dict[str, Any]:
         """The observed state of copy ``name``: its readers and what its faults did to each."""
         copy = self.copies.get(name)
-        if copy is None or (copy.program is not None and copy.program not in self.programs):
-            # Not declared, or its capture program is stopped: so is the copy.
+        if copy is None:
             return {"state": "stopped"}
+        path = copy.route["path"]
+        clients = self.clients(path)
+        if copy.program is not None and copy.program not in self.programs:
+            # Its capture program is stopped: so is the copy.
+            return {"state": "stopped", "clients": clients}
         status = self.status(copy.program or name)
         if status is None:
-            return {"state": "starting"}
+            return {"state": "starting", "clients": clients}
         if status.get("status") != "running":
-            return {"state": "failed", "last_error": status.get("error")}
-        path = copy.route["path"]
+            return {"state": "failed", "last_error": status.get("error"), "clients": clients}
         readers = [
             {
                 **_reader(entry),
@@ -209,7 +227,7 @@ class CaptureHost:
             "state": "running",
             "readers": int(status.get("paths", {}).get(path, len(readers))),
             "connections": readers,
-            "clients": _clients(status, path),
+            "clients": clients,
         }
         if copy.relay is not None and isinstance(status.get("relay"), dict):
             report["upstream"] = status["relay"].get("upstream")
@@ -280,16 +298,17 @@ class CaptureProgram(ManagedProcess):
         in ``clients``, its ``late_packets`` and ``loops``.
         """
         host = self.host
+        clients = host.clients(self.path) if host is not None else []
         if self.held:
-            return {"state": "stopped"}
+            return {"state": "stopped", "clients": clients}
         if host is None or not self.running:
-            return {"state": "failed"}
+            return {"state": "failed", "clients": clients}
         status = host.status(self.name)
         if status is None:
             # The server is (re)starting, or has not reported this program yet.
-            return {"state": "starting"}
+            return {"state": "starting", "clients": clients}
         if status.get("status") != "running":
-            return {"state": "failed", "last_error": status.get("error")}
+            return {"state": "failed", "last_error": status.get("error"), "clients": clients}
         paths = status.get("paths")
         readers = (
             paths.get(self.path, 0)
@@ -300,7 +319,7 @@ class CaptureProgram(ManagedProcess):
             "state": "running",
             "readers": readers,
             "connections": [_reader(entry) for entry in _at(status, "connections", self.path)],
-            "clients": _clients(status, self.path),
+            "clients": clients,
             "late_packets": status.get("late_packets", 0),
             "loops": status.get("loops", 0),
         }

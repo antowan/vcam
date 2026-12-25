@@ -619,9 +619,16 @@ measured either.
 `clients` counts by address, since a reader comes back on a new port: how many
 connections play now, how often one ended, and how many `reconnections` made up
 for one that ended. Two readers side by side on one host are not a
-reconnection, and readers behind one NAT count as one client. Stopping or
-changing the camera keeps the counts; restarting the engine clears them. The
-engine keeps the last 1000 clients, over all of its streams.
+reconnection, and readers behind one NAT count as one client. A client that
+vanishes without closing its connection, as when it loses power, counts as
+disconnected after about a minute. The engine's own reads, for
+[thumbnails and previews](#thumbnails-and-previews), are left out of `clients`;
+while one lasts, it shows in `connections`.
+
+Stopping a camera with an action keeps its counts, and its state still shows
+them. They are kept for the last 1000 clients, by the server behind the port:
+they start again with the engine, with a change of the `captures` settings, or
+when the last stream on the port is disabled or removed.
 
 The values are refreshed about once a second, and a reader over UDP can have
 its report taken up to half a second after it came.

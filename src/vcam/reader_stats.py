@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from .rtp import RTP_VERSION
+from .sdp import DEFAULT_CLOCK_RATE
 
 _SENDER_REPORT = 200
 _RECEIVER_REPORT = 201
@@ -89,7 +90,9 @@ class ReaderStats:
 
     def set_up(self, track_index: int, transport: str, clock_rate: int) -> None:
         self.transport = transport
-        self._tracks[track_index] = _TrackReport(clock_rate)
+        # An SDP can say 0 (or nothing sensible): never divide by it.
+        rate = clock_rate if clock_rate > 0 else DEFAULT_CLOCK_RATE
+        self._tracks[track_index] = _TrackReport(rate)
 
     def reported(self, track_index: int, data: bytes) -> None:
         """Take RTCP the reader sent for a track; anything but a report is ignored."""
@@ -168,10 +171,14 @@ class ReaderHistory:
             for key in gone[:excess]:
                 del self._clients[key]
 
-    def clients(self, path: str) -> list[dict[str, Any]]:
+    def clients(self) -> dict[str, list[dict[str, Any]]]:
+        """Every client by path, a path nothing is served at now included."""
         with self._lock:
-            found = [(a, asdict(client)) for (p, a), client in self._clients.items() if p == path]
-        return [{"address": address, **client} for address, client in sorted(found)]
+            known = sorted((key, asdict(client)) for key, client in self._clients.items())
+        paths: dict[str, list[dict[str, Any]]] = {}
+        for (path, address), client in known:
+            paths.setdefault(path, []).append({"address": address, **client})
+        return paths
 
 
 __all__ = ["ReaderHistory", "ReaderStats", "ReceiverReport", "parse_receiver_report"]

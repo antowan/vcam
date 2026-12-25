@@ -439,7 +439,6 @@ def test_the_capture_server_follows_its_programs_file(tmp_path: Path, capture_fi
             "readers": 0,
             "paths": {},
             "connections": [],
-            "clients": {"lobby/main": []},
             "late_packets": 0,
             "loops": 0,
         }
@@ -550,7 +549,6 @@ def test_the_capture_server_runs_from_the_engines_own_install(
             "readers": 0,
             "paths": {},
             "connections": [],
-            "clients": {"lobby/main": []},
             "late_packets": 0,
             "loops": 0,
         }
@@ -597,7 +595,11 @@ def test_the_supervisor_logs_a_capture_as_its_server_reports_it(
     assert logged.format(port=port) in caplog.text
     if reported["status"] == "failed":
         assert "ready at" not in caplog.text
-        assert program.report() == {"state": "failed", "last_error": reported.get("error")}
+        assert program.report() == {
+            "state": "failed",
+            "last_error": reported.get("error"),
+            "clients": [],
+        }
 
 
 def test_a_program_reports_the_readers_of_its_exact_stream_alone(tmp_path: Path) -> None:
@@ -618,13 +620,22 @@ def test_a_program_reports_the_readers_of_its_exact_stream_alone(tmp_path: Path)
         "readers": 2,
         "paths": {"a/main": 1, "_vcam/a/cam": 1},
         "connections": [reader, {**reader, "path": "_vcam/a/cam"}],
-        "clients": {"a/main": [client], "_vcam/a/cam": [client, client]},
     }
-    write_json(host.status_file, {"pid": 4242, "programs": {"a/cam": status}})
+    clients = {"a/main": [client], "_vcam/a/cam": [client, client]}
+    write_json(host.status_file, {"pid": 4242, "programs": {"a/cam": status}, "clients": clients})
     report = program.report()
     assert report["readers"] == 1
     assert report["connections"] == [{"peer": "10.0.0.9:5555", **measures}]
     assert report["clients"] == [client]
+
+    # Stopped, it still says who read it: they were just disconnected.
+    program.held = True
+    program.stop()
+    assert program.report() == {"state": "stopped", "clients": [client]}
+    program.held = False
+    program.start()
+    write_json(host.status_file, {"pid": 1, "programs": {}, "clients": clients})
+    assert program.report() == {"state": "starting", "clients": []}, "another server's report"
 
 
 # -- API views -------------------------------------------------------------------

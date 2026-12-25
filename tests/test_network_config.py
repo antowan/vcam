@@ -376,9 +376,9 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
                     "readers": 3,
                     "paths": {"lobby/main": 2, "lobby/main-net": 1},
                     "network": [entry, {**entry, "path": "other"}],
-                    "clients": {"lobby/main": [], "lobby/main-net": [client]},
                 }
             },
+            "clients": {"lobby/main": [], "lobby/main-net": [client]},
         },
     )
 
@@ -411,6 +411,8 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
         "clients": [client],
     }
     assert host.copy_report("missing") == {"state": "stopped"}
+    host.programs.clear()
+    assert host.copy_report("lobby/main@network") == {"state": "stopped", "clients": [client]}
 
 
 def test_the_supervisor_serves_copies_and_changes_them_in_place(tmp_path: Path) -> None:
@@ -543,4 +545,4 @@ def test_a_new_camera_port_or_credentials_updates_its_copy() -> None:
 def test_the_copy_of_a_stopped_capture_program_is_stopped(tmp_path: Path) -> None:
     host = _host(tmp_path)
     host.copies = {"lobby/main@network": NetworkCopy(route={"path": "x"}, program="lobby/cam")}
-    assert host.copy_report("lobby/main@network") == {"state": "stopped"}
+    assert host.copy_report("lobby/main@network") == {"state": "stopped", "clients": []}

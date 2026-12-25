@@ -100,6 +100,13 @@ def test_what_holds_no_report_is_unknown_not_zero(data: bytes) -> None:
     assert stats.as_dict()["report"] is None
 
 
+def test_a_track_described_with_no_clock_rate_still_reports() -> None:
+    stats = ReaderStats()
+    stats.set_up(0, "tcp", 0)
+    stats.reported(0, receiver_report(block(jitter=900)))
+    assert stats.as_dict()["report"]["jitter_ms"] == 10.0
+
+
 def test_a_readers_tracks_add_up_to_one_report() -> None:
     stats = ReaderStats()
     stats.set_up(0, "tcp", 90000)
@@ -124,17 +131,17 @@ def test_the_history_tells_a_reconnection_from_a_second_reader() -> None:
     history = ReaderHistory()
     history.connected("gate", "10.0.0.9")
     history.connected("gate", "10.0.0.9")
-    (client,) = history.clients("gate")
+    (client,) = history.clients()["gate"]
     assert (client["connected"], client["reconnections"]) == (2, 0), "side by side"
     assert client["last_disconnected_at"] is None
     history.disconnected("gate", "10.0.0.9")
     history.connected("gate", "10.0.0.9")
     history.connected("gate", "10.0.0.9")
-    (client,) = history.clients("gate")
+    (client,) = history.clients()["gate"]
     assert client["address"] == "10.0.0.9"
     assert (client["connected"], client["disconnections"], client["reconnections"]) == (3, 1, 1)
     assert client["last_disconnected_at"] == pytest.approx(time.time(), abs=5)
-    assert history.clients("door") == []
+    assert "door" not in history.clients()
 
 
 def test_the_history_forgets_who_left_longest_ago_and_nobody_connected() -> None:
@@ -144,7 +151,7 @@ def test_the_history_forgets_who_left_longest_ago_and_nobody_connected() -> None
         history.connected("gate", address)
         history.disconnected("gate", address)
     history.connected("gate", "d")
-    assert [client["address"] for client in history.clients("gate")] == ["d", "stays"]
+    assert [client["address"] for client in history.clients()["gate"]] == ["d", "stays"]
 
 
 # -- on the wire -----------------------------------------------------------------
@@ -259,7 +266,7 @@ def test_a_faulted_reader_counts_what_was_really_sent(server: ReplayServer) -> N
 
 def test_a_reader_that_leaves_and_comes_back(server: ReplayServer) -> None:
     def client_of(path: str) -> dict[str, object]:
-        found = server.history.clients(path)
+        found = server.history.clients().get(path)
         return found[0] if found else {}
 
     probe = RtspClient("127.0.0.1", server.port, "lobby/main")
@@ -281,6 +288,37 @@ def test_a_reader_that_leaves_and_comes_back(server: ReplayServer) -> None:
         second.close()
 
 
+def test_the_engines_own_reads_are_no_client(server: ReplayServer) -> None:
+    client = RtspClient("127.0.0.1", server.port, "lobby/main")
+    transport = "RTP/AVP/TCP;interleaved=0-1"
+    setup = client.request(
+        "SETUP", f"{client.url}/trackID=0", Transport=transport, User_Agent="vcam-engine"
+    )
+    assert setup.status == 200
+    assert client.request("PLAY", User_Agent="vcam-engine").status == 200
+    client.interleaved(1)
+    assert len(server.clean_readers("lobby/cam")) == 1, "it does receive the stream"
+    client.close()
+    assert wait_for(lambda: server.clean_readers("lobby/cam") == [])
+    assert server.history.clients() == {}
+
+
+def test_a_vanished_reader_is_probed_for(server: ReplayServer) -> None:
+    client = play_tcp(server)
+    try:
+        (connection,) = server._connections
+        sock = connection.socket
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE)
+        idle = getattr(socket, "TCP_KEEPIDLE", None) or socket.TCP_KEEPALIVE
+        waits = [
+            sock.getsockopt(socket.IPPROTO_TCP, option)
+            for option in (idle, socket.TCP_KEEPINTVL, socket.TCP_KEEPCNT)
+        ]
+        assert waits[0] + waits[1] * waits[2] <= 60
+    finally:
+        client.close()
+
+
 def test_a_reader_hung_up_on_leaves_once(capture_file: Path) -> None:
     """At the end of a capture played once, both threads let go of the connection."""
     server = ReplayServer(
@@ -289,11 +327,11 @@ def test_a_reader_hung_up_on_leaves_once(capture_file: Path) -> None:
     server.start()
     try:
         client = play_tcp(server, "replay")
-        assert wait_for(lambda: bool(server.history.clients("replay")))
-        assert wait_for(lambda: server.history.clients("replay")[0]["connected"] == 0)
+        assert wait_for(lambda: "replay" in server.history.clients())
+        assert wait_for(lambda: server.history.clients()["replay"][0]["connected"] == 0)
         client.close()
         time.sleep(0.6)
-        (seen,) = server.history.clients("replay")
+        (seen,) = server.history.clients()["replay"]
         assert (seen["connected"], seen["disconnections"]) == (0, 1)
     finally:
         server.shutdown()
@@ -338,14 +376,15 @@ def test_the_capture_server_reports_its_readers(tmp_path: Path, capture_file: Pa
         assert report is not None
         program = report["programs"]["lobby/cam"]
         assert [entry["transport"] for entry in program["connections"]] == ["tcp"]
-        assert program["clients"]["lobby/main"][0]["connected"] == 1
+        assert report["clients"]["lobby/main"][0]["connected"] == 1
         client.close()
 
         # Stopping the camera and starting it again keeps who read it.
         write_json(programs, {"programs": []})
         host.reload()
+        assert "lobby/main" in host.status()["clients"]
         write_json(programs, {"programs": [spec]})
         host.reload()
-        assert wait_for(lambda: replay.history.clients("lobby/main")[0]["disconnections"] == 1)
+        assert wait_for(lambda: replay.history.clients()["lobby/main"][0]["disconnections"] == 1)
     finally:
         replay.shutdown()
