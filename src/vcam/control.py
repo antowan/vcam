@@ -93,6 +93,7 @@ from .reconcile import (
 )
 from .session_readers import SessionPoll
 from .sources import display_source, is_input_ref, redact_text, resolved_path
+from .stream_monitor import StreamMonitor
 from .supervisor import (
     ApplyCommand,
     ApplyError,
@@ -685,6 +686,7 @@ class Controller:
         self._readiness = _PathReadiness()
         self._ingest_paths = _IngestPaths()
         self._session_readers = SessionPoll()
+        self._streams = StreamMonitor() if spec.stream_metrics else None
         self._feeds: dict[str, dict[str, Any]] = {}
         self._states: dict[str, str] = {}
         self._engine_state = supervisor.engine_state
@@ -737,6 +739,8 @@ class Controller:
         self._readiness.close()
         self._ingest_paths.close()
         self._session_readers.close()
+        if self._streams is not None:
+            self._streams.close()
         if self._ownership is None:
             return
         try:
@@ -857,6 +861,8 @@ class Controller:
                 for instance, server in zip(supervisor.instances, supervisor.servers, strict=False)
             ],
             "cameras": cameras,
+            # What each stream sends, by port and path.
+            "streams": self._streams.measures() if self._streams is not None else {},
             "replays": [
                 {
                     "name": replay.replay.name,
@@ -925,6 +931,15 @@ class Controller:
             previous, self._feeds = self._feeds, feeds
         self._emit_changes(snapshot)
         self._emit_feed_changes(previous, feeds)
+        if self._streams is not None:
+            self._follow_streams(self._streams, snapshot)
+
+    def _follow_streams(self, monitor: StreamMonitor, snapshot: dict[str, Any]) -> None:
+        try:
+            views = V2Views(self._declared_v2(), self.target_stack, snapshot)
+            monitor.follow(views.stream_targets())
+        except Exception:
+            logger.debug("could not tell which streams to measure", exc_info=True)
 
     def _emit_feed_changes(
         self, previous: dict[str, dict[str, Any]], feeds: dict[str, dict[str, Any]]

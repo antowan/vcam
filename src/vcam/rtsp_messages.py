@@ -126,6 +126,13 @@ class RtspStreamParser:
         """Bytes buffered but not yet forming a complete item."""
         return len(self._buffer)
 
+    def take(self) -> bytes:
+        """Hand over the bytes of the item still incomplete, and forget them."""
+        rest = bytes(self._buffer)
+        self._buffer.clear()
+        self._consumed += len(rest)
+        return rest
+
     def _next_item(self) -> tuple[StreamItem | None, int]:
         buffer = self._buffer
         if not buffer:

@@ -13,6 +13,7 @@ packet of the same loop.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from . import rtp
@@ -70,9 +71,14 @@ def _h265_keyframe(payload: bytes) -> bool:
 _DETECTORS = {"H264": _h264_keyframe, "H265": _h265_keyframe, "HEVC": _h265_keyframe}
 
 
+def keyframe_detector(encoding: str) -> Callable[[bytes], bool] | None:
+    """What tells whether an RTP payload of ``encoding`` carries (the start of) a keyframe."""
+    return _DETECTORS.get(encoding.upper())
+
+
 def is_keyframe(encoding: str, packet: bytes) -> bool:
     """True when ``packet`` carries (the start of) an IDR or IRAP picture."""
-    detector = _DETECTORS.get(encoding.upper())
+    detector = keyframe_detector(encoding)
     header = rtp.parse(packet)
     if detector is None or header is None:
         return False
@@ -243,6 +249,7 @@ __all__ = [
     "access_points",
     "frame_interval",
     "is_keyframe",
+    "keyframe_detector",
     "keyframes",
     "scene_loop_length",
 ]
