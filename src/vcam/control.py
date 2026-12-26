@@ -91,6 +91,7 @@ from .reconcile import (
     plan_changes,
     preflight,
 )
+from .session_readers import SessionPoll
 from .sources import display_source, is_input_ref, redact_text, resolved_path
 from .supervisor import (
     ApplyCommand,
@@ -683,6 +684,7 @@ class Controller:
         self._snapshot: dict[str, Any] = {}
         self._readiness = _PathReadiness()
         self._ingest_paths = _IngestPaths()
+        self._session_readers = SessionPoll()
         self._feeds: dict[str, dict[str, Any]] = {}
         self._states: dict[str, str] = {}
         self._engine_state = supervisor.engine_state
@@ -734,6 +736,7 @@ class Controller:
     def withdraw_discovery(self) -> None:
         self._readiness.close()
         self._ingest_paths.close()
+        self._session_readers.close()
         if self._ownership is None:
             return
         try:
@@ -786,6 +789,14 @@ class Controller:
                 )
             )
         )
+        readers = self._session_readers.sample(
+            {
+                instance.rtsp_port: (instance.api_url, server.pid)
+                for instance, server in zip(supervisor.instances, supervisor.servers, strict=True)
+                if server.running and not instance.ingest
+            },
+            supervisor.stack.server.host,
+        )
         stack = supervisor.stack
         cameras = []
         for runtime in supervisor.runtimes:
@@ -823,6 +834,8 @@ class Controller:
                         else {}
                     ),
                     "last_exit_code": runtime.process.last_exit_code,
+                    # What MediaMTX says of its readers; none until it answered.
+                    "measures": readers[port].get(name, {}) if port in readers else None,
                     **{k: getattr(runtime.process, k, None) for k in ("last_error", "reason")},
                     **(
                         {"simulation_state": runtime.scheduler.state_label}
@@ -1096,7 +1109,9 @@ class Controller:
             "spec": _redacted_spec(camera),
         }
         if live is not None:
-            view["runtime"] = {k: v for k, v in live.items() if k not in {"port", "name", "state"}}
+            # The readers' measures are v2's (`reader-metrics`).
+            hidden = {"port", "name", "state", "measures"}
+            view["runtime"] = {k: v for k, v in live.items() if k not in hidden}
         return view
 
     def cameras(self) -> tuple[list[dict[str, Any]], str | None]:

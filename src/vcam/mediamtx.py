@@ -8,6 +8,7 @@ import socket
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -388,7 +389,8 @@ class MediaMTXClient:
                 status, raw = response.status, response.read()
         except HTTPError as exc:
             status, raw = exc.code, exc.read()
-        except (URLError, TimeoutError, OSError) as exc:
+        except (URLError, TimeoutError, OSError, HTTPException) as exc:
+            # HTTPException: it stopped in the middle of its answer.
             raise MediaMTXAPIError(f"MediaMTX API unreachable: {exc}") from exc
         try:
             payload = json.loads(raw.decode("utf-8", errors="replace")) if raw else None
@@ -424,8 +426,8 @@ class MediaMTXClient:
         if status != 200:
             raise MediaMTXAPIError(f"updating reader credentials failed (HTTP {status})")
 
-    def kick_readers(self, paths: set[str]) -> int:
-        """Disconnect the RTSP sessions reading ``paths``; returns how many."""
+    def list_sessions(self) -> list[dict[str, Any]]:
+        """The RTSP sessions, publishers and readers, with their counters."""
         status, payload = self._call("GET", "/v3/rtspsessions/list?itemsPerPage=10000")
         if (
             status != 200
@@ -433,9 +435,13 @@ class MediaMTXClient:
             or not isinstance(payload.get("items"), list)
         ):
             raise MediaMTXAPIError(f"listing RTSP sessions failed (HTTP {status})")
+        return [item for item in payload["items"] if isinstance(item, dict)]
+
+    def kick_readers(self, paths: set[str]) -> int:
+        """Disconnect the RTSP sessions reading ``paths``; returns how many."""
         kicked = 0
-        for item in payload["items"]:
-            if not isinstance(item, dict) or item.get("path") not in paths:
+        for item in self.list_sessions():
+            if item.get("path") not in paths:
                 continue
             if item.get("state") != "read" or not isinstance(item.get("id"), str):
                 continue

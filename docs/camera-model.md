@@ -309,7 +309,7 @@ What each path supports:
 | One read per sensor (`shared-pipeline`) | Yes | Each stream is a member of the clock | One program per sensor |
 | Camera `auth` | Yes | Yes | Yes, per path |
 | Network faults (`network`) | Yes: a relay on the capture port reads the stream from MediaMTX and faults each reader's copy | Yes, as `ffmpeg` | Yes, in-process: the capture program serves the copy at `<path>-net` |
-| Reader measures (`reader-metrics`) | Readers of its faulted copy only | Readers of its faulted copy only | Yes, for the exact stream and its copy |
+| Reader measures (`reader-metrics`) | Yes; without jitter and loss in %, except on its faulted copy | Yes; without jitter and loss in %, except on its faulted copy | Yes, for the exact stream and its copy |
 
 A setting the stream's path cannot use is refused when the configuration is
 validated, with `422 validation_failed` on `/api/v2` and the same message from
@@ -581,13 +581,12 @@ in `network` (see [Resources](#resources)).
 
 ## Reader measures
 
-Capability `reader-metrics`. For each reader of the engine's own RTSP port
-(`captures.port`, 8600), a stream's state says what the engine sent it and what
-it reports it received. That covers the exact stream of a capture camera (in
-the stream's own state) and every faulted copy (in its `network`). Readers of
-the other streams, on the camera port, are not measured yet, and a stream
-without measures has no `connections` in its state. v1 `replays:` are not
-measured either.
+Capability `reader-metrics`. For each reader, a stream's state says what was
+sent to it and what it reports it received: in the stream's own state, and in
+its `network` for a faulted copy. Exact streams and faulted copies are served
+by the engine itself, on its own RTSP port (`captures.port`, 8600), and the
+other streams by MediaMTX, on the camera port, which tells
+[a little less](#readers-of-the-camera-port). v1 `replays:` are not measured.
 
 ```json
 "connections": [
@@ -636,6 +635,29 @@ removed). A stream moved to another path starts from zero.
 
 The values are refreshed about once a second, and a reader over UDP can have
 its report taken up to half a second after it came.
+
+### Readers of the camera port
+
+The engine asks MediaMTX for its readers once a second. The fields are the same,
+with these differences:
+
+- A stream's `readers` is `null` until MediaMTX has answered once.
+- `packets` leaves out those MediaMTX dropped because the reader was too slow:
+  they are in `slow_drops`. `bytes` is MediaMTX's own count.
+- `report` has `lost`; `loss` and `jitter_ms` are always `null`, since MediaMTX
+  does not pass them on. `at` is when the engine saw the report, to the second.
+  `report` is `null` while the reader has sent none. MediaMTX says that RTCP
+  came, not what it held, so the engine takes a reader's first packet as its
+  greeting and shows a report from the second on.
+- A connection shorter than a second can be missed, and the time of a
+  disconnection is known to the second.
+- MediaMTX ends the connection of a client that vanished after about 15 seconds
+  over TCP and a minute over UDP. If the client is back before, both connections
+  show until then, and its return is not counted.
+- The engine's own reads are left out of `connections` and `readers` too.
+- The counts are kept by the engine, for the last 1000 clients of each port,
+  and start again with it only. When MediaMTX restarts, every reader counts as
+  disconnected.
 
 ## Control API v2
 
@@ -1481,6 +1503,7 @@ keep.
       {"name": "main", "status": "running", "effective_mode": "copy",
        "encoder": null, "url": "rtsp://host:8554/gate/main", "generation": 3,
        "restarts": 0, "last_error": null, "reason": null,
+       "readers": 0, "connections": [], "clients": [],
        "network": {"status": "running", "url": "rtsp://host:8600/gate/main",
                    "readers": 1, "upstream": "reading", "last_error": null,
                    "connections": [
@@ -1694,7 +1717,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
 | `device-cameras` | Cameras of the engine's host as sensor sources (`device://`, `/devices`), listed only when the engine's ffmpeg can open them ([Device cameras](device-cameras.md)) |
 | `network-faults` | A faulted copy of a stream on the engine's own RTSP port (`network`), its `kind: network` URL and its observed state ([Network faults](#network-faults)) |
-| `reader-metrics` | What each reader of the engine's own RTSP port was sent and reports, and who left and came back: `connections` and `clients` ([Reader measures](#reader-measures)) |
+| `reader-metrics` | What each reader of a stream was sent and reports, and who left and came back: `connections` and `clients` ([Reader measures](#reader-measures)) |
 | `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except

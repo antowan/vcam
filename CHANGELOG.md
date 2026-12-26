@@ -36,9 +36,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   engine now reads over UDP and TCP (`null` for a reader that sends none).
   `clients` counts, by address, the disconnections and reconnections.
   Capability `reader-metrics`; see "Reader measures" in `docs/camera-model.md`.
+- **The same for the readers of every other stream**, from MediaMTX, asked once
+  a second: `readers`, `connections` and `clients` in the stream's state. It
+  gives the packets lost, not the jitter.
 
 ### Fixed
 
+- **MediaMTX killed in the middle of an answer to the engine no longer stops
+  the engine**: the engine restarts it, as after any other crash.
 - **A reader that vanishes leaves the engine's own RTSP port.** One over UDP
   that lost power or its network stayed connected, and was sent packets, until
   the engine stopped. Its connection is now probed and ended within a minute.

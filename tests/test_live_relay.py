@@ -28,6 +28,7 @@ from vcam.netfaults import NetworkFaults
 from vcam.rtsp_messages import InterleavedFrame
 from vcam.rtsp_relay import RelayFeed, RelayProgram, Upstream
 from vcam.rtsp_replay import ReplayServer, Route
+from vcam.session_readers import SessionPoll
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("VCAM_LIVE_TESTS") != "1",
@@ -140,8 +141,27 @@ def test_a_relayed_copy_of_a_mediamtx_stream(tmp_path: Path) -> None:
         # Packet for packet, and how far behind.
         clients = {"clean": play(rtsp, "gate/main"), "copy": play(relay.port, "gate/main")}
         seen = arrivals(clients, 2000)
-        for client in clients.values():
-            client.close()
+        # MediaMTX's own words, as the engine reads them: the client, not the relay.
+        poll = SessionPoll()
+        try:
+
+            def gate() -> dict[str, list[dict[str, object]]]:
+                servers = {rtsp: (f"http://127.0.0.1:{api}", 1)}
+                return poll.sample(servers).get(rtsp, {}).get("gate/main", {})
+
+            wait_until(lambda: bool(gate().get("connections")), timeout=5)
+            (connection,) = gate()["connections"]
+            port = clients["clean"].socket.getsockname()[1]
+            assert (connection["peer"], connection["transport"]) == (f"127.0.0.1:{port}", "tcp")
+            assert int(str(connection["packets"])) >= 1500
+            assert int(str(connection["bytes"])) > 1000 * int(str(connection["packets"])) / 2
+            assert connection["report"] is None, "this client sends none"
+            for client in clients.values():
+                client.close()
+            wait_until(lambda: gate()["connections"] == [], timeout=5)
+            assert gate()["clients"][0]["disconnections"] == 1
+        finally:
+            poll.close()
         shared = set(seen["clean"]) & set(seen["copy"])
         assert len(shared) > 1500
         behind = [(seen["copy"][key] - seen["clean"][key]) * 1000 for key in shared]

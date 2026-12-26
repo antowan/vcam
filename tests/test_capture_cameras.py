@@ -675,7 +675,8 @@ def test_views_report_exact_streams_on_the_capture_port() -> None:
     )
     assert states[0]["connections"] == [{"peer": "10.0.0.9:5555", "packets": 6}]
     assert states[0]["clients"] == [{"address": "10.0.0.9", "connected": 1}]
-    assert "connections" not in states[1], "not measured on a MediaMTX stream"
+    assert states[1]["readers"] is None, "MediaMTX has not answered yet"
+    assert (states[1]["connections"], states[1]["clients"]) == ([], [])
     assert states[1]["url"] == "rtsp://cams.local:8554/lobby/sub"
     assert camera["state"]["status"] == "running"
     assert [link["url"] for link in views.urls(False)] == [
