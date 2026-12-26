@@ -170,12 +170,12 @@ It is over once `finished_at` is set, as:
 Two runs of one scenario, on one configuration and one version of vcam, differ by what their readers do:
 
 - **Files play from their start.** As a run starts, every enabled camera that plays a file or a capture starts again
-  from its `start_offset`, targeted or not: a reader may play them all. The cameras of a scene start on a new common
-  clock. A camera that is stopped stays so, and live sources and devices go on. The run says which streams started
-  again (`rewinds`).
+  from its `start_offset`, targeted or not: a reader may play them all. They start together, scenes included. A
+  stream that is stopped or failing is left as it is, and live sources and devices go on. The run says which streams
+  started again (`rewinds`), and ends as `failed` if one of them does not come back.
 - **The time of a run starts 5 s later**, or once every stream publishes if that takes longer, so that each file is
-  at the same place at 00:00:00. Readers have these 5 s to connect again: give the first step a later `at` when
-  yours need more.
+  at the same place at 00:00:00, within a few hundredths of a second on an engine that is not overloaded. Readers
+  have these 5 s to connect again: give the first step a later `at` when yours need more.
 - **Steps fire at the same times**, within half a second on an engine that is not overloaded.
 - **Random faults repeat.** A `network` step whose `faults` have no `seed` gets one, made from the `seed` of the
   scenario, the `at` of the step and the stream. The same packets are lost in every run, counted from the start of

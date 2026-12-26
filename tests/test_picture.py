@@ -9,7 +9,6 @@ import sys
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from types import SimpleNamespace
 from typing import IO
 
 import pytest
@@ -39,7 +38,6 @@ from vcam.processes import (
 )
 from vcam.simulation import SimulationScheduler
 from vcam.supervisor import Supervisor, SupervisorError
-from vcam.synchronized import SyncGroup, SyncMember
 
 BLACK, NOISE, FREEZE, DEGRADE = (PictureEffect(n) for n in ("black", "noise", "freeze", "degrade"))
 URL = "rtsp://127.0.0.1:8554/"
@@ -455,24 +453,28 @@ def test_the_files_of_a_run_start_again_together(
     engine: tuple[Supervisor, list[str]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     supervisor, restarted = engine
-    up = {"sensor lobby", "gate/main"}
+    up, paths = {"sensor lobby", "gate/main"}, {"lobby/main", "lobby/sub", "gate/main"}
     monkeypatch.setattr(ManagedProcess, "running", property(lambda self: self.name in up))
     monkeypatch.setattr(ManagedProcess, "stop", lambda self: restarted.append(f"-{self.name}"))
+    monkeypatch.setattr("vcam.supervisor._ready_paths", lambda url: paths)
+    supervisor.instances = [supervisor.runtimes[0].instance]
     keys = tuple((8554, runtime.camera.name) for runtime in supervisor.runtimes)
 
     def rewind(**effects: set[PictureEffect]) -> None:
         restarted.clear()
         wanted = {(8554, name.replace("_", "/")): frozenset(e) for name, e in effects.items()}
+        now = time.monotonic()
         result = supervisor._execute(ReadyCommand(wanted, streams=keys[:3]))
         assert isinstance(result, StepResult) and result.errors == []
+        assert now + 0.9 < result.began < now + 5, "a common start, a second away"
 
     rewind()
     assert restarted == ["-sensor lobby", "-gate/main", "lobby/main", "gate/main"]
     assert supervisor.not_ready() == {}
+    paths.remove("lobby/sub")
+    assert supervisor.not_ready() == {"lobby/sub": ""}, "its ffmpeg runs, and sends nothing yet"
     up.remove("gate/main")
-    assert supervisor.not_ready() == {"gate/main": ""}
-    rewind()
-    assert restarted == ["-sensor lobby", "lobby/main"], "one that failed is retried elsewhere"
+    assert supervisor.not_ready() == {"lobby/sub": "", "gate/main": ""}
     rewind(gate_main={BLACK})
     assert restarted == ["-sensor lobby", "-gate/main", "lobby/main", "gate/main"]
 
@@ -484,51 +486,12 @@ def test_the_files_of_a_run_start_again_together(
     flaky = SimulationSpec(mode=SimulationMode.FLAKY, interval=30, duration=5)
     lobby.scheduler = SimulationScheduler(lobby, flaky, now=0.0)
     lobby.scheduler.state = "event"
+    ready(supervisor)
+    assert lobby.process.suspended, "only a run that starts changes its cycle"
     rewind()
     assert restarted == ["-sensor lobby", "lobby/main"]
     assert (lobby.process.suspended, lobby.scheduler.state) == (False, "up")
-    assert lobby.scheduler._next_event > time.monotonic() + 25
-
-
-def test_the_clocks_and_captures_of_a_run_start_again_once(
-    engine: tuple[Supervisor, list[str]], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    supervisor, _ = engine
-    done: list[object] = []
-
-    def member(name: str, epoch: int, held: bool = False) -> SyncMember:
-        found = next((group for group in supervisor.sync_groups if group.name == name), None)
-        if found is None:
-            found = SyncGroup.__new__(SyncGroup)
-            found.name, found.epoch_ns, found.held = name, epoch, held
-            supervisor.sync_groups.append(found)
-        process = SyncMember.__new__(SyncMember)
-        process.group = found
-        return process
-
-    clocks = [member("yard", 5), member("yard", 5), member("hall", 5, True), member("down", 0)]
-    for runtime, process in zip(supervisor.runtimes, clocks, strict=False):
-        runtime.process = process
-    keys = tuple((8554, runtime.camera.name) for runtime in supervisor.runtimes[:4])
-    scene = SimpleNamespace(replay=SimpleNamespace(port=8600, name="site/a", sync_group="yard"))
-    alone = SimpleNamespace(replay=SimpleNamespace(port=8600, name="shop/a", sync_group=None))
-    supervisor.replays = [scene, alone]  # type: ignore[list-item]
-
-    def capture(key: object, action: str) -> dict[str, str]:
-        done.append((action, key))
-        return {"state": "running"}
-
-    def clock(name: str, action: str) -> None:
-        done.append((action, name))
-        raise SupervisorError("publisher barrier timed out")
-
-    monkeypatch.setattr(supervisor, "_capture_action", capture)
-    monkeypatch.setattr(supervisor, "_clock_action", clock)
-    captures = ((8600, "site/a"), (8600, "shop/a"))
-    result = supervisor._execute(ReadyCommand({}, streams=keys, captures=captures))
-    assert isinstance(result, StepResult)
-    assert done == [("restart", (8600, "shop/a")), ("restart", "yard")]
-    assert result.errors == ["publisher barrier timed out"]
+    assert lobby.scheduler._next_event > time.monotonic() + 30
 
 
 def test_live_and_device_publishers_have_the_effects_in_their_command(

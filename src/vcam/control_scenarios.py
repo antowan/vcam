@@ -318,7 +318,9 @@ class ScenarioRuns:
         except Exception as exc:  # whatever it is, the streams have to be given back
             logger.exception("scenario: cannot tell whether the streams are ready")
             error = redact_text(str(exc)) or type(exc).__name__
-        undo = (lambda: self._undo(lambda: (ReadyCommand({}), []))) if found.effects else None
+        # It gives the pictures back, and tries again what did not come back.
+        needed = found.effects or error is not None
+        undo = (lambda: self._undo(lambda: (ReadyCommand({}), []))) if needed else None
         return Begun(undo, error, began)
 
     def _sleep_until(self, at: float, stopped: Callable[[], bool]) -> None:
@@ -328,8 +330,18 @@ class ScenarioRuns:
     def _start_command(self, found: Checked) -> tuple[ReadyCommand, list[str]]:
         """What starts the run: its picture effects, and its files from their beginning."""
         ready, gone = self._ready_command(found)
-        streams, captures, missing = self._streams(found.rewinds)
-        return ReadyCommand(ready.effects, streams, captures), [*gone, *missing]
+        stack = self.controller.v2_views()[0].stack
+        streams, _, missing = self._streams(found.rewinds)
+        cameras = {camera.id: camera for camera in stack.cameras}
+        # A re-encoded stream is where its capture is.
+        captures = {
+            (stack.captures.port, f"{camera.id}/{stream.sensor}"): None
+            for camera_id, name in found.rewinds
+            if (camera := cameras.get(camera_id)) is not None and camera.kind == "capture"
+            for stream in camera.streams
+            if stream.name == name
+        }
+        return ReadyCommand(ready.effects, streams, tuple(captures)), [*gone, *missing]
 
     def _ready_command(self, found: Checked) -> tuple[ReadyCommand, list[str]]:
         """What makes the streams ready for the picture effects of the run."""

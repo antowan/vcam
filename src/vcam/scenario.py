@@ -112,6 +112,11 @@ NETWORK_ACTIONS = frozenset({Action.NETWORK, Action.STALL, Action.RESET})
 PICTURE_ACTIONS = {Action(effect.value): effect for effect in PictureEffect}
 
 
+#: The states of a stream that a run starts again: not one that was stopped, nor one that fails.
+#: A `flaky` stream is suspended from time to time.
+PLAYING = frozenset({"running", "suspended", "starting", "waiting-for-source"})
+
+
 class Repeat(BaseModel):
     """Fire a step again ``every`` so often, ``times`` in all."""
 
@@ -400,8 +405,7 @@ class _Check:
         for camera in self.stack.cameras:
             if camera.enabled and camera.kind in ("file", "capture"):
                 for stream in camera.streams:
-                    # A `flaky` stream is suspended from time to time.
-                    if self.status(camera, stream, False) in ("running", "suspended"):
+                    if self.status(camera, stream, False) in PLAYING:
                         yield camera.id, stream.name
 
     def _restarts(self, targets: Iterable[Target]) -> list[str]:

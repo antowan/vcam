@@ -77,7 +77,7 @@ from .render import clock_input, needs_render
 from .service import running_vcam_command
 from .simulation import SimulationScheduler
 from .sources import display_source
-from .synchronized import CopySource, SyncGroup, SyncMember, admit_source
+from .synchronized import CopySource, SyncGroup, SyncMember, admit_source, start_together
 
 logger = logging.getLogger("vcam")
 
@@ -253,8 +253,9 @@ class Supervisor:
         # Picture effects that streams can get for a while, apart from it too.
         self.effects: dict[CameraKey, StreamEffects] = {}
         self._not_back: set[CameraKey] = set()
-        self._rewound: set[CameraKey] = set()
-        """The streams that the last :class:`ReadyCommand` started from their beginning."""
+        self._clocks_not_back: set[str] = set()
+        self._ready_for = ReadyCommand({})
+        """The last one carried out."""
         """Streams whose publisher did not start again as their effects changed."""
         # Epochs of scenes whose members are all replays, chosen on first use.
         self.scene_epochs: dict[str, int] = {}
@@ -1124,65 +1125,81 @@ class Supervisor:
             key: StreamEffects(ready) if key in changed else self.effects[key]
             for key, ready in wanted.items()
         }
-        self._rewound = set(command.streams)
-        again: list[tuple[Publisher, list[CameraKey]]] = []
+        self._ready_for = command
+        rewound = set(command.streams)
+        again: list[tuple[Publisher, list[CameraRuntime]]] = []
         for process, runtimes in self._publishers():
-            keys = [camera_key(self.stack, runtime.camera) for runtime in runtimes]
-            changes = not changed.isdisjoint(keys) or not (
-                process.running or retried.isdisjoint(keys)
-            )
-            rewinds = (
-                not self._rewound.isdisjoint(keys)
-                and not process.held
-                and (process.running or process.suspended)
-            )
-            if changes:
+            keys = {camera_key(self.stack, runtime.camera) for runtime in runtimes}
+            if changed & keys or (not process.running and retried & keys):
                 process.picture = self._picture_switch([camera for camera, _ in process.outputs])
                 for runtime in runtimes:
                     runtime.refresh_mode()
-            if rewinds:
-                for runtime in runtimes:
-                    if runtime.scheduler is not None:
-                        runtime.scheduler.restart(time.monotonic())
-            if rewinds or (changes and not (process.held or process.suspended)):
-                again.append((process, keys))  # Any other takes them as it starts.
+                changes = not process.suspended
+            else:
+                changes = False
+            if not process.held and (changes or rewound & keys):
+                again.append((process, runtimes))  # Any other takes them as it starts.
         # All stop, then all start, so that they start together.
         for process, _ in again:
             process.stop()
-        errors = self._rewind_timelines(command)
-        began = time.monotonic()
-        for _, keys in again:
+        epoch_ns, errors = self._rewind_timelines(command)
+        began = epoch_ns / 1e9 if command.streams or command.captures else time.monotonic()
+        # Those that read a capture come last, once it is served.
+        again.sort(key=lambda item: not isinstance(item[0], FilePublisher))
+        waited = not command.captures
+        for process, runtimes in again:
+            if not waited and not isinstance(process, FilePublisher):
+                self._wait_for_captures({name for _, name in command.captures})
+                waited = True
+            keys = {camera_key(self.stack, runtime.camera) for runtime in runtimes}
+            for runtime in runtimes:
+                if runtime.scheduler is not None and rewound & keys:
+                    runtime.scheduler.restart(began)
             try:
-                self._camera_action(keys[0], "restart")
+                self._camera_action(camera_key(self.stack, runtimes[0].camera), "restart")
             except (LookupError, OSError, VcamError) as exc:
-                self._not_back.update(keys)
+                self._not_back |= keys
                 errors.append(str(exc))
         return StepResult(began, errors)
 
-    def _rewind_timelines(self, command: ReadyCommand) -> list[str]:
-        """Start the captures and the clocks of ``command`` from their beginning."""
+    def _rewind_timelines(self, command: ReadyCommand) -> tuple[int, list[str]]:
+        """Start the clocks and captures of ``command`` from their beginning, on one epoch."""
         members = [
             runtime.process
             for runtime in self.runtimes
             if isinstance(runtime.process, SyncMember)
-            and camera_key(self.stack, runtime.camera) in self._rewound
+            and camera_key(self.stack, runtime.camera) in command.streams
         ]
-        clocks = {member.group.name for member in members if member.group.epoch_ns}
-        # The capture of a scene starts again with its clock.
-        on_clock = {
-            (replay.replay.port, replay.replay.name)
-            for replay in self.replays
-            if replay.replay.sync_group is not None
-        }
-        captures = tuple(key for key in command.captures if key not in on_clock)
-        errors = self._act_on_each(StreamsCommand("restart", (), captures)).errors
-        for group in self.sync_groups:
-            if group.name in clocks and not group.held:
-                try:
-                    self._clock_action(group.name, "restart")
-                except (LookupError, OSError, VcamError) as exc:
-                    errors.append(str(exc))
-        return errors
+        names = {member.group.name for member in members} | self._clocks_not_back
+        groups = [group for group in self.sync_groups if group.name in names and not group.held]
+        errors = []
+        for group in groups:
+            try:
+                group.stop()
+            except SupervisorError as exc:
+                errors.append(str(exc))
+        epoch_ns, failed = start_together(groups, self._tick_sync_groups)
+        self._clocks_not_back = set(failed)
+        scenes = {group.name for group in groups}
+        for replay in self.replays:
+            scene = replay.replay.sync_group
+            if (
+                replay.process.held
+                or scene in scenes
+                or (replay.replay.port, replay.replay.name) not in command.captures
+            ):
+                continue
+            if scene is None:
+                assert isinstance(replay.process, CaptureProgram)
+                replay.process.stop()
+                replay.process.renew(epoch_ns)
+                self._start_replay(replay)
+            elif not any(group.name == scene for group in self.sync_groups):
+                self.scene_epochs[scene] = epoch_ns  # A scene of captures alone.
+                scenes.add(scene)
+        for name in scenes:
+            self._restart_scene_replays(name)
+        return epoch_ns, errors + list(failed.values())
 
     def _switch_picture(self, command: PictureCommand) -> StepResult:
         errors: list[str] = []
@@ -1215,17 +1232,28 @@ class Supervisor:
     def not_ready(self) -> dict[str, str]:
         """The streams of the last :class:`ReadyCommand` that are not back, and what they said."""
         late: dict[str, str] = {}
-        for process, runtimes in self._publishers():
-            if process.held or process.suspended:
+        urls = {i.api_url for i in self.instances} if self._ready_for.streams else set()
+        ready = {url: _ready_paths(url) for url in urls}
+        for runtime in self.runtimes:
+            process = runtime.process
+            if _held(process) or getattr(process, "suspended", False):
                 continue
-            if process.picture is not None:
-                back = process.running and process.picture.publishing
-            elif self._rewound.isdisjoint(camera_key(self.stack, r.camera) for r in runtimes):
-                continue
+            picture = process.picture if isinstance(process, Publisher) else None
+            if picture is not None:
+                back = process.running and picture.publishing
+            elif camera_key(self.stack, runtime.camera) in self._ready_for.streams:
+                paths = ready.get(runtime.instance.api_url, set())
+                back = process.running and runtime.camera.name in paths
             else:
-                back = all(self._camera_state(runtime) == "running" for runtime in runtimes)
+                continue
             if not back:
-                late |= {runtime.camera.name: process.said() for runtime in runtimes}
+                late[runtime.camera.name] = process.said()
+        for replay in self.replays:
+            key = (replay.replay.port, replay.replay.name)
+            if key in self._ready_for.captures and isinstance(replay.process, CaptureProgram):
+                report = replay.process.report()
+                if report["state"] not in ("running", "stopped"):
+                    late[key[1]] = report.get("last_error") or ""
         return late
 
     def _wait_for_links(self, names: set[str]) -> list[str]:

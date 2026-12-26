@@ -37,7 +37,7 @@ class SimulationScheduler:
         self._next_event = now + spec.interval
 
     def restart(self, now: float) -> None:
-        """Begin the cycle again, up; whoever asks starts the publisher."""
+        """Begin the cycle again at ``now``, up; whoever asks starts the publisher."""
         self.process.suspended = False
         self.state = "up"
         self._next_event = now + self.spec.interval

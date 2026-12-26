@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -318,6 +319,51 @@ def test_startup_waits_keep_active_groups_serviced(clip: Path, tmp_path: Path, m
     starting.start(service=supervisor._tick_sync_groups)
     assert len(ticks) == 1
     assert starting.epoch_ns > active.epoch_ns
+
+
+def test_the_clocks_of_a_run_start_together(clip: Path, tmp_path: Path, monkeypatch) -> None:
+    from vcam.commands import ReadyCommand
+    from vcam.synchronized import SyncGroup
+
+    source = admit_source(clip)
+    supervisor = Supervisor(sync_stack(clip), Path("unused"), work_dir=tmp_path / "work")
+    supervisor.prepare()
+    scene = supervisor.sync_groups[0]
+    down = SyncGroup("down", [("c", source, "u")], max_restarts=0)
+    held = SyncGroup("held", [("d", source, "u")], max_restarts=0)
+    supervisor.sync_groups += [down, held]
+    held.held = True
+    runtime = supervisor.runtimes[0]
+    for number, group in enumerate((down, held)):
+        spec = runtime.camera.model_copy(update={"name": f"other{number}"})
+        other = dataclasses.replace(runtime, camera=spec, process=group.members[0])
+        supervisor.runtimes.append(other)
+    started: list[str] = []
+    broken = {"c"}
+    monkeypatch.setattr(SyncMember, "start", lambda self: started.append(self.name))
+    monkeypatch.setattr(SyncMember, "stop", lambda self: started.append(f"-{self.name}"))
+    monkeypatch.setattr(SyncMember, "release", lambda self: None)
+    monkeypatch.setattr(SyncMember, "drain", lambda self: setattr(self, "ready", True))
+    monkeypatch.setattr(SyncMember, "tick", lambda self, now: None)
+    monkeypatch.setattr(SyncMember, "running", property(lambda self: self.name not in broken))
+    monkeypatch.setattr("vcam.supervisor._ready_paths", lambda url: {scene.members[0].name})
+    names = [member.name for member in scene.members]
+    keys = tuple((8554, runtime.camera.name) for runtime in supervisor.runtimes)
+
+    result = supervisor._execute(ReadyCommand({}, streams=keys))
+    assert result.errors == ["sync_group down: c failed startup: publisher exited"]
+    assert started == [*(f"-{name}" for name in names), "-c", *names, "c", "-c"]
+    assert scene.epoch_ns == round(result.began * 1e9) and down.epoch_ns == held.epoch_ns == 0
+    assert supervisor.not_ready().keys() == {*names[1:], "other0"}
+
+    # What did not come back is tried again as the run ends, and nothing else.
+    started.clear()
+    broken.clear()
+    epoch = scene.epoch_ns
+    assert supervisor._execute(ReadyCommand({})).errors == []
+    assert started == ["-c", "c"] and down.epoch_ns > epoch == scene.epoch_ns
+    started.clear()
+    assert supervisor._execute(ReadyCommand({})).errors == [] and started == []
 
 
 def test_clock_actions_restart_one_clock_and_hold_it(
