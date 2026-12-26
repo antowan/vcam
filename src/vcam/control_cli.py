@@ -2029,6 +2029,7 @@ def inputs_describe(
 
 def register(app: typer.Typer) -> None:
     from .control_cli_media import devices
+    from .control_cli_scenarios import scenario_app
 
     app.command("status")(status)
     app.command("devices")(devices)
@@ -2038,5 +2039,6 @@ def register(app: typer.Typer) -> None:
     app.add_typer(camera_app, name="camera")
     app.add_typer(inputs_app, name="inputs")
     app.add_typer(scene_app, name="scene")
+    app.add_typer(scenario_app, name="scenario")
     app.add_typer(engine_app, name="engine")
     app.add_typer(config_app, name="config")

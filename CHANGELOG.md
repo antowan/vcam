@@ -49,6 +49,11 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `since` to get only what is new, and `sample` events with
   `GET /events?samples=true`. Capability `metric-samples`; see "Samples over
   time" in `docs/camera-model.md`.
+- **Scenario files**: a timeline of faults across cameras (disconnect, restart,
+  network faults, stall, reset). `vcam scenario check` and
+  `POST /scenarios/check` say what each step would act on and when, and every
+  reason why the scenario could not run on the engine. Running one comes next.
+  Capability `scenarios`; see `docs/scenarios.md`.
 
 ### Changed
 

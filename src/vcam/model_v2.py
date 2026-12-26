@@ -1044,6 +1044,22 @@ class StackV2(BaseModel):
             return "capture"
         return "ffmpeg" if self.clock_of(camera) == "none" else "clock"
 
+    def published_with(self, camera: CameraV2, stream: StreamSpec) -> list[StreamSpec]:
+        """The streams that stop when ``stream`` does, itself included (see :func:`to_v1`).
+
+        A capture's re-encoded streams read its exact one. Otherwise each
+        stream has a publisher of its own on a clock, or with a source of its
+        own, and the streams of one sensor share one.
+        """
+        siblings = [other for other in camera.streams if other.sensor == stream.sensor]
+        if camera.kind == "capture":
+            if camera.is_exact(stream):
+                return siblings
+            return [other for other in siblings if not camera.is_exact(other)]
+        if stream.source is not None or self.clock_of(camera) != "none":
+            return [stream]
+        return [other for other in siblings if other.source is None]
+
 
 def _clock_problems(camera: CameraV2, stream: StreamSpec) -> list[str]:
     """Settings a stream on a clock cannot use (spec: admission rules)."""

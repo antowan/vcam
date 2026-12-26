@@ -85,6 +85,12 @@ class PlanRequest(RequestBody):
     text: str | None = None
 
 
+class ScenarioRequest(RequestBody):
+    """A scenario file, as its YAML text."""
+
+    text: str
+
+
 class ApplyRequest(Confirmation):
     plan_id: str = Field(min_length=1, max_length=64)
 

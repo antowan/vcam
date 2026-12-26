@@ -762,6 +762,14 @@ class ControlClientV2:
         path = _path(f"cameras/{_id(camera_id)}/streams/{_id(stream)}/samples", since=since or None)
         return _object(self.http.request("GET", path), "samples")
 
+    def check_scenario(self, text: str) -> dict[str, Any]:
+        """What a scenario file would do on the engine's cameras (``scenarios``).
+
+        ``ok`` says whether it could run now, ``problems`` why not. A file that
+        is not a scenario raises ``validation_failed``, with ``details.errors``.
+        """
+        return _object(self.http.request("POST", "scenarios/check", {"text": text}), "check")
+
     def engine_action(
         self,
         action: Action,

@@ -832,6 +832,7 @@ engine without the field serves v1 only.
 | `GET /scenes`, `GET /scenes/{id}` | Membership and clock state |
 | `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
 | `POST /scenes/{id}/actions` | Start, stop or restart every member together (capability `scene-actions`) |
+| `POST /scenarios/check` | What a scenario would do on the cameras, and why it could not run; changes nothing (capability `scenarios`) |
 | `GET /replays`, `GET /replays/{id}` | Read-only; change replays with a configuration plan |
 | `GET /urls` | `[{camera, stream, kind, url}]` and `[{replay, kind, url}]`, without credentials; `kind` is `camera`, `network` for a stream's [faulted copy](#network-faults), or `replay` |
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
@@ -1875,6 +1876,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `reader-metrics` | What each reader of a stream was sent and reports, and who left and came back: `connections` and `clients` ([Reader measures](#reader-measures)) |
 | `stream-metrics` | What each stream really sends: frame rate, bitrate, keyframes, missing packets and timestamp jumps, in `metrics` ([Stream measures](#stream-measures)) |
 | `metric-samples` | The last hour of these measures, one sample a second: `GET /cameras/{id}/streams/{stream}/samples`, and `sample` events ([Samples over time](#samples-over-time)) |
+| `scenarios` | Checking a scenario, a timeline of faults in a file, against the cameras: `POST /scenarios/check` ([Scenarios](scenarios.md)) |
 | `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
@@ -1883,7 +1885,7 @@ in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
 `asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
-and `reader-metrics`, `stream-metrics` and `metric-samples` in 0.14.0.
+and `reader-metrics`, `stream-metrics`, `metric-samples` and `scenarios` in 0.14.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

@@ -199,7 +199,9 @@ bitrate, keyframes and timestamp jumps; see
 `metric-samples`, `GET /cameras/{id}/streams/{stream}/samples` returns the last
 hour of both, one sample a second, and `GET /events?samples=true` adds them to
 the events as they are taken; see
-[Samples over time](camera-model.md#samples-over-time). v2 events (`camera`,
+[Samples over time](camera-model.md#samples-over-time). With capability
+`scenarios`, `POST /scenarios/check` checks a timeline of faults against the
+cameras; see [Scenarios](scenarios.md). v2 events (`camera`,
 `stream`, `scene`, plus `engine` and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 
@@ -312,6 +314,7 @@ its `api` line. On a v1 config they use v1, as before.
   A refused change prints the plan and exits with status 2.
 - `vcam scene list|get`, `vcam scene set ID --camera A --camera B [--replay R]`,
   `vcam scene remove ID` and `vcam scene start|stop|restart ID`.
+- `vcam scenario check FILE`: what a [scenario](scenarios.md) would do, and why it could not run.
 - `vcam config plan|apply FILE` plans a `version: 2` document through v2.
 
 Errors have the shape `{"error":{"code":"…","message":"…","request_id":"…","details":{}}}`.
