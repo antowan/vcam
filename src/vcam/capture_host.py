@@ -133,6 +133,8 @@ class CaptureHost:
     programs: dict[str, dict[str, Any]] = field(default_factory=dict)
     copies: dict[str, NetworkCopy] = field(default_factory=dict)
     """The faulted copies it serves, by name: routes of programs, or relays."""
+    runs: dict[str, int] = field(default_factory=dict)
+    """How many times each program was started again on request, by name."""
     _read: tuple[tuple[int, int, int] | None, dict[str, Any] | None] = field(
         default=(None, None), init=False, repr=False
     )
@@ -149,6 +151,8 @@ class CaptureHost:
         spec = self.programs.get(name)
         if spec is None:
             return None
+        if run := self.runs.get(name):
+            spec = {**spec, "run": run}
         routes = [c.route for c in self.copies.values() if c.program == name]
         return {**spec, "routes": [*spec.get("routes", []), *routes]} if routes else spec
 
@@ -164,6 +168,14 @@ class CaptureHost:
     def drop(self, name: str) -> None:
         if self.programs.pop(name, None) is not None:
             self.write()
+
+    def renew(self, name: str) -> None:
+        """Make the next :meth:`put` of program ``name`` play it from the start.
+
+        The server compares programs, and may read the file only after a program
+        was dropped and put back as it was: nothing would have changed for it.
+        """
+        self.runs[name] = self.runs.get(name, 0) + 1
 
     def set_copies(self, copies: dict[str, NetworkCopy]) -> bool:
         """Serve ``copies`` instead of the current ones, in one rewrite; True if any changed."""
@@ -321,6 +333,11 @@ class CaptureProgram(ManagedProcess):
         self.host.put(self.name, self.spec())
         self.started_at = time.monotonic()
         return True
+
+    def renew(self) -> None:
+        """Make the next start a new playback, that no reader of the last one stays on."""
+        if self.host is not None:
+            self.host.renew(self.name)
 
     def stop(self, timeout: float = 5.0) -> None:
         del timeout

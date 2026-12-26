@@ -19,6 +19,7 @@ Programs file::
         "speed": 1.0,
         "epoch_ns": null,            # a scene's shared timeline, else its own
         "loop_period": null,
+        "run": 1,                    # absent until its first restart; a new one replays it
         "routes": [
             {"path": "lobby/main", "username": "u", "password": "p"},
             {"path": "lobby/main-net", "username": "u", "password": "p",
@@ -32,6 +33,8 @@ Programs file::
         "routes": [{"path": "gate/main", "username": "u", "password": "p",
                     "network": {"delay_ms": 80}}]
     }]}
+
+A program that cannot be loaded is tried again until it can (:class:`_Failure`).
 
 A ``relay`` program reads its stream from ``url`` while it has readers
 (:mod:`vcam.rtsp_relay`); the credentials are the ones its upstream asks for.
@@ -47,6 +50,7 @@ import os
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +66,12 @@ logger = logging.getLogger("vcam")
 POLL_INTERVAL = 0.25
 #: How often the server rewrites its status file.
 STATUS_INTERVAL = 1.0
+#: How long the server waits before it looks again at a program it could not
+#: serve: twice as long each time, up to the maximum, as for a process that exits.
+RETRY_BASE = 1.0
+RETRY_MAX = 30.0
+#: How long the files of such a program must stay the same before it is loaded.
+SETTLE_TIME = 5.0
 #: The path prefix of the routes derived streams read, from loopback only.
 INTERNAL_PREFIX = "_vcam"
 
@@ -121,6 +131,83 @@ def _routes(spec: dict[str, Any]) -> tuple[Route, ...]:
     )
 
 
+Stamps = tuple[tuple[int, int, int] | None, ...]
+
+
+def _stamps(spec: dict[str, Any]) -> Stamps:
+    """The version of each file a program reads; None for one that is not there."""
+    stamps: list[tuple[int, int, int] | None] = []
+    for file in (spec.get("source"), spec.get("sdp")):
+        if file is None:
+            continue
+        try:
+            info = Path(file).expanduser().stat()
+        except OSError:
+            stamps.append(None)
+        else:
+            stamps.append((info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(stamps)
+
+
+@dataclass
+class _Failure:
+    """A program that could not be served, and when to look at it again.
+
+    A file that was read and refused is not read again until it changes: parsing
+    a large capture takes time from the readers served meanwhile. A file that
+    changed is read once it has settled: half a capture loads without an error.
+    """
+
+    error: str
+    stamps: Stamps
+    """The files as the failed attempt found them."""
+    refused: bool
+    """The files were read and are not a capture to serve: the same ones never will be."""
+    attempts: int
+    retry_at: float
+    seen: Stamps | None = None
+    """The files at the last look, if they had changed."""
+
+    def due(self, spec: dict[str, Any], now: float) -> bool:
+        """Whether to try ``spec`` again now; plans the next look when not."""
+        if now < self.retry_at:
+            return False
+        stamps = _stamps(spec)
+        if stamps == self.stamps:
+            self.seen = None
+            if not self.refused and None not in stamps:
+                return True
+            self.attempts += 1
+            self.retry_at = now + _delay(self.attempts)
+            return False
+        if stamps == self.seen:
+            return True
+        self.seen = stamps
+        self.retry_at = now + SETTLE_TIME
+        return False
+
+
+class _Refused(VcamError):
+    """A capture was read, and its content cannot be served."""
+
+
+def _load(name: str, spec: dict[str, Any]) -> replay_source.ReplaySource:
+    sdp = spec.get("sdp")
+    try:
+        source = replay_source.load(Path(spec["source"]), sdp_override=Path(sdp) if sdp else None)
+    except (VcamError, ValueError) as exc:
+        if isinstance(exc.__cause__, OSError):
+            raise
+        raise _Refused(str(exc)) from exc
+    for warning in source.warnings:
+        logger.warning("capture %s: %s", name, warning)
+    return source
+
+
+def _delay(attempts: int) -> float:
+    return min(RETRY_BASE * 2.0 ** min(attempts - 1, 10), RETRY_MAX)
+
+
 class CaptureServer:
     """Keep a :class:`ReplayServer` serving the programs a JSON file describes."""
 
@@ -129,7 +216,7 @@ class CaptureServer:
         self.programs_file = programs_file
         self.status_file = status_file
         self._specs: dict[str, dict[str, Any]] = {}
-        self._errors: dict[str, str] = {}
+        self._failures: dict[str, _Failure] = {}
         self._stamp: tuple[int, int] | None = None
 
     def reload(self) -> bool:
@@ -153,32 +240,61 @@ class CaptureServer:
         for name in [name for name in self._specs if name not in wanted]:
             self.server.remove_program(name)
             del self._specs[name]
-            self._errors.pop(name, None)
+            self._failures.pop(name, None)
             logger.info("capture %s: removed", name)
         for name, spec in wanted.items():
-            if self._specs.get(name) == spec and name not in self._errors:
-                continue
+            if self._specs.get(name) == spec:
+                continue  # Served, or retried when its files allow it.
+            self._failures.pop(name, None)
             self._serve(name, spec)
+
+    def retry(self) -> bool:
+        """Serve again the programs that failed and may load now; True if any was tried."""
+        now = time.monotonic()
+        due = [
+            name for name, failure in self._failures.items() if failure.due(self._specs[name], now)
+        ]
+        for name in due:
+            self._serve(name, self._specs[name])
+        return bool(due)
 
     def _serve(self, name: str, spec: dict[str, Any]) -> None:
         old_spec = self._specs.get(name)
         old = self.server.programs.get(name)
         self._specs[name] = spec
+        stamps = _stamps(spec)
         try:
             routes = _routes(spec)
             same = old_spec is not None and _playback(old_spec) == _playback(spec)
+            if not same:
+                # Before the new one is loaded: a large capture is not held twice,
+                # and no reader stays on, or joins, the playback that ends.
+                old = None
+                self.server.remove_program(name)
             program: Served
             if "relay" in spec:
-                program = self._relay(name, spec, routes, old if same else None)
+                program = self._relay(name, spec, routes, old)
             else:
-                program = self._capture(name, spec, routes, old if same else None)
+                program = self._capture(name, spec, routes, old)
             self.server.add_program(program)
         except (VcamError, OSError, ValueError, KeyError, TypeError) as exc:
             self.server.remove_program(name)
-            self._errors[name] = str(exc)
-            logger.error("capture %s: cannot serve it: %s", name, exc)
+            failed = self._failures.get(name)
+            attempts = failed.attempts + 1 if failed is not None else 1
+            self._failures[name] = _Failure(
+                error=str(exc),
+                stamps=stamps,
+                # Files that went away meanwhile were not judged.
+                refused=isinstance(exc, _Refused) and _stamps(spec) == stamps,
+                attempts=attempts,
+                retry_at=time.monotonic() + _delay(attempts),
+            )
+            # Say it once, not at every attempt.
+            repeated = failed is not None and failed.error == str(exc)
+            level = logging.DEBUG if repeated else logging.ERROR
+            logger.log(level, "capture %s: cannot serve it: %s", name, exc)
             return
-        self._errors.pop(name, None)
+        self._failures.pop(name, None)
         paths = ", ".join(self.server.rtsp_url(path=route.path) for route in routes)
         logger.info("capture %s: serving %s", name, paths)
 
@@ -202,12 +318,7 @@ class CaptureServer:
             # Only who may read it, or where, changed: keep the timeline.
             source, epoch_ns = old.source, old.epoch_ns
         else:
-            sdp = spec.get("sdp")
-            source = replay_source.load(
-                Path(spec["source"]), sdp_override=Path(sdp) if sdp else None
-            )
-            for warning in source.warnings:
-                logger.warning("capture %s: %s", name, warning)
+            source = _load(name, spec)
             epoch = spec.get("epoch_ns")
             # Outside a scene every program still plays one timeline for all
             # of its readers, like a real camera: this one starts now.
@@ -228,9 +339,10 @@ class CaptureServer:
         for name, spec in self._specs.items():
             program = programs.get(name)
             if program is None:
+                failure = self._failures.get(name)
                 report[name] = {
                     "status": "failed",
-                    "error": self._errors.get(name),
+                    "error": failure.error if failure is not None else None,
                     "spec": spec_hash(spec),
                 }
                 continue
@@ -272,6 +384,7 @@ class CaptureServer:
         try:
             while not stop.is_set():
                 changed = self.reload()
+                changed = self.retry() or changed
                 now = time.monotonic()
                 if changed or now - last_status >= STATUS_INTERVAL:
                     self.write_status()

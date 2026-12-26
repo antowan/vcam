@@ -257,6 +257,15 @@ to align them is left for later.
   every program restarts with the server. The supervisor restarts it with the
   same backoff as MediaMTX. A derived stream that fails `max_restarts` times
   ends `failed`, as today.
+- **A capture that cannot be loaded** when its program starts (its volume is
+  not mounted, its file is unreadable or not a capture) gives its exact stream
+  the status `failed`, with the reason in `last_error`. The capture server looks
+  at the file again after 1 s, then less and less often, at least every 30 s,
+  and serves the capture once it loads. A file it read and refused is read again
+  only when it changes, and a file that changed once it has stayed the same for
+  5 s, so that a copy in progress is not served half done. A program already
+  served keeps playing from memory when its file goes away.
+  `captures.max_memory` is not checked again then; the size limit per file is.
 
 ### Credentials
 
@@ -288,6 +297,9 @@ Capability `capture-cameras`. Engines without it keep the 0.8.0 behaviour: a
   capture server reports them every second, so they can lag a little.
 - **Actions.** `start`, `stop` and `restart` on a capture camera act on its
   program and its derived streams. They still affect only their target camera.
+  `restart` disconnects its readers, loads the capture again and plays it from
+  the start, or on a scene from the scene's current position. `start` leaves a
+  program that is served as it is.
 - **Plans** list the program of each capture camera that is added, changed or
   removed, and a change of `captures.port` or `captures.host` as a restart
   of every capture camera. A stream changing between exact and derived is an

@@ -16,9 +16,9 @@ from typing import Any
 import pytest
 from pydantic import ByteSize, ValidationError
 
-from captures import rtp_series, write_udp_capture
+from captures import SDP_TEXT, rtp_series, write_udp_capture
 from test_rtsp_replay import RtspClient
-from vcam import replay_source
+from vcam import capture_server, replay_source
 from vcam.capture_server import CaptureServer, read_json, spec_hash, write_json
 from vcam.control_v2 import V2Views, admission_reasons, impact
 from vcam.model_v2 import StackV2, to_v1
@@ -639,6 +639,324 @@ def test_a_program_reports_the_readers_of_its_exact_stream_alone(tmp_path: Path)
 
 
 # -- API views -------------------------------------------------------------------
+
+
+# -- restart and recovery ------------------------------------------------------
+
+
+def _play(port: int, path: str) -> RtspClient:
+    client = RtspClient("127.0.0.1", port, path)
+    client.request("DESCRIBE")
+    client.request("SETUP", f"{client.url}/trackID=0", Transport="RTP/AVP/TCP;interleaved=0-1")
+    client.request("PLAY")
+    client.interleaved(1)
+    return client
+
+
+def _is_cut(client: RtspClient, within: float = 3.0) -> bool:
+    """Whether the server closes the connection of ``client``, which goes on reading."""
+    deadline = time.monotonic() + within
+    try:
+        while time.monotonic() < deadline:
+            client.interleaved(1)
+    except (AssertionError, OSError):
+        return True
+    return False
+
+
+@pytest.fixture
+def served_capture(tmp_path: Path, capture_file: Path) -> Any:
+    """An engine that serves one capture camera from its own capture server process."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    doc = stack(
+        capture("lobby", source=str(capture_file)),
+        server={"host": "127.0.0.1"},
+        captures={"port": port, "host": "127.0.0.1"},
+    )
+    supervisor = Supervisor(to_v1(doc), mediamtx_binary=None, work_dir=tmp_path / "work")
+    supervisor.verify = False
+    supervisor.prepare()
+    try:
+        assert supervisor._start_engine()
+        yield supervisor, doc, port
+    finally:
+        supervisor.shutdown()
+
+
+def test_a_restart_cuts_the_readers_and_plays_from_the_start(served_capture: Any) -> None:
+    supervisor, _, port = served_capture
+    client = _play(port, "lobby/main")
+    try:
+        report = supervisor._capture_action((port, "lobby/cam"), "restart")
+        assert report["state"] == "running"
+        assert report["loops"] <= 1, "its timeline started again"
+        assert _is_cut(client)
+    finally:
+        client.close()
+    _play(port, "lobby/main").close()
+
+
+def test_a_stop_then_a_start_at_once_cuts_the_readers(served_capture: Any) -> None:
+    supervisor, _, port = served_capture
+    client = _play(port, "lobby/main")
+    try:
+        assert supervisor._capture_action((port, "lobby/cam"), "stop")["state"] == "stopped"
+        assert supervisor._capture_action((port, "lobby/cam"), "start")["state"] == "running"
+        assert _is_cut(client)
+    finally:
+        client.close()
+
+
+def test_starting_a_capture_that_is_served_keeps_its_readers(served_capture: Any) -> None:
+    supervisor, _, port = served_capture
+    supervisor._capture_action((port, "lobby/cam"), "restart")
+    client = _play(port, "lobby/main")
+    try:
+        assert supervisor._capture_action((port, "lobby/cam"), "start")["state"] == "running"
+        assert not _is_cut(client, within=1.0)
+    finally:
+        client.close()
+
+
+def test_a_scene_of_captures_waits_for_a_missing_file(tmp_path: Path, capture_file: Path) -> None:
+    doc = stack(
+        capture("lobby", source=str(capture_file)),
+        capture("door", source=str(capture_file)),
+        server={"host": "127.0.0.1"},
+        scenes=[{"id": "yard", "cameras": ["lobby", "door"]}],
+    )
+    supervisor = Supervisor(to_v1(doc), mediamtx_binary=None, work_dir=tmp_path / "work")
+    supervisor.prepare()
+    timeline = supervisor._scene_timeline("yard")
+    assert timeline is not None
+    capture_file.unlink()
+    assert supervisor._scene_timeline("yard") == timeline, "its program is served, once it can be"
+
+
+def test_a_change_of_routes_after_a_restart_keeps_the_playback(tmp_path: Path) -> None:
+    process = ManagedProcess(name="capture", command=["true"], kind="server")
+    process.process = _Up()  # type: ignore[assignment]
+    host = CaptureHost(8600, process, tmp_path / "p.json", tmp_path / "s.json")
+    spec = {"name": "a/cam", "source": "/m/a.pcap", "routes": [{"path": "a/main"}]}
+    host.put("a/cam", spec)
+    host.renew("a/cam")
+    host.drop("a/cam")
+    host.put("a/cam", spec)
+    assert host.spec("a/cam") == {**spec, "run": 1}
+    # A change of credentials replaces the program without a new playback.
+    host.drop("a/cam")
+    routes = [{"path": "a/main", "username": "u", "password": "p"}]
+    host.put("a/cam", {**spec, "routes": routes})
+    assert host.spec("a/cam") == {**spec, "routes": routes, "run": 1}
+
+
+class _Clock:
+    """``time`` as the capture server reads it, moved by the test."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def monotonic_ns(self) -> int:
+        return int(self.now * 1_000_000_000)
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    clock = _Clock()
+    monkeypatch.setattr(capture_server, "time", clock)
+    return clock
+
+
+@pytest.fixture
+def loads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
+    """The captures the server tried to load, in order."""
+    tried: list[Path] = []
+    load = replay_source.load
+
+    def counted(path: Path, **options: Any) -> Any:
+        tried.append(path)
+        return load(path, **options)
+
+    monkeypatch.setattr(replay_source, "load", counted)
+    return tried
+
+
+@pytest.fixture
+def failing(tmp_path: Path) -> Any:
+    """A capture server whose one program, ``a/cam``, could not be loaded."""
+    replay = ReplayServer(host="127.0.0.1", port=0)
+
+    def build(source: Path, **spec: Any) -> CaptureServer:
+        programs = tmp_path / "programs.json"
+        entry = {"name": "a/cam", "source": str(source), "routes": [{"path": "a/main"}], **spec}
+        write_json(programs, {"programs": [entry]})
+        served = CaptureServer(replay, programs, None)
+        assert served.reload()
+        assert served.status()["programs"]["a/cam"]["status"] == "failed"
+        return served
+
+    yield build
+    replay.shutdown()
+
+
+def _seconds_until_served(served: CaptureServer, clock: _Clock, limit: float) -> float | None:
+    start = clock.now
+    while clock.now - start <= limit:
+        served.retry()
+        if served.status()["programs"]["a/cam"]["status"] == "running":
+            return clock.now - start
+        clock.now += capture_server.POLL_INTERVAL
+    return None
+
+
+def test_a_missing_capture_is_served_once_it_is_back(
+    tmp_path: Path,
+    capture_file: Path,
+    clock: _Clock,
+    failing: Any,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    source = tmp_path / "volume" / "cam.pcap"
+    served = failing(source)
+    assert _seconds_until_served(served, clock, 5) is None
+    source.parent.mkdir()
+    shutil.copy(capture_file, source)
+    took = _seconds_until_served(served, clock, 60)
+    assert took is not None and took <= 15
+    assert not served.retry(), "a served program is left alone"
+    assert caplog.text.count("cannot serve it") == 1
+
+
+def test_a_capture_away_for_long_is_served_within_the_longest_delay(
+    tmp_path: Path, capture_file: Path, clock: _Clock, failing: Any
+) -> None:
+    source = tmp_path / "volume" / "cam.pcap"
+    served = failing(source)
+    assert _seconds_until_served(served, clock, 3600) is None
+    source.parent.mkdir()
+    shutil.copy(capture_file, source)
+    took = _seconds_until_served(served, clock, 60)
+    assert took is not None
+    assert took <= capture_server.RETRY_MAX + capture_server.SETTLE_TIME + 1
+
+
+def test_a_refused_capture_is_read_again_only_when_it_changes(
+    tmp_path: Path, capture_file: Path, clock: _Clock, failing: Any, loads: list[Path]
+) -> None:
+    source = tmp_path / "bad.pcap"
+    source.write_bytes(b"not a capture")
+    served = failing(source)
+    assert _seconds_until_served(served, clock, 300) is None
+    other = {"name": "b/cam", "source": str(capture_file), "routes": []}
+    served.apply([*served._specs.values(), other])
+    assert loads == [source, capture_file], "a change to another program does not read it either"
+    loads.clear()
+    shutil.copy(capture_file, source)
+    assert _seconds_until_served(served, clock, 60) is not None
+    assert loads == [source]
+
+
+def test_a_capture_still_being_written_is_not_read(
+    tmp_path: Path, capture_file: Path, clock: _Clock, failing: Any, loads: list[Path]
+) -> None:
+    source = tmp_path / "copy.pcap"
+    served = failing(source)
+    whole = capture_file.read_bytes()
+    for size in range(100, 120):
+        source.write_bytes(whole[:size])
+        clock.now += capture_server.RETRY_MAX
+        served.retry()
+    assert len(loads) == 1, "half a capture would load, and loop, without an error"
+    source.write_bytes(whole)
+    assert _seconds_until_served(served, clock, 60) is not None
+    assert len(loads) == 2
+
+
+def test_a_capture_that_cannot_be_read_is_tried_again_unchanged(
+    tmp_path: Path, capture_file: Path, clock: _Clock, failing: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    load = replay_source.load
+
+    def refused(*_: Any, **__: Any) -> Any:
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(replay_source, "load", refused)
+    served = failing(capture_file)
+    assert _seconds_until_served(served, clock, 20) is None
+    monkeypatch.setattr(replay_source, "load", load)
+    assert _seconds_until_served(served, clock, 31) is not None
+
+
+def test_a_capture_that_goes_away_while_it_is_read_is_not_refused(
+    tmp_path: Path, capture_file: Path, clock: _Clock, failing: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    load, away = replay_source.load, tmp_path / "away.pcap"
+
+    def unmounted(path: Path, **options: Any) -> Any:
+        if path.exists():
+            path.rename(away)
+        return load(path, **options)
+
+    monkeypatch.setattr(replay_source, "load", unmounted)
+    served = failing(capture_file)
+    monkeypatch.setattr(replay_source, "load", load)
+    away.rename(capture_file)  # The very same file: its version did not change.
+    assert _seconds_until_served(served, clock, 60) is not None
+
+
+def test_two_captures_that_swap_their_paths_are_both_served(
+    tmp_path: Path, capture_file: Path, clock: _Clock
+) -> None:
+    def spec(name: str, path: str) -> dict[str, Any]:
+        return {"name": name, "source": str(capture_file), "routes": [{"path": path}]}
+
+    replay = ReplayServer(host="127.0.0.1", port=0)
+    served = CaptureServer(replay, tmp_path / "programs.json", None)
+    try:
+        served.apply([spec("a/cam", "one"), spec("b/cam", "two")])
+        served.apply([spec("a/cam", "two"), spec("b/cam", "one")])
+        clock.now += capture_server.RETRY_BASE
+        served.retry()
+        paths = {name: program.routes[0].path for name, program in replay.programs.items()}
+        assert paths == {"a/cam": "two", "b/cam": "one"}
+    finally:
+        replay.shutdown()
+
+
+def test_a_restart_lets_go_of_the_old_playback_before_it_loads(
+    tmp_path: Path, capture_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = {"name": "a/cam", "source": str(capture_file), "routes": [{"path": "a/main"}]}
+    replay = ReplayServer(host="127.0.0.1", port=0)
+    served = CaptureServer(replay, tmp_path / "programs.json", None)
+    load, held = replay_source.load, []
+
+    def watched(path: Path, **options: Any) -> Any:
+        held.append(set(replay.programs))
+        return load(path, **options)
+
+    monkeypatch.setattr(replay_source, "load", watched)
+    try:
+        served.apply([spec])
+        served.apply([{**spec, "run": 1}])
+        assert held == [set(), set()]
+        assert set(replay.programs) == {"a/cam"}
+    finally:
+        replay.shutdown()
+
+
+def test_a_missing_description_is_waited_for_too(
+    tmp_path: Path, capture_file: Path, clock: _Clock, failing: Any
+) -> None:
+    sdp = tmp_path / "cam.sdp"
+    served = failing(capture_file, sdp=str(sdp))
+    sdp.write_text(SDP_TEXT)
+    assert _seconds_until_served(served, clock, 60) is not None
 
 
 def test_views_report_exact_streams_on_the_capture_port() -> None:
