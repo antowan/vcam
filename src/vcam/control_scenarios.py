@@ -248,7 +248,8 @@ class ScenarioRuns:
             streams, _, gone = self._streams(planned.targets)
             if on and not streams:
                 raise _NotTaken("; ".join(gone))
-            ready = self._ready_command(found)[0].effects if on else None
+            wanted = self._ready_command(found)[0].effects if on else {}
+            ready = {key: effects for key, effects in wanted.items() if key in streams}
             command = PictureCommand(streams, PICTURE_ACTIONS[step.action], on, ready)
             return command, gone if on else []
 

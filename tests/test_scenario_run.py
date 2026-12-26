@@ -499,9 +499,8 @@ def test_a_stream_with_a_new_path_is_made_ready_again(
     renamed[0] = True
     assert [f["error"] for f in finished(client, run_id)["firings"]] == [None, None]
     first, off_, black, *_ = [c for c in commands.asked if isinstance(c, PictureCommand)]
-    assert first.ready is not None and first.ready.keys() == {SUB, GATE}
-    assert off_.ready is None
-    assert black.ready is not None and black.ready.keys() == {SUB, moved} == set(black.streams)
+    assert first.ready.keys() == {SUB, GATE} and off_.ready == {}
+    assert black.ready.keys() == {SUB, moved} == set(black.streams)
 
 
 def test_a_picture_step_whose_camera_is_gone_fails(

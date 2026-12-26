@@ -92,7 +92,8 @@ their rate, with their sound. The faulted copy of the stream shows them too.
   soon as it publishes, and one whose source is down as it comes back, with an `error` in the run. A `disconnect` that
   starts as an effect ends cuts its last second.
 - A stream has one effect at a time. When one starts as another ends, a few clean frames come between them.
-- When a source stalls, stream time stops with it: an effect that is due meanwhile comes with the next frames.
+- When a source stalls, stream time stops with it: an effect that is due meanwhile comes with the next frames, later
+  than the run says.
 - They need a stream that ffmpeg publishes in real time. A camera on a clock, a capture served as it is and a source
   with `realtime: false` are refused (`fixed_picture`); a capture's re-encoded stream is accepted.
 - They need these filters in ffmpeg: `format`, `noise`, `pixelize`, `limiter`, `lagfun` and `drawbox`. The usual builds

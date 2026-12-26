@@ -586,6 +586,29 @@ def test_streams_that_do_not_start_again_are_tried_again(
     assert restarted == ["gate/main", "live/main", "gate/main", "gate/main"]
 
 
+def test_a_stream_that_came_back_by_itself_is_left_alone(
+    engine: tuple[Supervisor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    supervisor, restarted = engine
+    act = supervisor._camera_action
+
+    def fails(key: tuple[int, str], action: str) -> None:
+        act(key, action)
+        raise SupervisorError("it failed to start")
+
+    monkeypatch.setattr(supervisor, "_camera_action", fails)
+    gate, lobby = (8554, "gate/main"), (8554, "lobby/main")
+    ready(supervisor, gate_main={BLACK})
+    supervisor._execute(PictureCommand((gate,), BLACK, True))
+    monkeypatch.setattr(supervisor, "_camera_action", act)
+    # The monitor starts it a moment later, with the effect that is on.
+    monkeypatch.setattr(ManagedProcess, "running", property(lambda self: self.name == "gate/main"))
+    restarted.clear()
+    supervisor._execute(PictureCommand((lobby,), BLACK, True, {lobby: frozenset({BLACK})}))
+    assert restarted == ["lobby/main"]
+    assert supervisor.effects[gate].on == {BLACK}
+
+
 def test_an_effect_makes_a_stream_with_a_new_path_ready(
     engine: tuple[Supervisor, list[str]],
 ) -> None:
@@ -594,11 +617,11 @@ def test_an_effect_makes_a_stream_with_a_new_path_ready(
     restarted.clear()
     gate, live, lobby = ((8554, name) for name in ("gate/main", "live/main", "lobby/main"))
     black = frozenset({BLACK})
-    supervisor._execute(PictureCommand((gate,), BLACK, True, {gate: black, live: black}))
+    supervisor._execute(PictureCommand((gate,), BLACK, True, {gate: black}))
     assert restarted == []
-    supervisor._execute(PictureCommand((lobby,), BLACK, True, {lobby: black, live: black}))
-    assert restarted == ["lobby/main", "gate/main"], "the others are not touched"
-    assert supervisor.effects[lobby].on == {BLACK}
+    supervisor._execute(PictureCommand((lobby,), BLACK, True, {lobby: black}))
+    assert restarted == ["lobby/main"], "the others are not touched"
+    assert [supervisor.effects[key].on for key in (gate, live, lobby)] == [{BLACK}, set(), {BLACK}]
 
 
 def test_a_switch_knows_the_part_of_the_file_that_is_skipped(

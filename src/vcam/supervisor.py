@@ -1150,15 +1150,14 @@ class Supervisor:
         result = StepResult(time.monotonic(), [])
         before = {key: stream.ready for key, stream in self.effects.items()}
         changed = {key for key in {*before, *wanted} if before.get(key) != wanted.get(key)}
-        changed |= self._not_back
-        self._not_back = set()
+        retried, self._not_back = self._not_back, set()
         self.effects = {
             key: StreamEffects(ready) if key in changed else self.effects[key]
             for key, ready in wanted.items()
         }
         for process, runtimes in self._publishers():
             keys = [camera_key(self.stack, runtime.camera) for runtime in runtimes]
-            if changed.isdisjoint(keys):
+            if changed.isdisjoint(keys) and (process.running or retried.isdisjoint(keys)):
                 continue
             process.picture = self._picture_switch([camera for camera, _ in process.outputs])
             for runtime in runtimes:
@@ -1173,7 +1172,10 @@ class Supervisor:
         return result
 
     def _switch_picture(self, command: PictureCommand) -> StepResult:
-        errors = self._make_ready(command.ready).errors if command.ready is not None else []
+        errors: list[str] = []
+        if not command.ready.keys() <= self.effects.keys():
+            others = {key: stream.ready for key, stream in self.effects.items()}
+            errors = self._make_ready({**others, **command.ready}).errors
         result = StepResult(time.monotonic(), errors)
         times = []
         for key in command.streams:
