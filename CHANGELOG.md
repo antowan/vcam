@@ -59,6 +59,10 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   time, records when each step really started and ended, and brings every stream
   back at the end, on a stop or when the engine stops. Capability
   `scenario-runs`.
+- **Picture effects in a scenario**: `black`, `noise`, `freeze` and `degrade`
+  change the picture of a stream while it plays. Its readers stay connected and
+  lose no frame. The streams concerned are encoded for the time of the run: they
+  start again as it starts, and once more as it ends.
 
 ### Changed
 

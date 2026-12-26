@@ -27,8 +27,19 @@ from .capture_host import (
     program_routes,
     served_copies,
 )
+from .commands import (
+    CameraCommand,
+    ClockCommand,
+    ControlCommand,
+    EngineCommand,
+    LinkCommand,
+    PictureCommand,
+    ReadyCommand,
+    StepResult,
+    StreamsCommand,
+)
 from .errors import SupervisorError, VcamError
-from .ffmpeg import build_sensor_command, effective_mode
+from .ffmpeg import effective_mode, encoded_for
 from .mediamtx import (
     UDP_BLOCK_SIZE,
     MediaMTXAPIError,
@@ -47,8 +58,9 @@ from .models import (
     SimulationSpec,
     StreamMode,
 )
+from .picture import PictureEffect, PictureSwitch, StreamEffects
 from .probe import MediaInfo, try_probe
-from .processes import DevicePublisher, LivePublisher, ManagedProcess
+from .processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess, Publisher
 from .reconcile import (
     CameraKey,
     MediaAdmission,
@@ -97,7 +109,17 @@ class CameraRuntime:
         if self.mode is not StreamMode.TRANSCODE:
             return None
         on_clock = self.camera.sync_group is not None
-        return encoders.resolve_known(self.camera.video, on_clock=on_clock)
+        return encoders.resolve_known(self._encoded().video, on_clock=on_clock)
+
+    def _encoded(self) -> CameraSpec:
+        """The camera as its ffmpeg publishes it, with the picture effects made ready."""
+        picture = self.process.picture if isinstance(self.process, ManagedProcess) else None
+        ready = picture.ready_on(self.camera.name) if picture is not None else ()
+        return encoded_for(self.camera, self.info, ready)
+
+    def refresh_mode(self) -> None:
+        """Say how the publisher serves the stream, once it or its source changed."""
+        self.mode = effective_mode(self._encoded(), self.info)
 
 
 @dataclass
@@ -216,88 +238,6 @@ class SimulationScheduler:
         self._next_event = now + self.spec.interval
 
 
-@dataclass
-class EngineCommand:
-    action: str  # "start" | "stop" | "restart"
-    future: Future = field(default_factory=Future)
-
-
-@dataclass
-class CameraCommand:
-    key: CameraKey
-    action: str  # "start" | "stop" | "restart"
-    future: Future = field(default_factory=Future)
-
-
-@dataclass
-class ClockCommand:
-    """One action on whole clocks (sync groups) and on free-running streams.
-
-    A clock stops, starts or restarts as a unit: a restart re-forms it on a new
-    epoch without touching anything else the engine serves.
-    """
-
-    groups: tuple[str, ...]
-    action: str  # "start" | "stop" | "restart"
-    streams: tuple[CameraKey, ...] = ()
-    captures: tuple[CameraKey, ...] = ()
-    """Capture programs, by port and name, that the action also reaches."""
-    future: Future = field(default_factory=Future)
-
-
-@dataclass
-class ApplyCommand:
-    """Make ``stack`` the running stack.
-
-    Granular unless ``full``: a full apply restarts the whole engine and is
-    the only way to apply a disruptive change.
-    """
-
-    stack: CameraStack
-    full: bool = False
-    before_apply: Callable[[], None] | None = None
-    renamed: tuple[CameraKey, CameraKey] | None = None
-    admission: MediaAdmission | None = None
-    future: Future = field(default_factory=Future)
-
-
-@dataclass(frozen=True)
-class StepResult:
-    """What a step of a scenario did: it acts on all it can, whatever fails."""
-
-    began: float
-    """When the engine began to act, on the monotonic clock."""
-    errors: list[str]
-
-
-@dataclass
-class StreamsCommand:
-    """One action on each of some streams and capture programs; a :class:`StepResult`."""
-
-    action: str  # "start" | "stop" | "restart"
-    streams: tuple[CameraKey, ...] = ()
-    captures: tuple[CameraKey, ...] = ()
-    future: Future = field(default_factory=Future)
-
-
-@dataclass
-class LinkCommand:
-    """Fault the links of some copies for a while; None gives a copy its own faults back.
-
-    Nothing restarts, and the configuration does not change: readers stay
-    connected, unless their link is reset. Its result is a :class:`StepResult`.
-    """
-
-    links: dict[str, LinkFault | None]
-    """By the name of the copy."""
-    future: Future = field(default_factory=Future)
-
-
-ControlCommand = (
-    EngineCommand | CameraCommand | ClockCommand | ApplyCommand | StreamsCommand | LinkCommand
-)
-
-
 class ApplyError(SupervisorError):
     """Some changes of a granular apply failed; the others took effect."""
 
@@ -359,6 +299,10 @@ class Supervisor:
         self.held_groups: set[str] = set()
         # Faults set on copies for a while, apart from the configuration.
         self.link_faults: dict[str, LinkFault] = {}
+        # Picture effects that streams can get for a while, apart from it too.
+        self.effects: dict[CameraKey, StreamEffects] = {}
+        self._not_back: set[CameraKey] = set()
+        """Streams whose publisher did not start again as their effects changed."""
         # Epochs of scenes whose members are all replays, chosen on first use.
         self.scene_epochs: dict[str, int] = {}
         self._capture_periods: dict[tuple[Path, Path | None, tuple[int, ...]], float] = {}
@@ -724,19 +668,21 @@ class Supervisor:
             read_url_with_credentials=self.stack.read_url(camera),
             process=publisher,
         )
+        if isinstance(publisher, ManagedProcess):
+            runtime.refresh_mode()
         if camera.simulation.mode is SimulationMode.FLAKY and not reused:
             runtime.scheduler = SimulationScheduler(runtime, camera.simulation, time.monotonic())
         return runtime
 
     def _publisher(
         self, cameras: list[CameraSpec], info: MediaInfo | None, instance: ServerInstance
-    ) -> ManagedProcess:
+    ) -> Publisher:
         """One ffmpeg publishing ``cameras``: one camera, or every stream of a sensor."""
         outputs = [(camera, self.stack.publish_url(camera)) for camera in cameras]
         first = cameras[0]
         name = first.name if len(cameras) == 1 else f"sensor {first.sensor}"
         if first.is_device:
-            return DevicePublisher(
+            publisher: Publisher = DevicePublisher(
                 first,
                 outputs[0][1],
                 devices=devices.configure(self.ffmpeg),
@@ -747,8 +693,8 @@ class Supervisor:
                 outputs=outputs,
                 name=name,
             )
-        if first.is_live:
-            return LivePublisher(
+        elif first.is_live:
+            publisher = LivePublisher(
                 first,
                 outputs[0][1],
                 ffmpeg=self.ffmpeg,
@@ -758,13 +704,24 @@ class Supervisor:
                 outputs=outputs,
                 name=name,
             )
-        return ManagedProcess(
-            name=name,
-            kind="publisher",
-            command=build_sensor_command(
-                outputs, info=info, ffmpeg=self.ffmpeg, log_level=self.ffmpeg_log_level
-            ),
-        )
+        else:
+            publisher = FilePublisher(
+                outputs,
+                info=info,
+                ffmpeg=self.ffmpeg,
+                log_level=self.ffmpeg_log_level,
+                name=name,
+            )
+        publisher.picture = self._picture_switch(cameras)
+        return publisher
+
+    def _picture_switch(self, cameras: list[CameraSpec]) -> PictureSwitch | None:
+        """The switch of one ffmpeg publishing ``cameras``; None when none can get an effect."""
+        keys = {camera.name: camera_key(self.stack, camera) for camera in cameras}
+        streams = {name: self.effects[key] for name, key in keys.items() if key in self.effects}
+        if not streams:
+            return None
+        return PictureSwitch(list(keys), streams, cameras[0].start_offset)
 
     def run(self) -> int:
         """Start everything and block until interrupted. Returns an exit code."""
@@ -901,7 +858,7 @@ class Supervisor:
             for runtime in self.runtimes:
                 if isinstance(runtime.process, LivePublisher):
                     runtime.info = runtime.process.info
-                    runtime.mode = effective_mode(runtime.camera, runtime.info)
+                    runtime.refresh_mode()
                 if runtime.scheduler is not None:
                     runtime.scheduler.tick(now)
 
@@ -938,11 +895,11 @@ class Supervisor:
                 wanted = set(host.programs) if names is None else names & set(host.programs)
                 host.wait_applied(wanted, timeout, self._stop)
 
-    def _publishers(self) -> list[tuple[ManagedProcess, list[CameraRuntime]]]:
+    def _publishers(self) -> list[tuple[Publisher, list[CameraRuntime]]]:
         """Each ffmpeg publisher once, with the runtimes it publishes (several for a sensor)."""
-        publishers: dict[int, tuple[ManagedProcess, list[CameraRuntime]]] = {}
+        publishers: dict[int, tuple[Publisher, list[CameraRuntime]]] = {}
         for runtime in self.runtimes:
-            if isinstance(runtime.process, ManagedProcess):
+            if isinstance(runtime.process, Publisher):
                 entry = publishers.setdefault(id(runtime.process), (runtime.process, []))
                 entry[1].append(runtime)
         return list(publishers.values())
@@ -1052,6 +1009,10 @@ class Supervisor:
             return self._act_on_each(command)
         if isinstance(command, LinkCommand):
             return self._fault_links(command.links)
+        if isinstance(command, ReadyCommand):
+            return self._make_ready(command.effects)
+        if isinstance(command, PictureCommand):
+            return self._switch_picture(command)
         if command.before_apply is not None:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:
@@ -1183,6 +1144,70 @@ class Supervisor:
             if late := self._wait_for_links(set(links)):
                 result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
         return result
+
+    def _make_ready(self, wanted: dict[CameraKey, frozenset[PictureEffect]]) -> StepResult:
+        """Give the publishers the effects of ``wanted``; those that change start again."""
+        result = StepResult(time.monotonic(), [])
+        before = {key: stream.ready for key, stream in self.effects.items()}
+        changed = {key for key in {*before, *wanted} if before.get(key) != wanted.get(key)}
+        retried, self._not_back = self._not_back, set()
+        self.effects = {
+            key: StreamEffects(ready) if key in changed else self.effects[key]
+            for key, ready in wanted.items()
+        }
+        for process, runtimes in self._publishers():
+            keys = [camera_key(self.stack, runtime.camera) for runtime in runtimes]
+            if changed.isdisjoint(keys) and (process.running or retried.isdisjoint(keys)):
+                continue
+            process.picture = self._picture_switch([camera for camera, _ in process.outputs])
+            for runtime in runtimes:
+                runtime.refresh_mode()
+            if process.held or process.suspended:
+                continue  # It takes them as it starts.
+            try:
+                self._camera_action(keys[0], "restart")
+            except (LookupError, OSError, VcamError) as exc:
+                self._not_back.update(keys)
+                result.errors.append(str(exc))
+        return result
+
+    def _switch_picture(self, command: PictureCommand) -> StepResult:
+        errors: list[str] = []
+        if not command.ready.keys() <= self.effects.keys():
+            others = {key: stream.ready for key, stream in self.effects.items()}
+            errors = self._make_ready({**others, **command.ready}).errors
+        result = StepResult(time.monotonic(), errors)
+        times = []
+        for key in command.streams:
+            runtime = self.runtime_for(key)
+            process = runtime.process if runtime is not None else None
+            if (
+                not isinstance(process, Publisher)
+                or (picture := process.picture) is None
+                or command.effect not in picture.ready_on(key[1])
+            ):
+                if command.on:
+                    result.errors.append(f"{key[1]!r} on port {key[0]} cannot get this effect now")
+                elif key in self.effects:
+                    # Its next publisher must not start with it.
+                    self.effects[key].on.discard(command.effect)
+                continue
+            at = picture.switch(key[1], command.effect, command.on)
+            if at is not None:
+                times.append(at)
+            elif command.on and not process.returning:
+                result.errors.append(f"{key[1]!r} on port {key[0]} is not publishing now")
+        return dataclasses.replace(result, began=min(times, default=result.began))
+
+    def not_ready(self) -> dict[str, str]:
+        """The streams with picture effects whose publisher is not back yet, and what it said."""
+        return {
+            runtime.camera.name: process.said()
+            for process, runtimes in self._publishers()
+            if process.picture is not None and not (process.held or process.suspended)
+            if not (process.running and process.picture.publishing)
+            for runtime in runtimes
+        }
 
     def _wait_for_links(self, names: set[str]) -> list[str]:
         """Give the capture servers a moment to serve copies as asked; those they do not."""

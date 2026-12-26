@@ -11,6 +11,7 @@ import pytest
 from ruamel.yaml.comments import CommentedMap
 
 from captures import rtp_series, write_udp_capture
+from vcam.commands import ClockCommand
 from vcam.config import parse_stack_text, replays_to_cameras
 from vcam.config_store import ConfigDocument, ConfigStore
 from vcam.control import Controller
@@ -19,7 +20,7 @@ from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack
 from vcam.probe import MediaInfo
 from vcam.reconcile import AdmissionFailed, plan_changes, preflight
-from vcam.supervisor import ClockCommand, Supervisor
+from vcam.supervisor import Supervisor
 from vcam.synchronized import CopySource
 
 pytest.importorskip("fastapi")

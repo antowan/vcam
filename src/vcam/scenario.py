@@ -9,8 +9,8 @@ each step acts on, and every reason why the scenario could not run there.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Annotated, Any, Literal
 
@@ -25,9 +25,10 @@ from pydantic import (
 )
 
 from .errors import ConfigError
-from .model_v2 import CameraV2, StackV2, StreamSpec
+from .model_v2 import MEDIA_PATHS_DOC, CameraV2, StackV2, StreamSpec
 from .models import CAMERA_NAME_RE
 from .netfaults import NetworkFaults
+from .picture import PictureEffect
 
 MAX_DURATION = 7 * 86_400.0
 #: Steps as written, and steps as fired once their repeats are counted.
@@ -94,10 +95,20 @@ class Action(str, Enum):
     """The faulted copy's link goes silent; connections stay open."""
     RESET = "reset"
     """The faulted copy's connections are reset, and new ones refused."""
+    BLACK = "black"
+    """The picture is black; the stream goes on, as in the three actions below."""
+    NOISE = "noise"
+    """The picture is covered with noise."""
+    FREEZE = "freeze"
+    """The picture stays as it was."""
+    DEGRADE = "degrade"
+    """The picture is made of large blocks."""
 
 
 #: The actions on a stream's faulted copy. The others act on the stream itself.
 NETWORK_ACTIONS = frozenset({Action.NETWORK, Action.STALL, Action.RESET})
+#: The actions on the picture of a stream, which its publisher has to be ready for.
+PICTURE_ACTIONS = {Action(effect.value): effect for effect in PictureEffect}
 
 
 class Repeat(BaseModel):
@@ -310,6 +321,19 @@ class Checked:
 
     steps: list[PlannedStep]
     problems: list[Problem]
+    restarts: list[str] = field(default_factory=list)
+    """The streams that start again as a run starts, to be ready for its picture
+    effects, and once more as it ends."""
+
+    @property
+    def effects(self) -> dict[Target, frozenset[PictureEffect]]:
+        """The picture effects that each stream has to be ready for."""
+        found: dict[Target, set[PictureEffect]] = {}
+        for step in self.steps:
+            if (effect := PICTURE_ACTIONS.get(step.action)) is not None:
+                for target in step.targets:
+                    found.setdefault(target, set()).add(effect)
+        return {target: frozenset(effects) for target, effects in found.items()}
 
 
 class _Check:
@@ -340,7 +364,17 @@ class _Check:
         ]
         # In the order of the file.
         self._found.sort(key=lambda found: found[0])
-        return Checked(steps, [problem for _, problem in self._found])
+        checked = Checked(steps, [problem for _, problem in self._found])
+        return replace(checked, restarts=self._restarts(checked.effects))
+
+    def _restarts(self, targets: Iterable[Target]) -> list[str]:
+        """``targets``, with the streams that come from the same programs."""
+        names = []
+        for camera_id, name in targets:
+            camera = self.cameras[camera_id]
+            stream = next(item for item in camera.streams if item.name == name)
+            names += [f"{camera_id}/{s.name}" for s in self.stack.published_with(camera, stream)]
+        return list(dict.fromkeys(names))
 
     def _problem(self, index: int, field: str, code: str, message: str) -> None:
         self._found.append((index, Problem(f"steps.{index}.{field}", code, message)))
@@ -387,6 +421,7 @@ class _Check:
         chosen = set(targets)
         without_copy: list[str] = []
         down: list[str] = []
+        fixed: list[str] = []
         for camera_id, name in targets:
             camera = self.cameras[camera_id]
             stream = next(item for item in camera.streams if item.name == name)
@@ -396,7 +431,9 @@ class _Check:
                 continue
             if (status := self.status(camera, stream, copy)) != "running":
                 down.append(f"{label} ({status})")
-            if copy:
+            if step.action in PICTURE_ACTIONS and (why := self._fixed_picture(camera, stream)):
+                fixed.append(f"{label} ({why})")
+            if copy or step.action in PICTURE_ACTIONS:
                 continue
             others = [
                 f"{camera_id}/{other.name}"
@@ -417,9 +454,22 @@ class _Check:
                 "add `network: {}` to the stream"
             )
             self._problem(index, "targets", "no_network_copy", message)
+        if fixed:
+            message = f"the picture cannot change: {', '.join(fixed)} (see {MEDIA_PATHS_DOC})"
+            self._problem(index, "targets", "fixed_picture", message)
         if down:
             what = "faulted copy not running" if copy else "not running"
             self._problem(index, "targets", "not_running", f"{what}: {', '.join(down)}")
+
+    def _fixed_picture(self, camera: CameraV2, stream: StreamSpec) -> str | None:
+        """Why no effect can be switched while the stream plays, if that is so."""
+        path = self.stack.media_path(camera, stream)
+        if path == "clock":
+            return "on a clock"
+        if path == "capture":
+            return "served as captured: target a re-encoded stream"
+        # Its stream time runs ahead of the commands.
+        return None if camera.sensor(stream.sensor).realtime else "realtime: false"
 
     def _check_end(self, index: int, step: Step) -> None:
         """A step must fit in the scenario, each time it fires."""

@@ -886,9 +886,9 @@ def test_shared_sensor_runs_one_ffmpeg_and_one_upstream_session(tmp_path: Path) 
     """Phase 2c: each sensor's streams come from one ffmpeg reading its source once."""
     import random
 
+    from vcam.commands import ApplyCommand
     from vcam.config import parse_stack_text
     from vcam.mediamtx import MediaMTXClient
-    from vcam.supervisor import ApplyCommand
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")
@@ -1304,10 +1304,10 @@ def test_scene_replay_plays_on_the_camera_clock(tmp_path: Path) -> None:
     import random
 
     from vcam import replay_source
+    from vcam.commands import ClockCommand
     from vcam.config import parse_stack_text
     from vcam.pcap import PcapWriter
     from vcam.replay_timeline import scene_loop_length
-    from vcam.supervisor import ClockCommand
 
     if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
         pytest.fail("ffmpeg and ffprobe are required for VCAM_LIVE_TESTS=1")

@@ -17,13 +17,14 @@ from urllib.parse import urlsplit
 import pytest
 import typer
 
+from vcam.commands import EngineCommand
 from vcam.config import parse_stack_text
 from vcam.config_store import ConfigStore
 from vcam.control import Controller, config_ownership, read_descriptor, read_token_file
 from vcam.control_client import ControlClient, ControlClientError
 from vcam.errors import SupervisorError
 from vcam.models import ControlSpec
-from vcam.supervisor import ApplyError, EngineCommand, ManagedProcess, Supervisor
+from vcam.supervisor import ApplyError, ManagedProcess, Supervisor
 
 pytest.importorskip("fastapi")
 pytest.importorskip("uvicorn")

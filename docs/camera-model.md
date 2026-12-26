@@ -302,6 +302,7 @@ What each path supports:
 | `encoder: auto` | First usable hardware encoder, else software | Software encoder, else the first usable hardware one ([Encoders](#encoders)) | No encoding |
 | Pixel effects (`noise`, `degraded`, `blackout`, `filters`) | Yes, live | Rendered once into a cache | No: effects make every stream of the sensor derived |
 | Timing effects (`frozen`, `stutter`, `flaky`) | Yes | No | No |
+| Picture effects during a [scenario](scenarios.md#picture-effects) | Yes, encoded for the run | No | No |
 | Audio (`audio: true`) | Yes | No | Every track of the capture, as recorded |
 | Publish over UDP (`transport: udp`) | Yes | No: TCP only | Not applicable: no publish leg |
 | `loop: false`, `realtime: false`, `start_offset` | Yes, for files | No | No: a capture always loops in real time |

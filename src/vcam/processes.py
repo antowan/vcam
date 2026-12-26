@@ -19,8 +19,9 @@ from dataclasses import dataclass, field
 
 from .devices import DeviceError, Devices, Opened, stream_video
 from .errors import ProbeError
-from .ffmpeg import build_sensor_command
-from .models import CameraSpec
+from .ffmpeg import NOISE_BITRATE, build_sensor_command
+from .models import CameraSpec, VideoSettings
+from .picture import PictureEffect, PictureSwitch
 from .probe import MediaInfo, probe
 from .sources import display_source, redact_text
 
@@ -93,11 +94,14 @@ class ManagedProcess:
     """Runs before every spawn (including monitor restarts), while the child is down."""
     tail: deque[str] = field(default_factory=lambda: deque(maxlen=TAIL_LINES), repr=False)
     """The child's last lines of output, credentials redacted."""
+    picture: PictureSwitch | None = field(default=None, repr=False)
+    """Switches the picture effects ready in ``command``, if there are any."""
     _reader: threading.Thread | None = field(default=None, repr=False)
 
     @property
     def running(self) -> bool:
-        return self.process is not None and self.process.poll() is None
+        process = self.process  # Read once: another thread may ask as this one sees it exit.
+        return process is not None and process.poll() is None
 
     @property
     def pid(self) -> int | None:
@@ -117,7 +121,7 @@ class ManagedProcess:
                 self.command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if self.picture is None else subprocess.PIPE,
                 env={**os.environ, **self.env} if self.env else None,
             )
         except OSError as exc:
@@ -129,17 +133,25 @@ class ManagedProcess:
 
         self.started_at = time.monotonic()
         self.tail.clear()
-        self._reader = threading.Thread(target=self._pump_output, args=(self.process,), daemon=True)
+        taken = self.picture.attach(self.process.stdin) if self.picture is not None else None
+        self._reader = threading.Thread(
+            target=self._pump_output, args=(self.process, taken), daemon=True
+        )
         self._reader.start()
         logger.info("%s: started (pid %s)", self.name, self.process.pid)
         return True
 
-    def _pump_output(self, process: subprocess.Popen) -> None:
+    def _pump_output(
+        self, process: subprocess.Popen, taken: Callable[[str], bool] | None = None
+    ) -> None:
+        """Log what the child says, but for the lines that ``taken`` takes."""
         stream = process.stdout
         if stream is None:
             return
         for raw in stream:
             line = raw.decode("utf-8", errors="replace").rstrip()
+            if taken is not None and taken(line):
+                continue
             for arg in self.command:
                 if display_source(arg) != arg:
                     line = line.replace(arg, display_source(arg))
@@ -180,10 +192,68 @@ class ManagedProcess:
                 self.process.wait()
             except OSError:
                 pass
+        if self.process.stdin is not None:
+            with contextlib.suppress(OSError):
+                self.process.stdin.close()
         self.process = None
 
 
-class LivePublisher(ManagedProcess):
+class Publisher(ManagedProcess):
+    """An ffmpeg that publishes ``outputs``: one stream, or every stream of a sensor."""
+
+    def __init__(self, name: str, outputs: list[tuple[CameraSpec, str]]) -> None:
+        super().__init__(name=name, command=[], kind="publisher")
+        self.outputs = outputs
+
+    @property
+    def effects(self) -> dict[int, frozenset[PictureEffect]]:
+        """The picture effects that the command must have, by output."""
+        return self.picture.ready if self.picture is not None else {}
+
+    @property
+    def returning(self) -> bool:
+        """Whether it was started and nothing has gone wrong since."""
+        return self.running
+
+    def said(self) -> str:
+        """Why it does not publish, as far as it says: its last lines, credentials redacted."""
+        return "; ".join(list(self.tail)[-3:])
+
+
+class FilePublisher(Publisher):
+    """Publishes a file. Its command is built at every start, with the effects of the moment."""
+
+    def __init__(
+        self,
+        outputs: list[tuple[CameraSpec, str]],
+        *,
+        info: MediaInfo | None,
+        ffmpeg: str,
+        log_level: str,
+        name: str,
+    ) -> None:
+        super().__init__(name, outputs)
+        self.info = info
+        self.ffmpeg = ffmpeg
+        self.log_level = log_level
+        self.command = self._command()
+
+    def start(self) -> bool:
+        if not self.running:
+            self.command = self._command()
+        return super().start()
+
+    def _command(self) -> list[str]:
+        return build_sensor_command(
+            self.outputs,
+            info=self.info,
+            ffmpeg=self.ffmpeg,
+            log_level=self.log_level,
+            effects=self.effects,
+        )
+
+
+class LivePublisher(Publisher):
     """Probe asynchronously before connecting; outages do not spend the restart budget."""
 
     def __init__(
@@ -198,11 +268,10 @@ class LivePublisher(ManagedProcess):
         outputs: list[tuple[CameraSpec, str]] | None = None,
         name: str | None = None,
     ) -> None:
-        super().__init__(name=name or camera.name, command=[], kind="publisher")
+        # Every stream this upstream session publishes; one unless a sensor is shared.
+        super().__init__(name or camera.name, outputs or [(camera, target_url)])
         self.camera = camera
         self.target_url = target_url
-        #: Every stream this upstream session publishes; one unless a sensor is shared.
-        self.outputs = outputs or [(camera, target_url)]
         self.ffmpeg = ffmpeg
         self.ffprobe = ffprobe
         self.log_level = log_level
@@ -244,6 +313,14 @@ class LivePublisher(ManagedProcess):
             self._source_error = str(exc)
         finally:
             self._source_done.set()
+
+    @property
+    def returning(self) -> bool:
+        looking = self._source_thread is not None and not self.source_failures
+        return self.running or looking
+
+    def said(self) -> str:
+        return redact_text(self._source_error or "") or super().said()
 
     def tick(self, now: float) -> None:
         if self.held:
@@ -298,7 +375,11 @@ class LivePublisher(ManagedProcess):
 
     def _command(self) -> list[str]:
         return build_sensor_command(
-            self.outputs, info=self.info, ffmpeg=self.ffmpeg, log_level=self.log_level
+            self.outputs,
+            info=self.info,
+            ffmpeg=self.ffmpeg,
+            log_level=self.log_level,
+            effects=self.effects,
         )
 
     def _wait_for_source(self, now: float, error: str) -> None:
@@ -389,12 +470,21 @@ class DevicePublisher(LivePublisher):
             self.opened, self._source_error = opened, error
         done.set()
 
+    def _videos(self) -> list[VideoSettings]:
+        """The settings of each stream; its bitrate must not smooth the noise of a run."""
+        return [
+            camera.video.model_copy(update={"bitrate": NOISE_BITRATE})
+            if camera.video.bitrate is None and PictureEffect.NOISE in self.effects.get(output, ())
+            else camera.video
+            for output, (camera, _) in enumerate(self.outputs)
+        ]
+
     def _command(self) -> list[str]:
         assert self.opened is not None
         fmt = self.opened.format
         outputs = [
-            (camera.model_copy(update={"video": stream_video(camera.video, fmt)}), url)
-            for camera, url in self.outputs
+            (camera.model_copy(update={"video": stream_video(video, fmt)}), url)
+            for (camera, url), video in zip(self.outputs, self._videos(), strict=True)
         ]
         self._delivered = False
         return build_sensor_command(
@@ -402,6 +492,7 @@ class DevicePublisher(LivePublisher):
             ffmpeg=self.ffmpeg,
             log_level=self.log_level,
             input_args=self.opened.input_args,
+            effects=self.effects,
         )
 
     def tick(self, now: float) -> None:
@@ -457,7 +548,7 @@ class DevicePublisher(LivePublisher):
     def _last_lines(self) -> str:
         if self._reader is not None:
             self._reader.join(timeout=1.0)
-        return "; ".join(list(self.tail)[-3:])
+        return Publisher.said(self)
 
     def stop(self, timeout: float = 5.0) -> None:
         if self.running and not self._delivered:

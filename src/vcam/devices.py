@@ -27,6 +27,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol
 
+from .encoders import default_bitrate
 from .models import SensorFormat, VideoSettings
 from .sources import DEVICE_SCHEME, device_id
 
@@ -476,15 +477,6 @@ def format_problem(formats: Sequence[DeviceFormat], wanted: SensorFormat | None)
         if known and not any(wanted.pixel_format in f.pixel_formats for f in known):
             return f"the device offers no pixel format {wanted.pixel_format} at that size"
     return None
-
-
-def default_bitrate(height: int) -> str:
-    """4M at 1080p, 2M at 720p, 800k below."""
-    if height >= 1080:
-        return "4M"
-    if height >= 720:
-        return "2M"
-    return "800k"
 
 
 def stream_video(video: VideoSettings, fmt: SensorFormat) -> VideoSettings:

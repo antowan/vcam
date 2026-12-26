@@ -23,13 +23,14 @@ from vcam.capture_host import (
     served_copies,
 )
 from vcam.capture_server import spec_hash, write_json
+from vcam.commands import LinkCommand, StepResult
 from vcam.config import ConfigError, parse_stack_text
 from vcam.control_v2 import CAPABILITIES, V2Views, camera_document, impact
 from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack, ServerSpec
 from vcam.netfaults import NetworkFaults, OutageMode
 from vcam.reconcile import plan_changes
-from vcam.supervisor import LinkCommand, ManagedProcess, StepResult, Supervisor
+from vcam.supervisor import ManagedProcess, Supervisor
 
 
 def stack(*cameras: dict[str, Any], **extra: Any) -> StackV2:

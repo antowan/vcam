@@ -181,7 +181,7 @@ def test_a_repeat_that_ends_with_the_scenario_fits() -> None:
         ([step(repeat={"every": "30s"})], "must be longer than `for`"),
         ([step(**{"for": None}, repeat={"every": "5m"})], "needs `for`"),
         ([step(action="restart")], "a restart has no `for`"),
-        ([step(action="freeze")], "'disconnect', 'restart', 'network', 'stall' or 'reset'"),
+        ([step(action="burn")], "'reset', 'black', 'noise', 'freeze' or 'degrade'"),
         ([step(action="network")], "needs `faults`"),
         ([step(action="network", faults={})], "at least one fault"),
         ([step(action="network", faults={"seed": 4})], "at least one fault"),
@@ -389,6 +389,52 @@ cameras:
     assert checked(step(targets=["pair/b"]), stack=clocked)["ok"]
 
 
+def test_a_run_says_which_streams_its_picture_effects_restart() -> None:
+    assert checked(step(targets=["lobby/sub"], action="stall"))["restarts"] == []
+    found = checked(
+        step(targets=["lobby/sub"], action="black"),
+        step(targets=["gate"], action="freeze"),
+        step(targets=["gate"], action="noise", at="10m"),
+        step(targets=["left"], action="disconnect"),
+    )
+    assert found["ok"], "a picture changes alone, whatever the stream is published with"
+    # Both streams of the sensor, whose ffmpeg gets the filters.
+    assert found["restarts"] == ["lobby/main", "lobby/sub", "gate/main"]
+
+
+def test_a_picture_that_no_ffmpeg_encodes_cannot_change() -> None:
+    stack = """\
+version: 2
+cameras:
+  - id: site
+    sensors: [{id: main, source: site.pcap}]
+    streams:
+      - {name: exact, sensor: main}
+      - {name: small, sensor: main, mode: transcode}
+  - id: left
+    sensors: [{id: main, source: left.mp4}]
+    streams: [{name: main, sensor: main}]
+  - id: right
+    sensors: [{id: main, source: right.mp4}]
+    streams: [{name: main, sensor: main}]
+scenes: [{id: yard, cameras: [left, right]}]
+"""
+    found = checked(step(targets=["site", "left"], action="black"), stack=stack)
+    assert codes(found) == [("steps.0.targets", "fixed_picture")]
+    assert found["problems"][0]["message"] == (
+        "the picture cannot change: site/exact (served as captured: target a re-encoded stream), "
+        "left/main (on a clock) (see Media paths in docs/camera-model.md)"
+    )
+    # Read faster than it plays, a file has no time to switch at.
+    alone = stack.replace("cameras: [left, right]", "cameras: [left]")
+    fast = alone.replace("source: right.mp4", "source: right.mp4, realtime: false")
+    found = checked(step(targets=["right"], action="freeze"), stack=fast)
+    assert codes(found) == [("steps.0.targets", "fixed_picture")]
+    assert "right/main (realtime: false)" in found["problems"][0]["message"]
+    # Alone in its scene, a camera is on no clock.
+    assert checked(step(targets=["site/small", "left"], action="black"), stack=alone)["ok"]
+
+
 def test_streams_that_have_a_publisher_of_their_own_stop_alone() -> None:
     stack = """\
 version: 2
@@ -577,6 +623,10 @@ def test_the_command_checks_a_file(
             passed = run()
             assert passed.exit_code == 0, passed.output
             assert "can run on this engine" in passed.output
+            assert "start again" not in passed.output
+            file.write_text(SCENARIO.replace("disconnect", "black"), encoding="utf-8")
+            assert "once more as it ends: " in run().output
+            file.write_text(SCENARIO, encoding="utf-8")
             assert json.loads(run("--json").output)["ok"] is True
 
         # Steps count from one, as in the messages.

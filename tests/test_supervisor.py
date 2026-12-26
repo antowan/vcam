@@ -12,9 +12,10 @@ from typing import Any
 
 import pytest
 
+from vcam.commands import StepResult, StreamsCommand
 from vcam.models import AuthSpec, CameraSpec, CameraStack, StreamMode
 from vcam.processes import BACKOFF_MAX
-from vcam.supervisor import ManagedProcess, StepResult, StreamsCommand, Supervisor, SupervisorError
+from vcam.supervisor import ManagedProcess, Supervisor, SupervisorError
 
 
 @pytest.fixture
