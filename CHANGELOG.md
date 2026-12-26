@@ -27,6 +27,15 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-27
+
+A test bench: scenarios of timed faults across cameras, run by the engine under
+the same conditions each time, with a record of what every stream sent and what
+every reader got.
+
+Before upgrading: the engine now reads every running stream back on its own
+machine to measure it. Set `control.stream_metrics: false` to turn that off.
+
 ### Added
 
 - **What each reader gets, on the engine's own RTSP port.** The state of a
@@ -73,7 +82,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   The random faults of a `network` step repeat from run to run, from the `seed`
   of the scenario. `rewinds` in the run and its check names the streams that
   start again.
-
 - **New readers turned away for a while**, those connected playing on: `refuse`
   (503, on a faulted copy or a stream served as captured) and `fail-auth` (401,
   on any stream). As steps of a scenario, as camera actions with a duration, and
@@ -955,7 +963,8 @@ separate qualification; these results are not a universal synchronization SLA.
 ---
 
 <!-- version diff links ────────────────────────────────────────────────────── -->
-[Unreleased]: https://github.com/antowan/vcam/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/antowan/vcam/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/antowan/vcam/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/antowan/vcam/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/antowan/vcam/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/antowan/virtual-rtsp-camera/compare/v0.11.0...v0.12.0
