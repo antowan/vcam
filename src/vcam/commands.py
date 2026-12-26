@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
@@ -52,7 +52,9 @@ class ApplyCommand:
     stack: CameraStack
     full: bool = False
     before_apply: Callable[[], None] | None = None
-    renamed: tuple[CameraKey, CameraKey] | None = None
+    moved: Mapping[CameraKey, Collection[CameraKey]] = field(default_factory=dict)
+    """Where streams and capture programs are served from now on, by where they were:
+    what is stopped stays stopped there."""
     admission: MediaAdmission | None = None
     future: Future = field(default_factory=Future)
 

@@ -13,7 +13,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -68,6 +68,7 @@ from .reconcile import (
     capture_memory_rejections,
     enabled_by_key,
     file_stamp,
+    moved_holds,
     plan_changes,
     publishing,
     scope,
@@ -1022,9 +1023,9 @@ class Supervisor:
             return self._switch_picture(command)
         if command.before_apply is not None:
             command.before_apply()
-        if command.renamed and command.renamed[0] in self.held_keys:
-            self.held_keys.add(command.renamed[1])
-        return self._apply(command.stack, full=command.full, admission=command.admission)
+        return self._apply(
+            command.stack, full=command.full, moved=command.moved, admission=command.admission
+        )
 
     def _engine_stop(self) -> None:
         """Stop serving but keep the loop (and the control API) alive."""
@@ -1299,25 +1300,31 @@ class Supervisor:
         return {"clock": name, "state": state, "epoch_ns": group.epoch_ns or None}
 
     def _apply(
-        self, stack: CameraStack, *, full: bool, admission: MediaAdmission | None = None
+        self,
+        stack: CameraStack,
+        *,
+        full: bool,
+        moved: Mapping[CameraKey, Collection[CameraKey]] | None = None,
+        admission: MediaAdmission | None = None,
     ) -> dict[str, Any]:
         stack = CameraStack.model_validate(stack.model_dump())
 
-        def forget_dropped_holds() -> None:
+        def update_holds() -> None:
             # Only once the change is accepted: a refused apply keeps every hold.
-            self.held_keys &= {camera_key(stack, c) for c in stack.enabled_cameras} | {
-                (r.port, r.name) for r in stack.enabled_replays if r.capture
-            }
+            self.held_keys = moved_holds(self.held_keys, moved or {}) & (
+                {camera_key(stack, c) for c in stack.enabled_cameras}
+                | {(r.port, r.name) for r in stack.enabled_replays if r.capture}
+            )
             self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
 
         if self.engine_state == "failed":
-            forget_dropped_holds()
+            update_holds()
             self.stack = stack
             self._engine_start(admission)
             return {"mode": "recovered", "engine": self.engine_state}
         if self.engine_state != "running":
             # Nothing is serving: the next engine start picks the stack up.
-            forget_dropped_holds()
+            update_holds()
             self.stack = stack
             return {"mode": "stored", "engine": self.engine_state}
         plan = plan_changes(self.stack, stack)
@@ -1352,7 +1359,7 @@ class Supervisor:
                 raise SupervisorError(
                     "change needs a full apply: " + "; ".join(plan.engine_reasons)
                 )
-            forget_dropped_holds()
+            update_holds()
             self._engine_stop()
             self.stack = stack
             self._engine_start(admission)
@@ -1362,7 +1369,7 @@ class Supervisor:
             raise SupervisorError(
                 "change needs a confirmed apply: " + "; ".join(plan.disruptive_reasons)
             )
-        forget_dropped_holds()
+        update_holds()
         failures: dict[str, str] = {}
         current = {camera_key(stack, c): c for c in stack.enabled_cameras}
         reformed = set(plan.reformed)

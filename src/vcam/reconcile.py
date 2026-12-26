@@ -7,7 +7,7 @@ plus an addition.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -32,6 +32,19 @@ def camera_key(stack: CameraStack, camera: CameraSpec) -> CameraKey:
 
 def enabled_by_key(stack: CameraStack) -> dict[CameraKey, CameraSpec]:
     return {camera_key(stack, camera): camera for camera in stack.enabled_cameras}
+
+
+def moved_holds(
+    held: Collection[CameraKey], moved: Mapping[CameraKey, Collection[CameraKey]]
+) -> set[CameraKey]:
+    """What is stopped once streams have ``moved``: a stop follows its stream.
+
+    A place that a moved stream takes over is that stream's from now on: the
+    stop of whatever was there before does not apply to it.
+    """
+    taken = {key for keys in moved.values() for key in keys}
+    kept = {key for key in held if key not in moved and key not in taken}
+    return kept.union(*(moved[key] for key in held if key in moved))
 
 
 @dataclass(frozen=True)

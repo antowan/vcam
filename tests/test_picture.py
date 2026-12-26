@@ -6,7 +6,6 @@ import io
 import os
 import re
 import sys
-import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -28,7 +27,13 @@ from vcam.models import (
 )
 from vcam.picture import PictureEffect, PictureSwitch, StreamEffects, effect_filters
 from vcam.probe import MediaInfo
-from vcam.processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess
+from vcam.processes import (
+    DevicePublisher,
+    FilePublisher,
+    LivePublisher,
+    ManagedProcess,
+    SourceCheck,
+)
 from vcam.supervisor import Supervisor, SupervisorError
 
 BLACK, NOISE, FREEZE, DEGRADE = (PictureEffect(n) for n in ("black", "noise", "freeze", "degrade"))
@@ -522,7 +527,7 @@ def test_a_stream_that_is_coming_back_gets_the_effect_as_it_does(
         return result.errors
 
     monkeypatch.setattr(ManagedProcess, "running", property(lambda self: self is not live))
-    live._source_thread = threading.Thread()
+    live._check = SourceCheck()
     assert errors() == [], "its source is looked at for the first time"
     assert supervisor.effects[streams[1]].on == {BLACK}
     live.source_failures = 1

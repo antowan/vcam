@@ -69,6 +69,7 @@ from .control_v2 import (
     impact,
     input_document,
     merge_patch,
+    moved_streams,
     plain,
     replace_node,
     validation_errors,
@@ -1679,16 +1680,21 @@ class Controller:
         def applied() -> None:
             self.applied_revision = revision
 
-        renamed = None
-        if kind == "camera.update" and len(plan.removed) == len(plan.added) == 1:
-            renamed = (plan.removed[0], plan.added[0])
+        # A version 1 camera has no identity but its port and name.
+        moved: dict[CameraKey, set[CameraKey]] = {}
+        if text_version(desired) == 2:
+            after = declared_v2(desired, target)
+            ports = (self.target_stack.server.rtsp_port, target.server.rtsp_port)
+            moved = moved_streams(self._declared_v2(), after, ports)
+        elif kind == "camera.update" and len(plan.removed) == len(plan.added) == 1:
+            moved = {plan.removed[0]: {plan.added[0]}}
         return self._submit(
             operation,
             ApplyCommand(
                 target,
                 full=full,
                 before_apply=commit_on_owner,
-                renamed=renamed,
+                moved=moved,
                 admission=admission,
             ),
             idempotency_key,

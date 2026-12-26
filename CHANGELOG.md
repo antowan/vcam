@@ -93,6 +93,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A reader that vanishes leaves the engine's own RTSP port.** One over UDP
   that lost power or its network stayed connected, and was sent packets, until
   the engine stopped. Its connection is now probed and ended within a minute.
+- **Stopping a camera whose source does not answer is immediate.** The engine
+  waited for the end of the check of the source, about 5 s, and served no other
+  request meanwhile. The same goes for a restart, a change of the camera and
+  the stop of the engine.
+- **A stopped camera stays stopped when its port or path changes**, as when
+  anything else in it changes. It started again by itself.
 
 ## [0.13.0] - 2026-12-23
 

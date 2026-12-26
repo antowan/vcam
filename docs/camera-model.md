@@ -1537,7 +1537,10 @@ camera restarts alone; a clock that a camera joins, leaves or changes on
 re-forms, restarting all its members behind one barrier on a new epoch, and
 its replays with them; a changed replay restarts alone, and joins or leaves a
 running scene without re-forming it; and only server or ingest settings restart the
-whole engine. A held clock that re-forms stays stopped. A changed stream of a
+whole engine. A held clock that re-forms stays stopped. So does a stopped
+camera whose `port`, or the `path` of a stream, changes, and a stopped capture
+camera when `captures.port` does: the stop follows the camera's ID and the
+stream's name, until the camera is started or disabled. A changed stream of a
 sensor outside a clock restarts the sensor's other streams with it (capability
 `shared-pipeline`), which is not disruptive: they belong to the edited camera.
 So editing a camera

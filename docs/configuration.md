@@ -277,7 +277,8 @@ mutation to receive an operation ID instead of waiting for completion.
 
 If a change is saved but a camera fails to start, the command says so; fix the
 cause and retry with `vcam config reload --apply` or `vcam camera start NAME`.
-A camera held with `vcam camera stop` stays stopped across `vcam engine restart`.
+A camera held with `vcam camera stop` stays stopped across `vcam engine restart`,
+and when a change to a version 2 file gives it another port or path.
 
 ## Version 2 files
 

@@ -857,6 +857,40 @@ def input_document(
     return saved
 
 
+def moved_streams(
+    before: StackV2, after: StackV2, ports: tuple[int, int]
+) -> dict[CameraKey, set[CameraKey]]:
+    """Where each stream of ``before`` is served in ``after``, by where it was.
+
+    A stream is known by its camera's ID and its name, a capture program by
+    its camera and its sensor. The keys are the runtime's: the port and path
+    of a stream, the capture port and ``camera/sensor`` of a program, which is
+    also what plays the sensor's exact stream. A program can so lead to two
+    keys, when its exact stream becomes a re-encoded one beside it. ``ports``
+    are the default RTSP ports before and after.
+    """
+
+    def places(stack: StackV2, port: int) -> dict[tuple[str, str, str], CameraKey]:
+        found: dict[tuple[str, str, str], CameraKey] = {}
+        for camera in stack.cameras:
+            for stream in camera.streams:
+                program = (stack.captures.port, f"{camera.id}/{stream.sensor}")
+                if camera.kind == "capture":
+                    found["sensor", camera.id, stream.sensor] = program
+                found["stream", camera.id, stream.name] = (
+                    program
+                    if camera.is_exact(stream)
+                    else (camera.port or port, camera.stream_path(stream))
+                )
+        return found
+
+    old, new = places(before, ports[0]), places(after, ports[1])
+    moved: dict[CameraKey, set[CameraKey]] = {}
+    for identity in old.keys() & new.keys():
+        moved.setdefault(old[identity], set()).add(new[identity])
+    return moved
+
+
 def changed_inputs(before: StackV2, after: StackV2) -> dict[str, str]:
     """Inputs that differ between two documents: ``added``, ``changed`` or ``removed``."""
     old = {item.id: item for item in before.inputs}
