@@ -73,6 +73,7 @@ from .reconcile import (
     publishing,
     scope,
 )
+from .refusals import Refusals, RefuseCommand
 from .render import clock_input, needs_render
 from .service import running_vcam_command
 from .simulation import SimulationScheduler
@@ -88,6 +89,10 @@ REPLAY_PASSWORD_ENV = "VCAM_REPLAY_PASSWORD"
 COMMAND_QUEUE_SIZE = 32
 #: How long the capture servers get to apply new faults; the monitor loop waits for them.
 LINK_SECONDS = 2.0
+#: How long before a server that did not change which readers it takes is asked again:
+#: twice as long each time, up to a maximum.
+REFUSALS_RETRY_BASE = 0.5
+REFUSALS_RETRY_MAX = 10.0
 
 
 @dataclass
@@ -250,6 +255,12 @@ class Supervisor:
         self.held_groups: set[str] = set()
         # Faults set on copies for a while, apart from the configuration.
         self.link_faults: dict[str, LinkFault] = {}
+        # Streams that turn new readers away for a while.
+        self.refusals = Refusals()
+        self._refusals_retry: float | None = None
+        """When to apply them again: a server did not, or a change ended some."""
+        self._refusals_failed = 0
+        """How many times in a row a server did not."""
         # Picture effects that streams can get for a while, apart from it too.
         self.effects: dict[CameraKey, StreamEffects] = {}
         self._not_back: set[CameraKey] = set()
@@ -379,6 +390,7 @@ class Supervisor:
             status_file=status_file,
             bind=bind,
             udp_ports=udp_ports,
+            refusing=self.refusals.at(port),
         )
         host.process.before_start = host.write
         self.capture_hosts[port] = host
@@ -581,7 +593,8 @@ class Supervisor:
             # MediaMTX watches its config file, so it is only (re)generated
             # while the server is down; a running server learns of granular
             # path changes through its API instead.
-            write_server_config(instance, self.stack.server, self.work_dir, self.stack)
+            closed = self.refusals.at(instance.rtsp_port)
+            write_server_config(instance, self.stack.server, self.work_dir, self.stack, closed)
 
         write_config()
         assert instance.config_path is not None
@@ -781,6 +794,7 @@ class Supervisor:
                 break
             now = time.monotonic()
             self._tick_sync_groups()
+            self._end_refusals(now)
 
             for process in self._all_processes():
                 if isinstance(process, LivePublisher):
@@ -842,7 +856,8 @@ class Supervisor:
 
             if not self.commands.empty():
                 continue
-            self._wake.wait(0.1 if self.sync_groups else 1.0)
+            longest = 0.1 if self.sync_groups else 1.0
+            self._wake.wait(self.refusals.wait(time.monotonic(), longest))
             self._wake.clear()
 
         self.shutdown()
@@ -977,6 +992,8 @@ class Supervisor:
             return self._act_on_each(command)
         if isinstance(command, LinkCommand):
             return self._fault_links(command.links)
+        if isinstance(command, RefuseCommand):
+            return self._refuse(command)
         if isinstance(command, ReadyCommand):
             return self._make_ready(command)
         if isinstance(command, PictureCommand):
@@ -1114,6 +1131,77 @@ class Supervisor:
             if late := self._wait_for_links(set(links)):
                 result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
         return result
+
+    def _refuse(self, command: RefuseCommand) -> StepResult:
+        """Turn new readers away, or take them again; nothing restarts.
+
+        One that lasts a given time and fails at a door is taken back at all of
+        them: whoever asked is told that it failed.
+        """
+        result = StepResult(time.monotonic(), [])
+        before, self.refusals = self.refusals, self.refusals.updated(command, result.began)
+        if self.engine_state == "running":
+            failed = self._apply_refusals()
+            ports = {port for port, _ in command.doors}
+            # What another server still has to do is not a failure of this command.
+            result.errors.extend(error for port, error in failed.items() if port in ports)
+            if late := self._wait_for_links({name for _, name in command.doors}):
+                result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
+            if result.errors and command.seconds is not None:
+                self.refusals = before
+                self._apply_refusals()
+        return result
+
+    def _end_refusals(self, now: float) -> None:
+        """End those that are over, and try again what a server did not apply."""
+        over = self.refusals.over(now)
+        if over:
+            self.refusals = self.refusals.left(now)
+        elif self._refusals_retry is None or now < self._refusals_retry:
+            return
+        level = logging.DEBUG if self._refusals_failed else logging.WARNING
+        for error in self._apply_refusals().values():
+            logger.log(level, "cannot change yet which readers are taken: %s", error)
+        # Until then, its programs are not those the capture server reports on.
+        self._wait_for_links({name for _, name in over})
+
+    def _apply_refusals(self) -> dict[int, str]:
+        """Have every server do what ``refusals`` says; what failed, by port.
+
+        The monitor tries again, less and less often: a server that hangs holds
+        this thread each time.
+        """
+        errors: dict[int, str] = {}
+        for port, host in self.capture_hosts.items():
+            try:
+                host.refuse(self.refusals.at(port))
+            except OSError as exc:
+                errors[port] = f"capture server :{port}: {exc}"
+        running = {server.name for server in self.servers if server.running}
+        for instance in self.instances:
+            # One that is down reads its users again as it starts.
+            if not instance.ingest and instance.label in running:
+                try:
+                    self._set_users(instance)
+                except MediaMTXAPIError as exc:
+                    errors[instance.rtsp_port] = f"{instance.label}: {exc}"
+        self._refusals_retry = None
+        if errors:
+            delay = REFUSALS_RETRY_BASE * 2 ** min(self._refusals_failed, 9)
+            self._refusals_retry = time.monotonic() + min(delay, REFUSALS_RETRY_MAX)
+        self._refusals_failed = self._refusals_failed + 1 if errors else 0
+        return errors
+
+    def _set_users(self, instance: ServerInstance) -> None:
+        """Tell a running server who may read its cameras now, if that changed."""
+        port = instance.rtsp_port
+        cameras = [c for key, c in enabled_by_key(self.stack).items() if key[0] == port]
+        users = build_auth_users(self.stack.server, cameras, self.refusals.at(port))
+        if users != instance.users:
+            # Unknown if it fails: an answer that is lost does not say.
+            instance.users = None
+            MediaMTXClient(instance.api_url).set_users(users)
+            instance.users = users
 
     def _make_ready(self, command: ReadyCommand) -> StepResult:
         """Give the publishers their effects, and start again those that change or rewind."""
@@ -1257,10 +1345,10 @@ class Supervisor:
         return late
 
     def _wait_for_links(self, names: set[str]) -> list[str]:
-        """Give the capture servers a moment to serve copies as asked; those they do not."""
+        """Give the capture servers a moment to serve these as asked; those they do not."""
         deadline = time.monotonic() + LINK_SECONDS
         while True:
-            late = [(host, host.unapplied_copies(names)) for host in self.capture_hosts.values()]
+            late = [(host, host.unapplied(names)) for host in self.capture_hosts.values()]
             # A server that is down is this thread's to restart: do not wait for it.
             waiting = any(copies and host.process.running for host, copies in late)
             if not waiting or time.monotonic() >= deadline or self._stop.is_set():
@@ -1356,6 +1444,13 @@ class Supervisor:
             )
             self.places = places or {}
             self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
+            # A stream that is removed, or has a new path, takes new readers again.
+            before = _served_paths(self.stack)
+            paths = _served_paths(stack)
+            left = self.refusals.among({door for door in paths if before.get(door) == paths[door]})
+            if left.to_list() != self.refusals.to_list():
+                self._refusals_retry = time.monotonic()
+            self.refusals = left
 
         if self.engine_state == "failed":
             update_holds()
@@ -1610,17 +1705,11 @@ class Supervisor:
             port = instance.rtsp_port
             if instance.ingest or port in new_ports:
                 continue
-            users = build_auth_users(
-                self.stack.server, [c for key, c in new.items() if key[0] == port]
-            )
             paths = {new[key].path_suffix() for key in changed if key[0] == port}
             try:
-                client = MediaMTXClient(instance.api_url)
-                if users != instance.users:
-                    client.set_users(users)
-                    instance.users = users
+                self._set_users(instance)
                 if paths:
-                    client.kick_readers(paths)
+                    MediaMTXClient(instance.api_url).kick_readers(paths)
             except MediaMTXAPIError as exc:
                 failures[port] = str(exc)
         return failures
@@ -1933,6 +2022,15 @@ class Supervisor:
             os.replace(tmp, self.health_file)
         except OSError as exc:
             logger.error("could not write health file: %s", exc)
+
+
+def _served_paths(stack: CameraStack) -> dict[CameraKey, str]:
+    """The path of every door of ``stack`` (see :mod:`vcam.refusals`), by its port and name."""
+    return (
+        {camera_key(stack, c): c.path_suffix() for c in stack.enabled_cameras}
+        | {(r.port, r.name): r.path for r in stack.enabled_replays if r.path is not None}
+        | {(c.port, c.name): c.path for c in stack.enabled_copies}
+    )
 
 
 def _wait_for_port(

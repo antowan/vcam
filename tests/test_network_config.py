@@ -28,8 +28,9 @@ from vcam.config import ConfigError, parse_stack_text
 from vcam.control_v2 import CAPABILITIES, V2Views, camera_document, impact
 from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack, ServerSpec
-from vcam.netfaults import NetworkFaults, OutageMode
+from vcam.netfaults import NetworkFaults, OutageMode, Refusal
 from vcam.reconcile import plan_changes
+from vcam.refusals import RefuseCommand
 from vcam.supervisor import ManagedProcess, Supervisor
 
 
@@ -282,6 +283,7 @@ def test_the_stream_reports_its_copy_and_each_readers_counters() -> None:
         "clients": [{"address": "10.0.0.9", "connected": 1}],
         "upstream": "reading",
         "last_error": None,
+        "refusing": None,
     }
     plain = stack(file_camera())
     camera = V2Views(plain, to_v1(plain), snapshot).camera(plain.cameras[0])
@@ -536,6 +538,38 @@ def test_the_supervisor_serves_copies_and_changes_them_in_place(
                 f"no such faulted copy: {other}"
             ]
             assert runtime.link_faults == {}
+
+            # New readers are turned away, at both doors, and this one plays on.
+            both = ((port, "lobby/cam"), (port, name))
+
+            def refuse(refusal: Refusal | None, seconds: float | None = None) -> list[str]:
+                on = refusal is not None
+                command = RefuseCommand("action", both, refusal, on, seconds)
+                result = runtime._execute(command)
+                assert isinstance(result, StepResult)
+                return result.errors
+
+            def answers() -> list[int]:
+                found = []
+                for path in ("lobby/main", "lobby/main-net"):
+                    late = RtspClient("127.0.0.1", port, path)
+                    found.append(late.request("DESCRIBE").status)
+                    late.close()
+                return found
+
+            assert refuse(Refusal.REFUSE) == [] and answers() == [503, 503]
+            assert refuse(Refusal.FAIL_AUTH) == [] and answers() == [503, 503], "it asks nothing"
+            assert reader.request("OPTIONS").status == 200
+            assert reader.request("GET_PARAMETER").status == 200
+            assert report()["readers"] == 1
+            assert refuse(None) == [] and answers() == [200, 200]
+            assert refuse(Refusal.FAIL_AUTH, 0.5) == [] and answers() == [401, 401]
+            runtime._end_refusals(time.monotonic())
+            assert answers() == [401, 401]
+            time.sleep(runtime.refusals.wait(time.monotonic(), 5) + 0.01)
+            runtime._end_refusals(time.monotonic())
+            assert (report()["state"], report()["readers"]) == ("running", 1)
+            assert answers() == [200, 200]
             monkeypatch.setattr(host, "status", lambda name: None)
             monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 0.2)
             late = [f"the capture server did not apply it to {name}"]

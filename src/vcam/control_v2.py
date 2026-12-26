@@ -70,6 +70,7 @@ CAPABILITIES = [
     "network-inputs",
     "onvif-discovery",
     "onvif-host-match",
+    "reader-faults",
     "reader-metrics",
     "replay-scenes",
     "run-records",
@@ -160,6 +161,9 @@ class V2Views:
         self.live_replays = {(r["port"], r["name"]): r for r in snapshot.get("replays", [])}
         self.metrics = snapshot.get("streams") or {}
         self.live_copies: dict[str, dict[str, Any]] = snapshot.get("network_copies") or {}
+        self.refusing: dict[CameraKey, str] = {
+            (item["port"], item["name"]): item["refusing"] for item in snapshot.get("refusals", [])
+        }
         self.v1_cameras = {(target.effective_port(c), c.name): c for c in target.cameras}
 
     # -- helpers ------------------------------------------------------------------
@@ -261,12 +265,21 @@ class V2Views:
             # A relay's read of the stream itself: reading, connecting or idle.
             "upstream": live.get("upstream") if live else None,
             "last_error": (live.get("last_error") or live.get("upstream_error")) if live else None,
+            "refusing": self.refusing.get(
+                (self.stack.captures.port, f"{camera.id}/{stream.name}@network")
+            ),
         }
 
     def stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
         state = self._stream_state(camera, stream)
         state["metrics"] = self.metrics.get(
             (self.stream_port(camera, stream), camera.stream_path(stream))
+        )
+        # What its new readers get for a while: `refuse` or `fail-auth`.
+        state["refusing"] = self.refusing.get(
+            self.capture_key(camera, stream.sensor)
+            if camera.is_exact(stream)
+            else (self.port(camera), camera.stream_path(stream))
         )
         state["network"] = self.network_state(camera, stream)
         return state

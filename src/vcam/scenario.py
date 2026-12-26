@@ -28,7 +28,7 @@ from pydantic import (
 from .errors import ConfigError
 from .model_v2 import MEDIA_PATHS_DOC, CameraV2, StackV2, StreamSpec
 from .models import CAMERA_NAME_RE
-from .netfaults import NetworkFaults
+from .netfaults import NetworkFaults, Refusal
 from .picture import PictureEffect
 
 MAX_DURATION = 7 * 86_400.0
@@ -96,6 +96,10 @@ class Action(str, Enum):
     """The faulted copy's link goes silent; connections stay open."""
     RESET = "reset"
     """The faulted copy's connections are reset, and new ones refused."""
+    REFUSE = "refuse"
+    """New readers of the faulted copy, or of an exact stream, are refused; the others go on."""
+    FAIL_AUTH = "fail-auth"
+    """New readers fail to authenticate, on the copy too; the others go on."""
     BLACK = "black"
     """The picture is black; the stream goes on, as in the three actions below."""
     NOISE = "noise"
@@ -108,6 +112,8 @@ class Action(str, Enum):
 
 #: The actions on a stream's faulted copy. The others act on the stream itself.
 NETWORK_ACTIONS = frozenset({Action.NETWORK, Action.STALL, Action.RESET})
+#: The actions on the new readers of a stream, wherever it is served.
+READER_ACTIONS = {Action(refusal.value): refusal for refusal in Refusal}
 #: The actions on the picture of a stream, which its publisher has to be ready for.
 PICTURE_ACTIONS = {Action(effect.value): effect for effect in PictureEffect}
 
@@ -467,14 +473,15 @@ class _Check:
             camera = self.cameras[camera_id]
             stream = next(item for item in camera.streams if item.name == name)
             label = f"{camera_id}/{name}"
-            if copy and stream.network is None:
+            refused = step.action is Action.REFUSE and not camera.is_exact(stream)
+            if (copy or refused) and stream.network is None:
                 without_copy.append(label)
                 continue
             if (status := self.status(camera, stream, copy)) != "running":
                 down.append(f"{label} ({status})")
             if step.action in PICTURE_ACTIONS and (why := self._fixed_picture(camera, stream)):
                 fixed.append(f"{label} ({why})")
-            if copy or step.action in PICTURE_ACTIONS:
+            if copy or step.action in PICTURE_ACTIONS or step.action in READER_ACTIONS:
                 continue
             others = [
                 f"{camera_id}/{other.name}"
@@ -525,18 +532,18 @@ class _Check:
         self._problem(index, "at", "too_late", f"{message}; the scenario ends at {show_time(last)}")
 
     def _check_overlaps(self, planned: list[list[Target]]) -> None:
-        """Two steps cannot act on one stream, or on one faulted copy, at one time."""
+        """Two steps cannot act on one stream, its faulted copy or its new readers, at one time."""
         fired = sorted(
             (start, end, index)
             for index, step in enumerate(self.scenario.steps)
             for start, end in self.scenario.firings(step)
         )
-        busy: dict[tuple[bool, Target], tuple[float, float, int]] = {}
+        busy: dict[tuple[str, Target], tuple[float, float, int]] = {}
         reported: set[tuple[int, int]] = set()
         for start, end, index in fired:
-            copy = self.scenario.steps[index].action in NETWORK_ACTIONS
+            what = _acts_on(self.scenario.steps[index].action)
             for target in planned[index]:
-                before = busy.get((copy, target))
+                before = busy.get((what, target))
                 # Steps that touch are fine, but not two that start together.
                 if before is not None and (start < before[1] or start == before[0]):
                     pair = (before[2], index)
@@ -550,7 +557,13 @@ class _Check:
                             f"{'/'.join(target)}",
                         )
                 if before is None or end >= before[1]:
-                    busy[copy, target] = (start, end, index)
+                    busy[what, target] = (start, end, index)
+
+
+def _acts_on(action: Action) -> str:
+    if action in NETWORK_ACTIONS:
+        return "copy"
+    return "readers" if action in READER_ACTIONS else "stream"
 
 
 def check(

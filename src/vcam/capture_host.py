@@ -19,7 +19,7 @@ from typing import Any
 
 from .capture_server import read_json, spec_hash, write_json
 from .models import AuthSpec, CameraStack, NetworkCopySpec, ReplaySpec
-from .netfaults import NetworkFaults, OutageMode
+from .netfaults import NetworkFaults, OutageMode, Refusal
 from .processes import ManagedProcess
 
 #: What a reader of a faulted copy meets, as the observed state names it.
@@ -137,6 +137,8 @@ class CaptureHost:
     """How many times each program was started again on request, by name."""
     epochs: dict[str, int] = field(default_factory=dict)
     """When the timeline of a program began, if it was given one at that time."""
+    refusing: dict[str, Refusal] = field(default_factory=dict)
+    """The programs and copies that turn new readers away, by name."""
     _read: tuple[tuple[int, int, int] | None, dict[str, Any] | None] = field(
         default=(None, None), init=False, repr=False
     )
@@ -149,7 +151,7 @@ class CaptureHost:
         """Program ``name`` as the server gets it: with the routes of its copies."""
         relay = self.copies.get(name)
         if relay is not None and relay.relay is not None:
-            return relay.relay
+            return {**relay.relay, "routes": [self._door(name, r) for r in relay.relay["routes"]]}
         spec = self.programs.get(name)
         if spec is None:
             return None
@@ -157,8 +159,25 @@ class CaptureHost:
             spec = {**spec, "run": run}
         if spec.get("epoch_ns") is None and (epoch_ns := self.epochs.get(name)):
             spec = {**spec, "epoch_ns": epoch_ns}  # It joined no scene since.
-        routes = [c.route for c in self.copies.values() if c.program == name]
-        return {**spec, "routes": [*spec.get("routes", []), *routes]} if routes else spec
+        copies = [self._door(key, c.route) for key, c in self.copies.items() if c.program == name]
+        own = [r if r.get("loopback_only") else self._door(name, r) for r in spec.get("routes", [])]
+        return {**spec, "routes": [*own, *copies]} if own or copies else spec
+
+    def _door(self, name: str, route: dict[str, Any]) -> dict[str, Any]:
+        """``route``, turning new readers away if ``name`` does now."""
+        refusal = self.refusing.get(name)
+        return route if refusal is None else {**route, "refusing": refusal.value}
+
+    def refuse(self, refusing: dict[str, Refusal]) -> None:
+        """Turn the new readers of these programs and copies away, and of no other."""
+        if refusing == self.refusing:
+            return
+        before, self.refusing = self.refusing, dict(refusing)
+        try:
+            self.write()
+        except OSError:
+            self.refusing = before  # Not served: the next call must write again.
+            raise
 
     def write(self) -> None:
         names = [*self.programs, *(n for n, c in self.copies.items() if c.relay is not None)]
@@ -279,11 +298,12 @@ class CaptureHost:
             report["upstream_error"] = status["relay"].get("error")
         return report
 
-    def unapplied_copies(self, names: set[str]) -> set[str]:
-        """The copies of ``names`` that the server does not serve as asked, now."""
+    def unapplied(self, names: set[str]) -> set[str]:
+        """The programs and copies of ``names`` that the server does not serve as asked, now."""
         late = set()
-        for name in names & self.copies.keys():
-            program = self.copies[name].program or name
+        for name in names & (self.copies.keys() | self.programs.keys()):
+            copy = self.copies.get(name)
+            program = (copy.program if copy is not None else None) or name
             # A copy whose capture is stopped has nothing to serve.
             if self.spec(program) is None:
                 continue

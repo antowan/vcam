@@ -310,6 +310,8 @@ What each path supports:
 | One read per sensor (`shared-pipeline`) | Yes | Each stream is a member of the clock | One program per sensor |
 | Camera `auth` | Yes | Yes | Yes, per path |
 | Network faults (`network`) | Yes: a relay on the capture port reads the stream from MediaMTX and faults each reader's copy | Yes, as `ffmpeg` | Yes, in-process: the capture program serves the copy at `<path>-net` |
+| `fail-auth` for new readers (`reader-faults`) | Yes, and on its faulted copy | Yes, as `ffmpeg` | Yes, for the exact stream and its copy |
+| `refuse` for new readers (`reader-faults`) | On its faulted copy only: MediaMTX cannot refuse a reader and keep the others | As `ffmpeg` | Yes: on its copy, or on the exact stream without one |
 | Stream measures (`stream-metrics`) | Yes | Yes | Yes, for the exact stream |
 | Reader measures (`reader-metrics`) | Yes; without jitter and loss in %, except on its faulted copy | Yes; without jitter and loss in %, except on its faulted copy | Yes, for the exact stream and its copy |
 | Samples over time (`metric-samples`) | Yes | Yes | Yes, for the exact stream |
@@ -582,6 +584,30 @@ streams:
 "Network copies" table. The stream's `state` carries the copy's observed state
 in `network` (see [Resources](#resources)).
 
+## New readers turned away
+
+Capability `reader-faults`. For a while, a camera takes no new reader, and those connected play on:
+
+- **`refuse`**: `503 Service Unavailable`, as from a camera at its limit of connections. Only the engine's own RTSP
+  server can: it acts on a stream's [faulted copy](#network-faults), or on an exact stream without one. For a camera
+  that has neither, the answer is `409 no_network_copy`.
+- **`fail-auth`**: `401 Unauthorized`, whatever the credentials, on every URL of the stream.
+
+```http
+POST /api/v2/cameras/gate/actions
+{"action": "fail-auth", "for": 30, "stream": "main"}
+```
+
+`for` is in seconds, 1 to 604,800, and required. Without `stream`, the action is on every stream of the camera that can
+do it. It ends by itself, or with `{"action": "accept"}`. The operation succeeds once new readers are turned away; one
+that fails changes nothing. The configuration does not change. The action outlasts a restart of the camera or of its
+servers, not of the engine's process, and ends when the stream is removed, disabled, or gets another path or port.
+`refusing` in a stream's state, and in its `network`, is `refuse`, `fail-auth` or `null`.
+
+In `vcam`: `vcam camera refuse gate --for 30s`, `vcam camera fail-auth gate --for 5m --stream main` and
+`vcam camera accept gate`. A [scenario](scenarios.md#new-readers-turned-away) has both as actions of its steps, which
+end apart from these.
+
 ## Reader measures
 
 Capability `reader-metrics`. For each reader, a stream's state says what was
@@ -828,7 +854,7 @@ engine without the field serves v1 only.
 | `POST /engine/actions` | As v1 |
 | `GET /cameras`, `GET /cameras/{id}` | Definitions with observed state |
 | `POST /cameras`, `PUT /cameras/{id}`, `PATCH /cameras/{id}`, `DELETE /cameras/{id}` | Create, replace, merge-patch (RFC 7396; arrays replace whole, except [stored sources](#relay)) or remove a camera. Removing a camera also removes it from its scene |
-| `POST /cameras/{id}/actions` | `{"action":"start"\|"stop"\|"restart"}`, transient |
+| `POST /cameras/{id}/actions` | `{"action":"start"\|"stop"\|"restart"}`, transient; `refuse`, `fail-auth` and `accept` act on its [new readers](#new-readers-turned-away) |
 | `GET /cameras/{id}/streams/{stream}/thumbnail`, `GET /cameras/{id}/streams/{stream}/preview` | A picture and a short clip of what a stream publishes now (capability `camera-previews`; see [Thumbnails and previews](#thumbnails-and-previews)) |
 | `GET /scenes`, `GET /scenes/{id}` | Membership and clock state |
 | `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
@@ -1883,6 +1909,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `capture-cameras` | Network captures as sensor sources, with an exact stream on the capture port ([Capture cameras](capture-cameras.md)) |
 | `device-cameras` | Cameras of the engine's host as sensor sources (`device://`, `/devices`), listed only when the engine's ffmpeg can open them ([Device cameras](device-cameras.md)) |
 | `network-faults` | A faulted copy of a stream on the engine's own RTSP port (`network`), its `kind: network` URL and its observed state ([Network faults](#network-faults)) |
+| `reader-faults` | New readers refused, or failing to authenticate, for a while: `refuse`, `fail-auth` and `accept` camera actions, and `refusing` in the state ([New readers turned away](#new-readers-turned-away)) |
 | `reader-metrics` | What each reader of a stream was sent and reports, and who left and came back: `connections` and `clients` ([Reader measures](#reader-measures)) |
 | `stream-metrics` | What each stream really sends: frame rate, bitrate, keyframes, missing packets and timestamp jumps, in `metrics` ([Stream measures](#stream-measures)) |
 | `metric-samples` | The last hour of these measures, one sample a second: `GET /cameras/{id}/streams/{stream}/samples`, and `sample` events ([Samples over time](#samples-over-time)) |
@@ -1897,7 +1924,7 @@ in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
 `asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
-and `reader-metrics`, `stream-metrics`, `metric-samples`, `scenarios`, `scenario-runs` and `run-records` in 0.14.0.
+and `reader-faults`, `reader-metrics`, `stream-metrics`, `metric-samples`, `scenarios`, `scenario-runs` and `run-records` in 0.14.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

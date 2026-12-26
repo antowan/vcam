@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, with_config
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator, with_config
 from typing_extensions import TypedDict
 
 from .models import (
@@ -71,6 +71,25 @@ class CameraPatch(TypedDict, total=False):
 
 class Action(RequestBody):
     action: Literal["start", "stop", "restart"]
+
+
+class CameraAction(RequestBody):
+    """An action on a camera of version 2; two of them last ``for`` so many seconds."""
+
+    action: Literal["start", "stop", "restart", "refuse", "fail-auth", "accept"]
+    stream: str | None = None
+    seconds: float | None = Field(default=None, alias="for", ge=1, le=604_800)
+
+    @model_validator(mode="after")
+    def _check_action(self) -> CameraAction:
+        timed = self.action in ("refuse", "fail-auth")
+        if timed and self.seconds is None:
+            raise ValueError(f"{self.action} needs `for`, in seconds")
+        if not timed and self.seconds is not None:
+            raise ValueError("`for` goes with refuse and fail-auth")
+        if self.stream is not None and not timed and self.action != "accept":
+            raise ValueError("`stream` goes with refuse, fail-auth and accept")
+        return self
 
 
 class Confirmation(RequestBody):

@@ -6,7 +6,7 @@ import json
 import os
 import socket
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 from http.client import HTTPException
 from pathlib import Path
@@ -173,7 +173,7 @@ def _listen_address(host: str, port: int) -> str:
 
 
 def build_auth_users(
-    server: ServerSpec, cameras: Iterable[CameraSpec] = ()
+    server: ServerSpec, cameras: Iterable[CameraSpec] = (), closed: Collection[str] = ()
 ) -> list[dict[str, Any]]:
     """Return the ``authInternalUsers`` entries for the requested auth mode.
 
@@ -186,6 +186,9 @@ def build_auth_users(
     permissions are then scoped to paths: the server's credentials, or
     anonymous readers without them, reach only the other cameras, and
     publishing is allowed from loopback only.
+
+    Nobody may start to read the cameras named in ``closed``: MediaMTX answers
+    401 to all, and keeps the readers it has.
     """
     admin_user: dict[str, Any] = {
         "user": "any",
@@ -201,14 +204,17 @@ def build_auth_users(
     }
     open_paths: list[str] = []
     protected: dict[tuple[str, str], list[str]] = {}
+    shut = False
     for camera in cameras:
-        if camera.auth is None:
+        if camera.name in closed:
+            shut = True
+        elif camera.auth is None:
             open_paths.append(camera.path_suffix())
         else:
             key = (camera.auth.username, camera.auth.password)
             protected.setdefault(key, []).append(camera.path_suffix())
 
-    if protected:
+    if protected or shut:
 
         def on(actions: tuple[str, ...], paths: list[str]) -> list[dict[str, str]]:
             return [{"action": a, "path": p} for p in sorted(set(paths)) for a in actions]
@@ -264,7 +270,10 @@ def build_auth_users(
 
 
 def render_server_config(
-    instance: ServerInstance, server: ServerSpec, stack: CameraStack | None = None
+    instance: ServerInstance,
+    server: ServerSpec,
+    stack: CameraStack | None = None,
+    closed: Collection[str] = (),
 ) -> dict[str, Any]:
     """Build the MediaMTX configuration mapping for one server instance."""
     config = {
@@ -295,7 +304,7 @@ def render_server_config(
         "srt": False,
         "moq": False,
         "authMethod": "internal",
-        "authInternalUsers": build_auth_users(server, instance.cameras),
+        "authInternalUsers": build_auth_users(server, instance.cameras, closed),
         "paths": {camera.path_suffix(): {} for camera in instance.cameras},
     }
     if instance.ingest:
@@ -340,11 +349,12 @@ def write_server_config(
     server: ServerSpec,
     directory: Path,
     stack: CameraStack | None = None,
+    closed: Collection[str] = (),
 ) -> Path:
     """Write the generated config for *instance* and record its path."""
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"mediamtx-{instance.rtsp_port}.yml"
-    config = render_server_config(instance, server, stack)
+    config = render_server_config(instance, server, stack, closed)
     # Replaced atomically: MediaMTX watches this file and would otherwise be
     # able to reload a half-written config while serving.
     fd, temporary = tempfile.mkstemp(dir=directory, prefix=f".{path.name}.")

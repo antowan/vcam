@@ -42,6 +42,7 @@ from .commands import (
     ClockCommand,
     ControlCommand,
     EngineCommand,
+    StepResult,
 )
 from .config import (
     V2_READ_ONLY,
@@ -101,6 +102,7 @@ from .reconcile import (
     plan_changes,
     preflight,
 )
+from .refusals import READER_ACTIONS, reader_command
 from .samples import SampleHistory
 from .session_readers import SessionPoll
 from .sources import display_source, is_input_ref, redact_text, resolved_path
@@ -917,6 +919,8 @@ class Controller:
                 for copy in supervisor.stack.enabled_copies
                 if supervisor.engine_state == "running"
             },
+            # Streams that turn new readers away for a while.
+            "refusals": supervisor.refusals.to_list(),
             # Scenes of captures and replays alone play on an epoch of their own.
             "scene_epochs": dict(supervisor.scene_epochs),
             "sync_groups": [
@@ -1334,10 +1338,14 @@ class Controller:
                 self._finish(operation, error=ControlError(503, "cancelled", "operation cancelled"))
                 return
             exc = result.exception()
+            found = result.result() if exc is None else None
+            if isinstance(found, StepResult):
+                exc = SupervisorError("; ".join(found.errors)) if found.errors else None
+                found = None
             if exc is None:
                 if on_success is not None:
                     on_success()
-                self._finish(operation, result=result.result())
+                self._finish(operation, result=found)
             else:
                 self._finish(operation, error=exc)
 
@@ -2568,12 +2576,21 @@ class Controller:
         return resolved
 
     def camera_action_v2(
-        self, camera_id: str, action: str, *, idempotency_key: str | None
+        self,
+        camera_id: str,
+        action: str,
+        *,
+        stream: str | None = None,
+        seconds: float | None = None,
+        idempotency_key: str | None,
     ) -> dict[str, Any]:
-        if action not in {"start", "stop", "restart"}:
+        """``stream`` and ``seconds`` are for the actions on new readers."""
+        if action not in {"start", "stop", "restart", *READER_ACTIONS}:
             raise ControlError(422, "invalid_action", f"unknown camera action {action!r}")
         kind = f"v2.camera.{action}"
-        payload = {"id": camera_id}
+        payload: dict[str, Any] = {"id": camera_id}
+        if action in READER_ACTIONS:
+            payload |= {"stream": stream, "seconds": seconds}
         with self._mutation:
             if (reused := self._reuse(idempotency_key, kind, payload)) is not None:
                 return reused
@@ -2585,9 +2602,20 @@ class Controller:
                 raise ControlError(409, "camera_disabled", "enable the camera before acting on it")
             # A scene member acts on its own streams; the scene keeps its epoch.
             self._require_engine("acting on a camera")
+            command: ControlCommand
+            if action in READER_ACTIONS:
+                rtsp_port = self.target_stack.server.rtsp_port
+                try:
+                    command = reader_command(stack, camera, action, stream, seconds, rtsp_port)
+                except LookupError as exc:
+                    raise ControlError(404, "stream_not_found", str(exc.args[0])) from exc
+                except ValueError as exc:
+                    raise ControlError(409, "no_network_copy", str(exc)) from exc
+            else:
+                command = self._clock_command([camera], stack, action)
             return self._submit(
                 self._new_operation(kind),
-                self._clock_command([camera], stack, action),
+                command,
                 idempotency_key,
                 payload,
             )

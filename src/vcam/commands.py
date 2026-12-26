@@ -10,6 +10,7 @@ from .capture_host import LinkFault
 from .models import CameraStack
 from .picture import PictureEffect
 from .reconcile import CameraKey, MediaAdmission, Places
+from .refusals import RefuseCommand
 
 
 @dataclass
@@ -131,6 +132,7 @@ ControlCommand = (
     | ApplyCommand
     | StreamsCommand
     | LinkCommand
+    | RefuseCommand
     | ReadyCommand
     | PictureCommand
 )

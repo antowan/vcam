@@ -181,7 +181,10 @@ def test_a_repeat_that_ends_with_the_scenario_fits() -> None:
         ([step(repeat={"every": "30s"})], "must be longer than `for`"),
         ([step(**{"for": None}, repeat={"every": "5m"})], "needs `for`"),
         ([step(action="restart")], "a restart has no `for`"),
-        ([step(action="burn")], "'reset', 'black', 'noise', 'freeze' or 'degrade'"),
+        (
+            [step(action="burn")],
+            "'refuse', 'fail-auth', 'black', 'noise', 'freeze' or 'degrade'",
+        ),
         ([step(action="network")], "needs `faults`"),
         ([step(action="network", faults={})], "at least one fault"),
         ([step(action="network", faults={"seed": 4})], "at least one fault"),
@@ -719,3 +722,17 @@ def test_the_client_says_why_a_file_is_refused(engine: Controller) -> None:
         assert paths == ["scenario", "duration", "steps"]
     finally:
         server.stop()
+
+
+def test_new_readers_are_turned_away_where_the_stream_is_served() -> None:
+    refuse = step(targets=["lobby/sub"], action="refuse")
+    (problem,) = checked(refuse)["problems"]
+    assert problem["code"] == "no_network_copy" and "lobby/sub" in problem["message"]
+    # One stream of a sensor alone, a stream without a copy, and beside the other faults.
+    fail = step(targets=["lobby/sub"], action="fail-auth")
+    assert checked(fail)["ok"]
+    assert checked(fail, step(targets=["lobby"]))["ok"]
+    gate = [step(targets=["gate"], action=a) for a in ("refuse", "stall", "disconnect")]
+    assert checked(*gate)["ok"]
+    (problem,) = checked(gate[0], step(targets=["gate"], action="fail-auth"))["problems"]
+    assert problem["code"] == "overlap"

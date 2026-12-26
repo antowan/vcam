@@ -56,7 +56,9 @@ cameras:
 These modes change what the camera produces; the wire to its readers stays
 perfect. For packets lost, late or out of order, a slow link, or a connection
 that stalls or is reset, see [network faults](network-faults.md), which
-combine with every mode.
+combine with every mode. For a camera that refuses new readers, or fails to
+authenticate them, for a while, see
+[New readers turned away](camera-model.md#new-readers-turned-away).
 
 Notes worth knowing:
 

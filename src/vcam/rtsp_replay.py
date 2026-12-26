@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import logging
 import secrets
@@ -32,7 +33,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 
 from . import rtp
-from .netfaults import FaultStage, NetworkFaults, OutageMode, outage_down
+from .netfaults import FaultStage, NetworkFaults, OutageMode, Refusal, outage_down
 from .reader_stats import ReaderHistory, ReaderStats
 from .replay_source import ReplaySource, ReplayTrack, TimelineEntry, find_track
 from .replay_timeline import Join, SharedTimeline
@@ -89,6 +90,7 @@ _REASONS = {
     461: "Unsupported Transport",
     500: "Internal Server Error",
     501: "Not Implemented",
+    503: "Service Unavailable",
 }
 
 
@@ -183,6 +185,8 @@ class Route:
 
     Left out of equality for the same reason.
     """
+    refusing: Refusal | None = field(default=None, compare=False)
+    """What a new reader gets for as long as this is set; those that play go on."""
 
     @classmethod
     def build(
@@ -195,6 +199,7 @@ class Route:
         track: int | str | None = None,
         faults: NetworkFaults | None = None,
         down: OutageMode | None = None,
+        refusing: Refusal | None = None,
     ) -> Route:
         if (username is None) != (password is None):
             raise ValueError("username and password must be given together")
@@ -207,7 +212,8 @@ class Route:
             if username is not None
             else None
         )
-        return cls(path.strip("/"), credentials, loopback_only, track, faults, down)
+        path = path.strip("/")
+        return cls(path, credentials, loopback_only, track, faults, down, refusing)
 
     def tracks(self, source: ReplaySource) -> list[ReplayTrack]:
         """The tracks served here: every one, or the one ``track`` names if the capture has it."""
@@ -328,6 +334,12 @@ class Program:
             if self.epoch_ns is not None
             else None
         )
+
+    def with_routes(self, routes: tuple[Route, ...]) -> Program:
+        """This playback at other routes; the capture is not walked again."""
+        program = copy.copy(self)
+        program.routes = routes
+        return program
 
     def _plan_loop_steps(self) -> list[tuple[int, int]]:
         """Per-packet sequence and timestamp increments for each extra loop.
@@ -1369,7 +1381,13 @@ class ReplayServer:
             route = self.default_program.routes[0]
         if route is None or (route.loopback_only and not is_loopback(connection.peer)):
             return self._error(404, cseq), True
-        if not self._authorised(route, message):
+
+        program = resolved[0] if resolved is not None else connection.program
+        outage = program.outage(route) if program is not None else None
+        # A link that is down answers nothing else. The engine's own reads go on.
+        newcomer = connection.played_path is None and not connection.internal
+        refusing = route.refusing if newcomer and outage is None else None
+        if refusing is Refusal.FAIL_AUTH or not self._authorised(route, message):
             return (
                 build_response(
                     401,
@@ -1383,12 +1401,12 @@ class ReplayServer:
                 True,
             )
 
-        # Only once the reader may see the route: an outage must not tell a
-        # stranger that a path exists.
-        program = resolved[0] if resolved is not None else connection.program
-        outage = program.outage(route) if program is not None else None
+        # Only once the reader may see the route: neither must tell a stranger
+        # that a path exists.
         if outage is not None:
             return self._outage(connection, outage)
+        if refusing is not None:
+            return self._error(503, cseq), True
 
         handlers = {
             "DESCRIBE": self._describe,

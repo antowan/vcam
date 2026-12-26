@@ -50,6 +50,7 @@ from .control_models import (
     Action,
     ApplyRequest,
     AssetRef,
+    CameraAction,
     CameraDetail,
     CameraList,
     CameraPatch,
@@ -882,12 +883,18 @@ def _v2_router(controller: Controller, runs: ScenarioRuns) -> APIRouter:
 
     @v2.post("/cameras/{camera_id}/actions", status_code=202, response_model=OperationResult)
     def camera_actions(
-        body: Action,
+        body: CameraAction,
         camera_id: str = Path(pattern=ID_PATTERN),
         idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
         return accepted(
-            controller.camera_action_v2(camera_id, body.action, idempotency_key=idempotency_key)
+            controller.camera_action_v2(
+                camera_id,
+                body.action,
+                stream=body.stream,
+                seconds=body.seconds,
+                idempotency_key=idempotency_key,
+            )
         )
 
     @v2.get("/scenes")
