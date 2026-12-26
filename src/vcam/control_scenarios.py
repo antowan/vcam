@@ -1,24 +1,16 @@
-"""The scenario routes of the control API v2 (capability ``scenarios``)."""
+"""Scenarios on a running engine, for the control API v2 (capability ``scenarios``)."""
 
 from __future__ import annotations
 
 from typing import Any
 
 import yaml
-from fastapi import APIRouter
-from pydantic import Field, ValidationError
+from pydantic import ValidationError
 
 from .control import ControlError, Controller
-from .control_models import RequestBody
 from .control_v2 import validation_errors
 from .model_v2 import CameraV2, StreamSpec
 from .scenario import Scenario, check, parse_scenario
-
-
-class ScenarioRequest(RequestBody):
-    """A scenario file, as its YAML text (JSON is YAML too)."""
-
-    text: str = Field(min_length=1)
 
 
 def _parse(text: str) -> Scenario:
@@ -41,9 +33,3 @@ def check_scenario(controller: Controller, text: str) -> dict[str, Any]:
         return str(state["network"]["status"] if copy else state["status"])
 
     return check(scenario, views.stack, status)
-
-
-def add_scenario_routes(v2: APIRouter, controller: Controller) -> None:
-    @v2.post("/scenarios/check")
-    def scenario_check(body: ScenarioRequest) -> dict[str, Any]:
-        return check_scenario(controller, body.text)

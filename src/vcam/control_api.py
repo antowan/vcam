@@ -69,10 +69,11 @@ from .control_models import (
     ReadyView,
     ReloadRequest,
     ScanRequest,
+    ScenarioRequest,
     StreamLink,
     StreamLinks,
 )
-from .control_scenarios import add_scenario_routes
+from .control_scenarios import check_scenario
 from .control_v2 import API_VERSIONS, CAPABILITIES, DEVICE_CAPABILITY, devices_document
 from .errors import ProbeError
 from .model_v2 import StackV2
@@ -1457,7 +1458,10 @@ def _v2_router(controller: Controller) -> APIRouter:
     ) -> dict[str, Any]:
         return controller.stream_samples_v2(camera_id, stream, since)
 
-    add_scenario_routes(v2, controller)
+    @v2.post("/scenarios/check")
+    def scenario_check(body: ScenarioRequest) -> dict[str, Any]:
+        return check_scenario(controller, body.text)
+
     return v2
 
 
