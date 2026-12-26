@@ -48,9 +48,10 @@ def test_the_measures_of_known_streams(tmp_path: Path) -> None:
     resolve_binary(allow_download=False)
     clip = tmp_path / "clip.mp4"
     # B-frames, and a constant bitrate: 25 fps, a keyframe every 2 s, 1 Mbit/s.
+    # Longer than the test: where a file loops, ffmpeg can send a few frames early.
     subprocess.run(
         ["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
-         "-t", "20", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "3", "-b:v", "1M",
+         "-t", "120", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-bf", "3", "-b:v", "1M",
          "-x264-params", "keyint=50:scenecut=0:nal-hrd=cbr:vbv-maxrate=1000:vbv-bufsize=1000",
          str(clip)],
         check=True, timeout=60,
