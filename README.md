@@ -273,7 +273,7 @@ for authentication, timeout and synthetic-publisher verification.
 | [Running as a service](docs/service.md) | systemd (Linux) and launchd (macOS) installation |
 | [Docker](docs/docker.md) | image details, compose, multi-arch builds, aarch64/Jetson |
 | [Cheat sheet](CHEATSHEET.md) | one-page command map |
-| [Proposals](docs/proposals/) | designs not built yet: recordings, destinations, media paths |
+| [Proposals](docs/proposals/) | designs not built yet: recordings, destinations, media paths, ONVIF device emulation |
 
 ## Development
 

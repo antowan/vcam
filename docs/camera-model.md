@@ -1818,4 +1818,8 @@ feature is in parentheses.
   gives a thumbnail and a short clip of each input (`input-previews`). All
   six are implemented. The engine also shows what each camera stream
   publishes the same way (`camera-previews`).
-- Network faults (#115) and ONVIF identity (#116) are next to be designed.
+- **ONVIF identity** (`onvif-emulation`), proposed in
+  [ONVIF device emulation](proposals/onvif-identity.md): a camera answers
+  ONVIF discovery and device and media services, with optional PTZ, so ONVIF
+  clients can add it. Tracked in #116.
+- Network faults (#115) are next to be designed.
