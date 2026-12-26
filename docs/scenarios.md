@@ -39,13 +39,14 @@ Each step has:
 | Field | Meaning |
 | --- | --- |
 | `at` | When it fires, from the start of the run |
-| `targets` | `all`, or a list of cameras (`gate`), streams (`gate/main`) and scenes. A camera stands for all its streams. A scene and `all` stand for the cameras that are enabled |
+| `targets` | `all`, or a list of up to 1,000 cameras (`gate`), streams (`gate/main`) and scenes. A camera stands for all its streams. A scene and `all` stand for the cameras that are enabled |
 | `action` | One of the [actions](#actions) below |
 | `for` | How long the action lasts, at least 1 s. Until the end of the scenario when left out |
 | `repeat` | `every`: the time from one start to the next, longer than `for`. `times`: how often the step fires in all, 2 or more; as often as fits when left out |
 | `faults` | For the `network` action only: the faults, as in a stream's `network` ([Network faults](network-faults.md)) |
 
-A time is `01:30:00`, `05:00` (five minutes), `1h30m`, `30s`, or a number of seconds.
+A time is `01:30:00`, `05:00` (five minutes), `1h30m`, `30s`, or a number of seconds, kept to the millisecond.
+Quote an ID that YAML reads as something else, such as `"off"` or `"12"`.
 
 A step must start and end within the scenario. All steps together can fire 5,000 times.
 
@@ -76,7 +77,7 @@ could not run on the engine as it is now, it gives every reason and exits with 1
 | `unknown_target` | No camera, stream or scene has this name |
 | `camera_disabled` | The camera is disabled |
 | `no_target` | `all` or a scene has no enabled camera |
-| `not_running` | A stream, or its faulted copy, is not running |
+| `not_running` | A stream is not running, or its faulted copy is not |
 | `no_network_copy` | A `network`, `stall` or `reset` step targets a stream without a faulted copy |
 | `published_together` | Another stream would stop too, because both come from one program (a main and a sub stream of one sensor, for example). Target both, or the camera |
 | `overlap` | Two steps act on one stream at the same time. A step may start as another ends. A stream and its faulted copy are apart |

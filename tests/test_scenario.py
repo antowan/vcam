@@ -19,6 +19,8 @@ from vcam.control import Controller
 from vcam.control_api import ControlServer, create_app
 from vcam.control_client import ControlClientError
 from vcam.control_client_v2 import ControlClientV2
+from vcam.control_scenarios import check_scenario
+from vcam.control_v2 import V2Views
 from vcam.model_v2 import CameraV2, StackV2, StreamSpec
 from vcam.scenario import MAX_FIRINGS, Scenario, check, parse_scenario, parse_time, show_time
 from vcam.supervisor import Supervisor
@@ -88,7 +90,22 @@ def test_a_time_can_be_written_in_several_ways(written: object, seconds: float) 
 
 
 @pytest.mark.parametrize(
-    "written", ["", " ", "5", "00:90", "61:00", "30m1h", "-5s", "1d", True, None, []]
+    "written",
+    [
+        "",
+        " ",
+        "5",
+        "00:90",
+        "61:00",
+        "30m1h",
+        "-5s",
+        "1d",
+        True,
+        None,
+        [],
+        10**400,
+        "9" * 400 + ":00:00",
+    ],
 )
 def test_what_is_not_a_time_is_refused(written: object) -> None:
     with pytest.raises(ValueError, match="a time is written"):
@@ -144,8 +161,8 @@ def test_a_repeat_that_ends_with_the_scenario_fits() -> None:
     ("steps", "message"),
     [
         ([], "at least 1 item"),
-        ([step(at="01:00:00")], "but the scenario ends at 01:00:00"),
-        ([step(at="59m45s")], "step 1 ends at 01:00:15, after the scenario"),
+        ([step(at="01:00:00")], "step 1 starts at 01:00:00, but the scenario ends"),
+        ([step(at="59m45s")], "step 1 ends at 01:00:15, but the scenario ends"),
         ([step(), step(repeat={"every": "20m", "times": 4})], "step 2 ends at 01:05:30"),
         ([step(repeat={"every": "30s"})], "must be longer than `for`"),
         ([step(**{"for": None}, repeat={"every": "5m"})], "needs `for`"),
@@ -154,12 +171,18 @@ def test_a_repeat_that_ends_with_the_scenario_fits() -> None:
         ([step(action="network")], "needs `faults`"),
         ([step(action="network", faults={})], "at least one fault"),
         ([step(action="network", faults={"seed": 4})], "at least one fault"),
+        ([step(action="network", faults={"loss_burst": 9, "queue_ms": 5})], "at least one fault"),
         ([step(faults={"loss": 5})], "goes with the network action"),
         ([step(targets=[])], "targets is `all`"),
         ([step(targets="gate")], "targets is `all`"),
         ([step(targets=["a/b/c"])], "is not the ID"),
         ([step(targets=["gate/"])], "is not the ID"),
-        ([step(targets=[4])], "is not the ID"),
+        ([step(targets=[4])], "a target is text"),
+        ([step(targets=["gate"] * 1001)], "at most 1000 targets"),
+        (
+            [step(action="restart", **{"for": None}, at=0, repeat={"every": "20m", "times": 4})],
+            "step 1 ends at 01:00:00, but the scenario ends at 01:00:00",
+        ),
         ([step(targets=yaml.safe_load("[off]"))], "quote the ID"),
         ([step(**{"for": "0s"})], "greater than or equal to 1"),
         ([step(at=float("nan"))], "greater than or equal to 0"),
@@ -299,6 +322,8 @@ def test_two_steps_cannot_act_on_one_stream_at_once() -> None:
 
 def test_steps_that_touch_do_not_overlap() -> None:
     assert checked(step(at=0), step(at=30), step(at=60, action="restart", **{"for": None}))["ok"]
+    # Whatever the rounding of 0.1 + 1.1, which is more than 1.2.
+    assert checked(step(at=0.1, **{"for": 1.1}), step(at=1.2))["ok"]
     # The faulted copy is apart from the stream.
     assert checked(step(), step(action="stall"))["ok"]
     twice = step(action="restart", **{"for": None})
@@ -324,6 +349,12 @@ duration: 01:00:00
 steps:
   - {at: 00:05:00, targets: [lobby], action: disconnect, for: 30s, repeat: {every: 10m, times: 2}}
 """
+
+#: Ten levels of aliases: a hundred bytes that print as ten billion characters.
+ALIASES = "a: &a [x, x, x, x, x, x, x, x, x, x]\n" + "".join(
+    f"{b}: &{b} [{', '.join([f'*{a}'] * 10)}]\n"
+    for a, b in zip("abcdefghi", "bcdefghij", strict=True)
+)
 
 
 @pytest.fixture
@@ -366,11 +397,29 @@ def test_the_api_checks_a_scenario(engine: Controller) -> None:
             (SCENARIO.replace("30s", "soon"), "steps.0.for"),
             ("steps: [", ""),
             ("just text", ""),
+            ("scenario: 2026-02-30", ""),
+            ("[" * 5000, ""),
+            (ALIASES + SCENARIO.replace("[lobby]", "[*j]"), "steps.0.targets"),
         ):
             answer = client.post("/api/v2/scenarios/check", json={"text": text})
             error = answer.json()["error"]
             assert (answer.status_code, error["code"]) == (422, "validation_failed")
             assert error["details"]["errors"][0]["path"] == path
+
+
+def test_a_copy_whose_stream_is_down_is_a_problem(
+    engine: Controller, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = SCENARIO.replace("lobby", "gate").replace("disconnect", "stall")
+    for stream, copy, message in (
+        ("running", "running", None),
+        ("failed", "running", "faulted copy not running: gate/main (failed)"),
+        ("running", "starting", "faulted copy not running: gate/main (starting)"),
+    ):
+        state = {"status": stream, "network": {"status": copy}}
+        monkeypatch.setattr(V2Views, "stream_state", lambda *a, state=state: state)
+        found = check_scenario(engine, text)
+        assert [p["message"] for p in found["problems"]] == ([message] if message else [])
 
 
 def test_the_command_checks_a_file(

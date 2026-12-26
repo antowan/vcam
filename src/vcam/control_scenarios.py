@@ -18,7 +18,8 @@ def _parse(text: str) -> Scenario:
         return parse_scenario(text)
     except ValidationError as exc:
         errors = validation_errors(exc)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, RecursionError):
+        # ValueError: a date that does not exist, which YAML reads by itself.
         errors = [{"path": "", "code": "yaml", "message": "invalid YAML"}]
     raise ControlError(422, "validation_failed", "the scenario is invalid", {"errors": errors})
 
@@ -30,6 +31,9 @@ def check_scenario(controller: Controller, text: str) -> dict[str, Any]:
 
     def status(camera: CameraV2, stream: StreamSpec, copy: bool) -> str:
         state = views.stream_state(camera, stream)
-        return str(state["network"]["status"] if copy else state["status"])
+        # A copy goes on running while its stream is down, with nothing to send.
+        if copy and state["status"] == "running":
+            return str(state["network"]["status"])
+        return str(state["status"])
 
     return check(scenario, views.stack, status)

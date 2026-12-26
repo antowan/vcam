@@ -32,8 +32,7 @@ MAX_DURATION = 7 * 86_400.0
 #: Steps as written, and steps as fired once their repeats are counted.
 MAX_STEPS = 1_000
 MAX_FIRINGS = 5_000
-#: Times are written to the millisecond; sums of them are floats.
-TOLERANCE = 0.0005
+MAX_TARGETS = 1_000
 
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)")
 _UNITS_RE = re.compile(
@@ -45,21 +44,26 @@ def parse_time(value: object) -> float:
     """Seconds from ``01:30:00``, ``05:00``, ``1h30m``, ``30s`` or a number.
 
     YAML itself reads ``10:00:00`` as the number 36000, which is the same time.
+    Times are kept to the millisecond, so that those written alike are equal.
     """
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    if isinstance(value, str):
-        text = value.strip()
-        if match := _CLOCK_RE.fullmatch(text):
-            hours, minutes, seconds = int(match[1] or 0), int(match[2]), float(match[3])
-            if minutes < 60 and seconds < 60:
-                return hours * 3600 + minutes * 60 + seconds
-        elif match := _UNITS_RE.fullmatch(text):
-            return sum(
-                float(part or 0) * unit
-                for part, unit in zip(match.groups(), (3600, 60, 1), strict=True)
-            )
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return round(float(value), 3)
+        if isinstance(value, str) and (seconds := _read_time(value.strip())) is not None:
+            return round(seconds, 3)
+    except OverflowError:
+        pass
     raise ValueError("a time is written 01:30:00, 05:00, 1h30m, 30s or as a number of seconds")
+
+
+def _read_time(text: str) -> float | None:
+    if match := _CLOCK_RE.fullmatch(text):
+        hours, minutes, seconds = int(match[1] or 0), int(match[2]), float(match[3])
+        return hours * 3600 + minutes * 60 + seconds if minutes < 60 and seconds < 60 else None
+    if match := _UNITS_RE.fullmatch(text):
+        parts = zip(match.groups(), (3600, 60, 1), strict=True)
+        return sum(float(part or 0) * unit for part, unit in parts)
+    return None
 
 
 def show_time(seconds: float) -> str:
@@ -129,18 +133,26 @@ class Step(BaseModel):
             return value
         if not isinstance(value, list) or not value:
             raise ValueError("targets is `all`, or a list of cameras, camera/stream and scenes")
+        if len(value) > MAX_TARGETS:
+            raise ValueError(f"a step has at most {MAX_TARGETS} targets")
         for target in value:
             if isinstance(target, bool):
                 raise ValueError("YAML reads on, off, yes and no as true or false: quote the ID")
-            parts = target.split("/") if isinstance(target, str) else []
+            if not isinstance(target, str):
+                # Never printed: YAML aliases make a value far larger than its file.
+                raise ValueError("a target is text: quote an ID that YAML reads as something else")
+            parts = target.split("/")
             if not 1 <= len(parts) <= 2 or not all(map(CAMERA_NAME_RE.fullmatch, parts)):
-                raise ValueError(f"{target!r} is not the ID of a camera or scene, or camera/stream")
+                raise ValueError(
+                    f"{target[:80]!r} is not the ID of a camera or scene, or camera/stream"
+                )
         return value
 
     @model_validator(mode="after")
     def _check_action(self) -> Step:
         if self.action is Action.NETWORK:
-            if self.faults is None or self.faults == NetworkFaults(seed=self.faults.seed):
+            faults = self.faults
+            if faults is None or not (faults.shapes_packets or faults.outage is not None):
                 raise ValueError("a network step needs `faults`, with at least one fault")
         elif self.faults is not None:
             raise ValueError(f"`faults` goes with the network action, not {self.action.value}")
@@ -183,11 +195,11 @@ class Scenario(BaseModel):
             total += self._count(step)
             if total > MAX_FIRINGS:
                 raise ValueError(f"the steps fire more than {MAX_FIRINGS} times in all")
-            end = self.firings(step)[-1][1]
-            if end > self.duration + TOLERANCE:
+            start, end = self.firings(step)[-1]
+            if end > self.duration or start >= self.duration:
                 raise ValueError(
                     f"step {number} ends at {show_time(end)}, "
-                    f"after the scenario ({show_time(self.duration)})"
+                    f"but the scenario ends at {show_time(self.duration)}"
                 )
         return self
 
@@ -196,10 +208,11 @@ class Scenario(BaseModel):
             return 1
         if step.repeat.times is not None:
             return step.repeat.times
+        # In milliseconds, which divide without a rest that is only rounding.
         # A restart as the scenario ends would be cut short, so it does not count.
-        length = 2 * TOLERANCE if step.action is Action.RESTART else step.duration or 0
-        room = self.duration - step.at - length + TOLERANCE
-        return max(1, int(room // step.repeat.every) + 1)
+        length = 0.001 if step.action is Action.RESTART else step.duration or 0
+        room = round((self.duration - step.at - length) * 1000)
+        return max(1, room // round(step.repeat.every * 1000) + 1)
 
     def firings(self, step: Step) -> list[tuple[float, float]]:
         """When ``step`` starts and ends, each time it fires; a restart ends as it starts."""
@@ -211,7 +224,7 @@ class Scenario(BaseModel):
             length = step.duration
         every = step.repeat.every if step.repeat is not None else 0.0
         starts = [step.at + number * every for number in range(self._count(step))]
-        return [(start, start + length) for start in starts]
+        return [(round(start, 3), round(start + length, 3)) for start in starts]
 
 
 def parse_scenario(text: str) -> Scenario:
