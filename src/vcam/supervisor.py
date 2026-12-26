@@ -55,10 +55,9 @@ from .models import (
     NetworkCopySpec,
     ReplaySpec,
     SimulationMode,
-    SimulationSpec,
     StreamMode,
 )
-from .picture import PictureEffect, PictureSwitch, StreamEffects
+from .picture import PictureSwitch, StreamEffects
 from .probe import MediaInfo, try_probe
 from .processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess, Publisher
 from .reconcile import (
@@ -76,6 +75,7 @@ from .reconcile import (
 )
 from .render import clock_input, needs_render
 from .service import running_vcam_command
+from .simulation import SimulationScheduler
 from .sources import display_source
 from .synchronized import CopySource, SyncGroup, SyncMember, admit_source
 
@@ -187,59 +187,6 @@ def build_replay_env(stack: CameraStack) -> dict[str, str]:
     return {REPLAY_PASSWORD_ENV: stack.server.auth.password}
 
 
-class SimulationScheduler:
-    """Takes a `flaky` camera's publisher down and back up on a cycle.
-
-    The publisher is flagged ``suspended`` for the duration, which keeps the
-    monitor's crash-restart logic out of the scheduled cycle: a planned stop
-    counts neither against the restart backoff nor the restart budget.
-
-    Only ``flaky`` needs this. The other modes, ``stutter`` included, are
-    expressed inside a single ffmpeg filter graph — swapping publishers mid-run
-    tears the path's stream down and leaves attached readers stalled for good.
-    """
-
-    def __init__(self, runtime: CameraRuntime, spec: SimulationSpec, now: float) -> None:
-        self.runtime = runtime
-        if isinstance(runtime.process, SyncMember):
-            raise SupervisorError("simulations are not supported on synchronized publishers")
-        self.process = runtime.process
-        self.spec = spec
-        self.state = "up"  # "up" | "event"
-        self._next_event = now + spec.interval
-
-    @property
-    def state_label(self) -> str:
-        return "up" if self.state == "up" else "down"
-
-    def tick(self, now: float) -> None:
-        if now < self._next_event:
-            return
-        if self.state == "up":
-            self._begin(now)
-        else:
-            self._end(now)
-
-    def _begin(self, now: float) -> None:
-        logger.info(
-            "%s: [simulation] dropping the stream for %gs",
-            self.runtime.camera.name,
-            self.spec.duration,
-        )
-        self.process.suspended = True
-        self.process.stop()
-        self.state = "event"
-        self._next_event = now + self.spec.duration
-
-    def _end(self, now: float) -> None:
-        logger.info("%s: [simulation] stream restored", self.runtime.camera.name)
-        self.process.suspended = False
-        if not getattr(self.process, "held", False):
-            self.process.start()
-        self.state = "up"
-        self._next_event = now + self.spec.interval
-
-
 class ApplyError(SupervisorError):
     """Some changes of a granular apply failed; the others took effect."""
 
@@ -306,6 +253,8 @@ class Supervisor:
         # Picture effects that streams can get for a while, apart from it too.
         self.effects: dict[CameraKey, StreamEffects] = {}
         self._not_back: set[CameraKey] = set()
+        self._rewound: set[CameraKey] = set()
+        """The streams that the last :class:`ReadyCommand` started from their beginning."""
         """Streams whose publisher did not start again as their effects changed."""
         # Epochs of scenes whose members are all replays, chosen on first use.
         self.scene_epochs: dict[str, int] = {}
@@ -1028,7 +977,7 @@ class Supervisor:
         if isinstance(command, LinkCommand):
             return self._fault_links(command.links)
         if isinstance(command, ReadyCommand):
-            return self._make_ready(command.effects)
+            return self._make_ready(command)
         if isinstance(command, PictureCommand):
             return self._switch_picture(command)
         if command.before_apply is not None:
@@ -1165,9 +1114,9 @@ class Supervisor:
                 result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
         return result
 
-    def _make_ready(self, wanted: dict[CameraKey, frozenset[PictureEffect]]) -> StepResult:
-        """Give the publishers the effects of ``wanted``; those that change start again."""
-        result = StepResult(time.monotonic(), [])
+    def _make_ready(self, command: ReadyCommand) -> StepResult:
+        """Give the publishers their effects, and start again those that change or rewind."""
+        wanted = command.effects
         before = {key: stream.ready for key, stream in self.effects.items()}
         changed = {key for key in {*before, *wanted} if before.get(key) != wanted.get(key)}
         retried, self._not_back = self._not_back, set()
@@ -1175,27 +1124,71 @@ class Supervisor:
             key: StreamEffects(ready) if key in changed else self.effects[key]
             for key, ready in wanted.items()
         }
+        self._rewound = set(command.streams)
+        again: list[tuple[Publisher, list[CameraKey]]] = []
         for process, runtimes in self._publishers():
             keys = [camera_key(self.stack, runtime.camera) for runtime in runtimes]
-            if changed.isdisjoint(keys) and (process.running or retried.isdisjoint(keys)):
-                continue
-            process.picture = self._picture_switch([camera for camera, _ in process.outputs])
-            for runtime in runtimes:
-                runtime.refresh_mode()
-            if process.held or process.suspended:
-                continue  # It takes them as it starts.
+            changes = not changed.isdisjoint(keys) or not (
+                process.running or retried.isdisjoint(keys)
+            )
+            rewinds = (
+                not self._rewound.isdisjoint(keys)
+                and not process.held
+                and (process.running or process.suspended)
+            )
+            if changes:
+                process.picture = self._picture_switch([camera for camera, _ in process.outputs])
+                for runtime in runtimes:
+                    runtime.refresh_mode()
+            if rewinds:
+                for runtime in runtimes:
+                    if runtime.scheduler is not None:
+                        runtime.scheduler.restart(time.monotonic())
+            if rewinds or (changes and not (process.held or process.suspended)):
+                again.append((process, keys))  # Any other takes them as it starts.
+        # All stop, then all start, so that they start together.
+        for process, _ in again:
+            process.stop()
+        errors = self._rewind_timelines(command)
+        began = time.monotonic()
+        for _, keys in again:
             try:
                 self._camera_action(keys[0], "restart")
             except (LookupError, OSError, VcamError) as exc:
                 self._not_back.update(keys)
-                result.errors.append(str(exc))
-        return result
+                errors.append(str(exc))
+        return StepResult(began, errors)
+
+    def _rewind_timelines(self, command: ReadyCommand) -> list[str]:
+        """Start the captures and the clocks of ``command`` from their beginning."""
+        members = [
+            runtime.process
+            for runtime in self.runtimes
+            if isinstance(runtime.process, SyncMember)
+            and camera_key(self.stack, runtime.camera) in self._rewound
+        ]
+        clocks = {member.group.name for member in members if member.group.epoch_ns}
+        # The capture of a scene starts again with its clock.
+        on_clock = {
+            (replay.replay.port, replay.replay.name)
+            for replay in self.replays
+            if replay.replay.sync_group is not None
+        }
+        captures = tuple(key for key in command.captures if key not in on_clock)
+        errors = self._act_on_each(StreamsCommand("restart", (), captures)).errors
+        for group in self.sync_groups:
+            if group.name in clocks and not group.held:
+                try:
+                    self._clock_action(group.name, "restart")
+                except (LookupError, OSError, VcamError) as exc:
+                    errors.append(str(exc))
+        return errors
 
     def _switch_picture(self, command: PictureCommand) -> StepResult:
         errors: list[str] = []
         if not command.ready.keys() <= self.effects.keys():
             others = {key: stream.ready for key, stream in self.effects.items()}
-            errors = self._make_ready({**others, **command.ready}).errors
+            errors = self._make_ready(ReadyCommand({**others, **command.ready})).errors
         result = StepResult(time.monotonic(), errors)
         times = []
         for key in command.streams:
@@ -1220,14 +1213,20 @@ class Supervisor:
         return dataclasses.replace(result, began=min(times, default=result.began))
 
     def not_ready(self) -> dict[str, str]:
-        """The streams with picture effects whose publisher is not back yet, and what it said."""
-        return {
-            runtime.camera.name: process.said()
-            for process, runtimes in self._publishers()
-            if process.picture is not None and not (process.held or process.suspended)
-            if not (process.running and process.picture.publishing)
-            for runtime in runtimes
-        }
+        """The streams of the last :class:`ReadyCommand` that are not back, and what they said."""
+        late: dict[str, str] = {}
+        for process, runtimes in self._publishers():
+            if process.held or process.suspended:
+                continue
+            if process.picture is not None:
+                back = process.running and process.picture.publishing
+            elif self._rewound.isdisjoint(camera_key(self.stack, r.camera) for r in runtimes):
+                continue
+            else:
+                back = all(self._camera_state(runtime) == "running" for runtime in runtimes)
+            if not back:
+                late |= {runtime.camera.name: process.said() for runtime in runtimes}
+        return late
 
     def _wait_for_links(self, names: set[str]) -> list[str]:
         """Give the capture servers a moment to serve copies as asked; those they do not."""

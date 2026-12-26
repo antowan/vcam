@@ -96,11 +96,15 @@ class LinkCommand:
 class ReadyCommand:
     """Make picture effects ready on these streams, and on no other; a :class:`StepResult`.
 
-    The publisher of a stream that gains or loses some starts again, once. The
-    configuration does not change.
+    The publisher of a stream that gains or loses some starts again, once. So
+    do ``streams`` and ``captures``, which play files, from their beginning;
+    ``began`` is when they did. The configuration does not change.
     """
 
     effects: dict[CameraKey, frozenset[PictureEffect]]
+    streams: tuple[CameraKey, ...] = ()
+    """One that is on a clock starts again with its whole clock."""
+    captures: tuple[CameraKey, ...] = ()
     future: Future = field(default_factory=Future)
 
 

@@ -63,7 +63,9 @@ RETRY_SECONDS = 1.0
 POLL_SECONDS = 0.1
 #: How long a request to stop waits for the streams to be back.
 STOP_SECONDS = 20.0
-#: How long the streams get to publish again once they are ready for picture effects.
+#: How long after the files start again the time of a run does: their readers come back meanwhile.
+START_SECONDS = 5.0
+#: How long the streams get to publish again before a run fails.
 READY_SECONDS = 30.0
 
 
@@ -104,6 +106,7 @@ def check_document(scenario: Scenario, found: Checked) -> dict[str, Any]:
         "ok": not found.problems,
         "problems": [problem.as_dict() for problem in found.problems],
         "restarts": found.restarts,
+        "rewinds": found.rewind_names,
         "steps": [step.to_dict() for step in found.steps],
     }
 
@@ -150,7 +153,7 @@ class ScenarioRuns:
                 scenario,
                 found,
                 functools.partial(self._prepare, found),
-                functools.partial(self._begin, found),
+                functools.partial(self._begin, scenario, found),
                 self._serving,
                 functools.partial(self.controller.events_v2.publish, "run"),
             )
@@ -293,22 +296,40 @@ class ScenarioRuns:
         return not supervisor.stopping and supervisor.engine_state == "running"
 
     def _prepare(self, found: Checked, stopped: Callable[[], bool]) -> Begun:
-        """Make the streams ready for the picture effects of the run, before its time starts."""
-        if not found.effects:
+        """Make the streams ready for the run, before its time starts.
+
+        They get its picture effects, and those that play a file start from its
+        beginning.
+        """
+        if not found.effects and not found.rewinds:
             return Begun()
 
         try:
-            began, error = self._run(lambda: self._ready_command(found))
+            began, error = self._run(lambda: self._start_command(found))
         except _NotTaken as exc:
             return Begun(error=str(exc))
         try:
+            if error is None and began is not None and found.rewinds:
+                # The same time for each run, so that the files are at the same place.
+                self._sleep_until(began + START_SECONDS, stopped)
             if error is None and (late := self._wait_ready(stopped)):
                 names = [f"{name} ({why})" if why else name for name, why in late.items()]
                 error = f"not publishing after {READY_SECONDS:g} s: {', '.join(names)}"
         except Exception as exc:  # whatever it is, the streams have to be given back
             logger.exception("scenario: cannot tell whether the streams are ready")
             error = redact_text(str(exc)) or type(exc).__name__
-        return Begun(lambda: self._undo(lambda: (ReadyCommand({}), [])), error, began)
+        undo = (lambda: self._undo(lambda: (ReadyCommand({}), []))) if found.effects else None
+        return Begun(undo, error, began)
+
+    def _sleep_until(self, at: float, stopped: Callable[[], bool]) -> None:
+        while (left := at - time.monotonic()) > 0 and not stopped() and self._serving():
+            time.sleep(min(left, POLL_SECONDS))
+
+    def _start_command(self, found: Checked) -> tuple[ReadyCommand, list[str]]:
+        """What starts the run: its picture effects, and its files from their beginning."""
+        ready, gone = self._ready_command(found)
+        streams, captures, missing = self._streams(found.rewinds)
+        return ReadyCommand(ready.effects, streams, captures), [*gone, *missing]
 
     def _ready_command(self, found: Checked) -> tuple[ReadyCommand, list[str]]:
         """What makes the streams ready for the picture effects of the run."""
@@ -321,7 +342,7 @@ class ScenarioRuns:
         return ReadyCommand(effects), gone
 
     def _wait_ready(self, stopped: Callable[[], bool]) -> dict[str, str]:
-        """Wait for the streams with picture effects to publish; those that do not, and why."""
+        """Wait for the streams of the run to publish; those that do not, and why."""
         deadline = time.monotonic() + READY_SECONDS
         while True:
             late = self.controller.supervisor.not_ready()
@@ -341,12 +362,14 @@ class ScenarioRuns:
             self.controller.target_stack.server.rtsp_port,
         )
 
-    def _begin(self, found: Checked, step: Step, planned: PlannedStep) -> Begun:
+    def _begin(self, scenario: Scenario, found: Checked, step: Step, planned: PlannedStep) -> Begun:
         def fault(action: str) -> tuple[LinkCommand, list[str]]:
             down = {Action.STALL: OutageMode.STALL, Action.RESET: OutageMode.RESET}
-            link = LinkFault(faults=step.faults, down=down.get(step.action))
-            names = [f"{target}@network" for target in planned.target_names]
-            return LinkCommand(dict.fromkeys(names, link if action == "stop" else None)), []
+            links: dict[str, LinkFault | None] = {}
+            for target in planned.target_names:
+                link = LinkFault(scenario.faults(step, target), down.get(step.action))
+                links[f"{target}@network"] = link if action == "stop" else None
+            return LinkCommand(links), []
 
         def act(action: str) -> tuple[StreamsCommand, list[str]]:
             streams, captures, gone = self._streams(planned.targets)

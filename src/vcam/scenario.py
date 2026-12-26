@@ -9,6 +9,7 @@ each step acts on, and every reason why the scenario could not run there.
 from __future__ import annotations
 
 import re
+import zlib
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field, replace
 from enum import Enum
@@ -192,6 +193,13 @@ class Scenario(BaseModel):
 
     scenario: str
     duration: Span
+    seed: int = Field(
+        default=0,
+        ge=0,
+        lt=2**53,
+        strict=True,
+        description="What the random faults of the steps are drawn from",
+    )
     steps: list[Step] = Field(min_length=1, max_length=MAX_STEPS)
 
     @field_validator("scenario")
@@ -220,6 +228,18 @@ class Scenario(BaseModel):
         length = 0.001 if step.action is Action.RESTART else step.duration or 0
         room = round((self.duration - step.at - length) * 1000)
         return max(1, room // round(step.repeat.every * 1000) + 1)
+
+    def faults(self, step: Step, target: str) -> NetworkFaults | None:
+        """The faults of ``step`` on ``target``, with a seed: every run loses the same packets.
+
+        It is not that of the other targets and steps, nor does it change as
+        steps are added to the file.
+        """
+        faults = step.faults
+        if faults is None or faults.seed is not None:
+            return faults
+        seed = zlib.crc32(f"{self.seed} {step.at} {target}".encode())
+        return faults.model_copy(update={"seed": seed})
 
     def firings(self, step: Step) -> list[tuple[float, float]]:
         """When ``step`` starts and ends, each time it fires; a restart ends as it starts."""
@@ -324,6 +344,12 @@ class Checked:
     restarts: list[str] = field(default_factory=list)
     """The streams that start again as a run starts, to be ready for its picture
     effects, and once more as it ends."""
+    rewinds: list[Target] = field(default_factory=list)
+    """The streams that play a file, which start again from its beginning as a run starts."""
+
+    @property
+    def rewind_names(self) -> list[str]:
+        return ["/".join(target) for target in self.rewinds]
 
     @property
     def effects(self) -> dict[Target, frozenset[PictureEffect]]:
@@ -365,7 +391,18 @@ class _Check:
         # In the order of the file.
         self._found.sort(key=lambda found: found[0])
         checked = Checked(steps, [problem for _, problem in self._found])
-        return replace(checked, restarts=self._restarts(checked.effects))
+        return replace(
+            checked, restarts=self._restarts(checked.effects), rewinds=list(self._rewinds())
+        )
+
+    def _rewinds(self) -> Iterator[Target]:
+        """Those of every camera that plays, targeted or not: the reader may read them all."""
+        for camera in self.stack.cameras:
+            if camera.enabled and camera.kind in ("file", "capture"):
+                for stream in camera.streams:
+                    # A `flaky` stream is suspended from time to time.
+                    if self.status(camera, stream, False) in ("running", "suspended"):
+                        yield camera.id, stream.name
 
     def _restarts(self, targets: Iterable[Target]) -> list[str]:
         """``targets``, with the streams that come from the same programs."""

@@ -68,6 +68,11 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration and the version of vcam, on disk until you delete it.
   `vcam scenario list`, `note`, `record` and `delete`; `/runs/{id}/record`,
   `/samples` and `/notes` in the v2 API. Capability `run-records`.
+- **The same conditions in every run**: as a run starts, every camera that plays a
+  file starts again from its beginning, and the time of the run starts 5 s later.
+  The random faults of a `network` step repeat from run to run, from the `seed`
+  of the scenario. `rewinds` in the run and its check names the streams that
+  start again.
 
 ### Changed
 

@@ -34,6 +34,7 @@ steps:
 | --- | --- |
 | `scenario` | The name: letters, digits, `_`, `.` and `-` |
 | `duration` | How long a run lasts, up to 7 days |
+| `seed` | A whole number that the random faults of the steps are drawn from ([Same conditions](#the-same-conditions-every-time)); 0 when left out |
 | `steps` | 1 to 1,000 steps, in any order |
 
 Each step has:
@@ -133,6 +134,8 @@ vcam scenario run nightly.yaml -c cameras.yaml
 The engine checks the scenario again, refuses it with every reason when it could not run, and otherwise plays it. The
 command prints each step as it starts and ends, and exits with 1 when the run did not reach its end or a step failed.
 
+- Every camera that plays a file starts again as the run starts, so its readers are cut once
+  ([Same conditions](#the-same-conditions-every-time)).
 - The engine runs the scenario, not the command. Ctrl-C, or a client that goes away, stops nothing. `--detach` starts
   the run and returns at once.
 - One scenario runs at a time on an engine.
@@ -151,15 +154,37 @@ A step starts when it is due, or a little later: the engine carries out one chan
 half a second to follow. The run gives the time at which the engine began each step, and the time at which it had undone
 it.
 
-A run is `preparing` until its streams are ready for its picture effects, or for a moment without any, then `running`.
+A run is `preparing` until its files play from their start and its streams are ready for its picture effects, then
+`running`.
 It is over once `finished_at` is set, as:
 
 | Status | Meaning |
 | --- | --- |
 | `completed` | It reached its duration |
-| `failed` | A stream could not be made ready for its [picture effects](#picture-effects); no step fired. `error` says why |
+| `failed` | A stream did not come back as the run started; no step fired. `error` says which and why |
 | `stopped` | It was stopped |
 | `interrupted` | The engine stopped during the run |
+
+### The same conditions every time
+
+Two runs of one scenario, on one configuration and one version of vcam, differ by what their readers do:
+
+- **Files play from their start.** As a run starts, every enabled camera that plays a file or a capture starts again
+  from its `start_offset`, targeted or not: a reader may play them all. The cameras of a scene start on a new common
+  clock. A camera that is stopped stays so, and live sources and devices go on. The run says which streams started
+  again (`rewinds`).
+- **The time of a run starts 5 s later**, or once every stream publishes if that takes longer, so that each file is
+  at the same place at 00:00:00. Readers have these 5 s to connect again: give the first step a later `at` when
+  yours need more.
+- **Steps fire at the same times**, within half a second on an engine that is not overloaded.
+- **Random faults repeat.** A `network` step whose `faults` have no `seed` gets one, made from the `seed` of the
+  scenario, the `at` of the step and the stream. The same packets are lost in every run, counted from the start of
+  the step, or from the first packet of a reader that comes later. Give the scenario another `seed` for another
+  draw.
+- A camera with the `flaky` [simulation mode](simulation-modes.md) begins its cycle again, with its stream up.
+
+Some things are not repeated: what a live source or a device sends, the random faults that the configuration gives a
+faulted copy without a `seed` of its own, and the cycle of its `outage`.
 
 ## The record of a run
 
@@ -202,16 +227,18 @@ vcam scenario delete <run> -c cameras.yaml
     {"path": "steps.0.targets.1", "code": "unknown_target", "message": "no camera or scene 'door'"}
   ],
   "restarts": [],
+  "rewinds": ["gate/main"],
   "steps": [
     {"action": "disconnect", "targets": ["gate/main"], "firings": [{"at": 300.0, "until": 330.0}]}
   ]
 }
 ```
 
-`restarts` has the streams that start again as a run starts, and once more as it ends, for its picture effects. `steps`
-has one entry per step of the file, in its order, with every time it fires, in seconds from the start of the run. `path`
-counts steps from 0; messages and the command count them from 1. A text that is not a scenario returns
-`422 validation_failed`, with its `errors`.
+`restarts` has the streams that start again as a run starts, and once more as it ends, for its picture effects.
+`rewinds` has those that start again as a run starts, from the start of their file. `steps` has one entry per step
+of the file, in its order, with every time it fires, in seconds from the start of the run. `path` counts steps from
+0; messages and the command count them from 1. A text that is not a scenario returns `422 validation_failed`, with
+its `errors`.
 
 | Request | What it does |
 | --- | --- |
@@ -227,7 +254,7 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 ```json
 {
   "id": "0f3c…", "scenario": "nightly-recovery", "status": "running", "error": null, "duration": 7200.0,
-  "started_at": 1790000000.0, "finished_at": null, "elapsed": 312.5, "restarts": [],
+  "started_at": 1790000000.0, "finished_at": null, "elapsed": 312.5, "restarts": [], "rewinds": ["gate/main"],
   "steps": [{"action": "disconnect", "targets": ["gate/main"], "firings": [{"at": 300.0, "until": 330.0}]}],
   "firings": [
     {"step": 0, "at": 300.0, "until": 330.0, "started_at": 300.004, "ended_at": null,
@@ -241,13 +268,13 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 }
 ```
 
-`restarts` is that of the check. `firings` has every firing of every step, by time: `at` and `until` as planned,
-`started_at` and `ended_at` as they happened, all in seconds from the start of the run. Both stay `null` for a step
-that never fired. `error` is what failed as the step fired, `end_error` what failed as its streams came back; either
-can concern some of its streams only. The run's own `started_at` and `finished_at` are clock times; until the run is
-`running`, `started_at` is when it was asked for and `elapsed` is 0. The run's own `error` is what kept its streams
-from being ready, or from coming back at the end. `actions` has what was changed by hand, with the `revision` of the
-configuration it made, if any.
+`restarts` and `rewinds` are those of the check. `firings` has every firing of every step, by time: `at` and `until`
+as planned, `started_at` and `ended_at` as they happened, all in seconds from the start of the run. Both stay `null`
+for a step that never fired. `error` is what failed as the step fired, `end_error` what failed as its streams came
+back; either can concern some of its streams only. The run's own `started_at` and `finished_at` are clock times;
+until the run is `running`, `started_at` is when it was asked for and `elapsed` is 0. The run's own `error` is what
+kept its streams from being ready, or from coming back at the end. `actions` has what was changed by hand, with the
+`revision` of the configuration it made, if any.
 
 The v2 event stream sends a `run` event with the fields of a firing, its `action` and its `targets`, when a step
 `started`, `ended` or `failed` to fire (`phase`), and one without `phase` when the run ends.
