@@ -178,6 +178,10 @@ class ManagedProcess:
             self.consecutive_failures += 1
         self.retry_at = time.monotonic() + self.backoff()
 
+    def said(self) -> str:
+        """Why it does not publish, as far as it says: its last lines, credentials redacted."""
+        return "; ".join(list(self.tail)[-3:])
+
     def stop(self, timeout: float = 5.0) -> None:
         if self.process is None:
             return
@@ -214,10 +218,6 @@ class Publisher(ManagedProcess):
     def returning(self) -> bool:
         """Whether it was started and nothing has gone wrong since."""
         return self.running
-
-    def said(self) -> str:
-        """Why it does not publish, as far as it says: its last lines, credentials redacted."""
-        return "; ".join(list(self.tail)[-3:])
 
 
 class FilePublisher(Publisher):

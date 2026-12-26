@@ -135,6 +135,8 @@ class CaptureHost:
     """The faulted copies it serves, by name: routes of programs, or relays."""
     runs: dict[str, int] = field(default_factory=dict)
     """How many times each program was started again on request, by name."""
+    epochs: dict[str, int] = field(default_factory=dict)
+    """When the timeline of a program began, if it was given one at that time."""
     _read: tuple[tuple[int, int, int] | None, dict[str, Any] | None] = field(
         default=(None, None), init=False, repr=False
     )
@@ -153,6 +155,8 @@ class CaptureHost:
             return None
         if run := self.runs.get(name):
             spec = {**spec, "run": run}
+        if spec.get("epoch_ns") is None and (epoch_ns := self.epochs.get(name)):
+            spec = {**spec, "epoch_ns": epoch_ns}  # It joined no scene since.
         routes = [c.route for c in self.copies.values() if c.program == name]
         return {**spec, "routes": [*spec.get("routes", []), *routes]} if routes else spec
 
@@ -169,13 +173,18 @@ class CaptureHost:
         if self.programs.pop(name, None) is not None:
             self.write()
 
-    def renew(self, name: str) -> None:
+    def renew(self, name: str, epoch_ns: int | None = None) -> None:
         """Make the next :meth:`put` of program ``name`` play it from the start.
+
+        That is as the server has loaded it, or at ``epoch_ns``.
 
         The server compares programs, and may read the file only after a program
         was dropped and put back as it was: nothing would have changed for it.
         """
         self.runs[name] = self.runs.get(name, 0) + 1
+        self.epochs.pop(name, None)
+        if epoch_ns is not None:
+            self.epochs[name] = epoch_ns
 
     def set_copies(self, copies: dict[str, NetworkCopy]) -> bool:
         """Serve ``copies`` instead of the current ones, in one rewrite; True if any changed."""
@@ -334,10 +343,10 @@ class CaptureProgram(ManagedProcess):
         self.started_at = time.monotonic()
         return True
 
-    def renew(self) -> None:
+    def renew(self, epoch_ns: int | None = None) -> None:
         """Make the next start a new playback, that no reader of the last one stays on."""
         if self.host is not None:
-            self.host.renew(self.name)
+            self.host.renew(self.name, epoch_ns)
 
     def stop(self, timeout: float = 5.0) -> None:
         del timeout

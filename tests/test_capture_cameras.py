@@ -20,6 +20,7 @@ from captures import SDP_TEXT, rtp_series, write_udp_capture
 from test_rtsp_replay import RtspClient
 from vcam import capture_server, replay_source
 from vcam.capture_server import CaptureServer, read_json, spec_hash, write_json
+from vcam.commands import ReadyCommand, StepResult
 from vcam.control_v2 import V2Views, admission_reasons, impact
 from vcam.model_v2 import StackV2, to_v1
 from vcam.models import AuthSpec, CameraStack, ReplaySpec, ServerSpec, StreamMode
@@ -748,6 +749,45 @@ def test_a_scene_of_captures_waits_for_a_missing_file(tmp_path: Path, capture_fi
     assert timeline is not None
     capture_file.unlink()
     assert supervisor._scene_timeline("yard") == timeline, "its program is served, once it can be"
+
+
+def test_a_run_starts_its_captures_on_one_epoch(
+    tmp_path: Path, capture_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ManagedProcess, "start", lambda self: True)
+    source = str(capture_file)
+    doc = stack(
+        capture("alone", source=source),
+        capture("coded", SUB, source=source),
+        capture("held", source=source),
+        capture("left", source=source),
+        capture("right", source=source),
+        server={"host": "127.0.0.1"},
+        scenes=[{"id": "yard", "cameras": ["left", "right"]}],
+    )
+    supervisor = Supervisor(to_v1(doc), mediamtx_binary=Path("unused"), work_dir=tmp_path / "work")
+    supervisor.prepare()
+    for replay in supervisor.replays:
+        supervisor._start_replay(replay)
+    (host,) = supervisor.capture_hosts.values()
+    supervisor._capture_action((8600, "held/cam"), "stop")
+    before = {name: host.spec(name) for name in host.programs}
+    names = ("alone", "coded", "held", "left", "right")
+    keys = tuple((8600, f"{name}/cam") for name in names)
+
+    result = supervisor._execute(ReadyCommand({}, captures=keys))
+    assert isinstance(result, StepResult) and result.errors == []
+    specs = {name: host.spec(name) for name in host.programs}
+    assert specs.keys() == before.keys() == {f"{n}/cam" for n in names if n != "held"}
+    assert {spec["epoch_ns"] for spec in specs.values() if spec} == {round(result.began * 1e9)}
+    assert supervisor.replays[2].process.held, "one that is stopped stays so"
+    late = supervisor.not_ready()
+    assert late.keys() == specs.keys(), "no capture server serves them here"
+
+    # A restart by hand has its own start, as before.
+    supervisor._capture_action((8600, "alone/cam"), "restart")
+    alone = host.spec("alone/cam")
+    assert alone is not None and (alone["epoch_ns"], alone["run"]) == (None, 2)
 
 
 def test_a_change_of_routes_after_a_restart_keeps_the_playback(tmp_path: Path) -> None:
