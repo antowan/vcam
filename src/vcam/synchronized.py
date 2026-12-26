@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import multiprocessing as mp
@@ -22,6 +23,8 @@ logger = logging.getLogger("vcam")
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_GROUP_BYTES = 256 * 1024 * 1024
 MAX_SOURCE_FRAMES = 108_000
+#: How long the publishers of clocks that start get to be ready.
+BARRIER_SECONDS = 15.0
 
 
 class AdmissionError(ValueError):
@@ -356,6 +359,10 @@ class SyncMember:
     def pid(self) -> int | None:
         return self.process.pid if self.process is not None else None
 
+    def said(self) -> str:
+        """Why it does not publish, as far as it says."""
+        return self.last_error or ""
+
     def start(self) -> None:
         self.receiver, sender = self.group.context.Pipe(duplex=False)
         commands, self.commands = self.group.context.Pipe(duplex=False)
@@ -530,39 +537,41 @@ class SyncGroup:
 
         Held members stay stopped; they rejoin the epoch when started.
         """
+        _, errors = start_together([self], service)
+        if errors:
+            raise SupervisorError(errors[self.name])
+
+    @property
+    def _active(self) -> list[SyncMember]:
+        return [member for member in self.members if not member.held]
+
+    def launch(self) -> None:
+        """Start the members, which wait for :meth:`release`."""
         self.epoch_ns = 0
-        active = [member for member in self.members if not member.held]
-        for member in active:
+        for member in self._active:
             # A deliberate start forgets earlier failures and the restart budget.
             member.last_error, member.gave_up = None, False
             member.failures, member.retry_at = 0, 0.0
             member.restart_origin = member.restarts
-        try:
-            for member in active:
-                member.start()
-            deadline = time.monotonic() + 15
-            while True:
-                if service is not None:
-                    service()
-                for member in active:
-                    member.drain()
-                    if not member.running or member.last_error is not None:
-                        raise SupervisorError(
-                            f"sync_group {self.name}: {member.name} failed startup: "
-                            f"{member.last_error or 'publisher exited'}"
-                        )
-                if all(member.ready for member in active):
-                    break
-                if time.monotonic() > deadline:
-                    raise SupervisorError(f"sync_group {self.name}: publisher barrier timed out")
-                time.sleep(0.01)
-            self.epoch_ns = time.monotonic_ns() + 1_000_000_000
-            for member in active:
-                member.release()
-            logger.info("sync_group %s: started %s publishers", self.name, len(active))
-        except BaseException:
-            self.stop()
-            raise
+        for member in self._active:
+            member.start()
+
+    def is_ready(self) -> bool:
+        """Whether every member waits for its release; raises when one failed."""
+        for member in self._active:
+            member.drain()
+            if not member.running or member.last_error is not None:
+                raise SupervisorError(
+                    f"sync_group {self.name}: {member.name} failed startup: "
+                    f"{member.last_error or 'publisher exited'}"
+                )
+        return all(member.ready for member in self._active)
+
+    def release(self, epoch_ns: int) -> None:
+        self.epoch_ns = epoch_ns
+        for member in self._active:
+            member.release()
+        logger.info("sync_group %s: started %s publishers", self.name, len(self._active))
 
     def tick(self, now: float) -> None:
         for member in self.members:
@@ -578,3 +587,47 @@ class SyncGroup:
         self.epoch_ns = 0
         if errors:
             raise SupervisorError("; ".join(errors))
+
+
+def start_together(
+    groups: list[SyncGroup], service: Callable[[], None] | None = None
+) -> tuple[int, dict[str, str]]:
+    """Start ``groups`` on one epoch, a second away; it, and why some could not, by name.
+
+    One that fails is stopped, and the others start without it.
+    """
+    errors: dict[str, str] = {}
+
+    def attempt(group: SyncGroup, action: Callable[[], bool | None]) -> bool:
+        try:
+            return action() is not False
+        except (OSError, SupervisorError) as exc:
+            errors[group.name] = str(exc)
+            group.stop()
+            return False
+
+    try:
+        waiting = [group for group in groups if attempt(group, group.launch)]
+        ready: list[SyncGroup] = []
+        deadline = time.monotonic() + BARRIER_SECONDS
+        while True:
+            if service is not None:
+                service()
+            ready += (up := [group for group in waiting if attempt(group, group.is_ready)])
+            waiting = [g for g in waiting if g not in up and g.name not in errors]
+            if not waiting:
+                break
+            if time.monotonic() > deadline:
+                for group in waiting:
+                    errors[group.name] = f"sync_group {group.name}: publisher barrier timed out"
+                    group.stop()
+                break
+            time.sleep(0.01)
+        epoch_ns = time.monotonic_ns() + 1_000_000_000
+        for group in ready:
+            attempt(group, functools.partial(group.release, epoch_ns))
+    except BaseException:
+        for group in groups:
+            group.stop()
+        raise
+    return epoch_ns, errors

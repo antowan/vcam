@@ -402,6 +402,61 @@ def test_a_run_says_which_streams_its_picture_effects_restart() -> None:
     assert found["restarts"] == ["lobby/main", "lobby/sub", "gate/main"]
 
 
+def test_a_run_says_which_streams_play_from_their_start() -> None:
+    stack = """\
+version: 2
+devices: {enabled: true}
+cameras:
+  - id: gate
+    sensors: [{id: main, source: a.mp4}]
+    streams: [{name: main, sensor: main}, {name: sub, sensor: main}]
+  - id: site
+    sensors: [{id: main, source: site.pcap}]
+    streams: [{name: exact, sensor: main}, {name: small, sensor: main, mode: transcode}]
+  - id: door
+    enabled: false
+    sensors: [{id: main, source: a.mp4}]
+    streams: [{name: main, sensor: main}]
+  - id: live
+    sensors: [{id: main, source: "rtsp://10.0.0.1/a"}]
+    streams: [{name: main, sensor: main}]
+  - id: desk
+    sensors: [{id: main, source: "device://test-pattern"}]
+    streams: [{name: main, sensor: main}]
+"""
+    names = ["gate/main", "gate/sub", "site/exact", "site/small"]
+    assert checked(step(), stack=stack)["rewinds"] == names
+
+    def status(camera: CameraV2, stream: StreamSpec, copy: bool) -> str:
+        return {"exact": "stopped", "small": "failed", "sub": "suspended"}.get(
+            stream.name, "running"
+        )
+
+    assert checked(step(), stack=stack, status=status)["rewinds"] == names[:2]
+
+
+def test_random_faults_are_drawn_from_the_seed_of_the_scenario() -> None:
+    loss = step(action="network", faults={"loss": 5})
+    given = step(action="network", faults={"loss": 5, "seed": 7}, at="10m")
+
+    def seeds(found: Scenario) -> list[int | None]:
+        faults = [found.faults(s, t) for s in found.steps for t in ("gate/main", "left/main")]
+        return [f.seed for f in faults if f is not None]
+
+    first = seeds(scenario(loss, given))
+    assert None not in first and first[0] != first[1] and first[2:] == [7, 7]
+    assert seeds(scenario(step(), loss, given)) == first, "adding a step changes no other"
+    other = scenario(loss, given)
+    other.seed = 1
+    assert seeds(other)[0] != first[0] and seeds(other)[2:] == [7, 7]
+    assert scenario(step()).faults(scenario(step()).steps[0], "gate/main") is None
+    for wrong in (-1, "1", True, 1.5, 2**53):
+        with pytest.raises(ValidationError):
+            Scenario.model_validate(
+                {"scenario": "n", "duration": 60, "seed": wrong, "steps": [step(at=0)]}
+            )
+
+
 def test_a_picture_that_no_ffmpeg_encodes_cannot_change() -> None:
     stack = """\
 version: 2
@@ -623,7 +678,8 @@ def test_the_command_checks_a_file(
             passed = run()
             assert passed.exit_code == 0, passed.output
             assert "can run on this engine" in passed.output
-            assert "start again" not in passed.output
+            files = "from the start of their file: gate/main, lobby/main, lobby/sub, left/main"
+            assert files in passed.output and "as it ends" not in passed.output
             file.write_text(SCENARIO.replace("disconnect", "black"), encoding="utf-8")
             assert "once more as it ends: " in run().output
             file.write_text(SCENARIO, encoding="utf-8")

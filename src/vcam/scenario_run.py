@@ -152,6 +152,7 @@ class ScenarioRun:
                 "finished_at": self.finished_at,
                 "elapsed": self.elapsed,
                 "restarts": self.checked.restarts,
+                "rewinds": self.checked.rewind_names,
                 "steps": [step.to_dict() for step in self.checked.steps],
                 "firings": [firing.to_dict() for firing in self.firings],
             }

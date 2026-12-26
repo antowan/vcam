@@ -93,8 +93,7 @@ def scenario_run(
         if not detach:
             if not as_json:
                 console.print(f"run {run['id']} started; Ctrl-C stops following, not the run")
-                if restarts := run.get("restarts"):
-                    names = escape(", ".join(map(str, restarts)))
+                if names := _names([*run.get("rewinds", []), *run.get("restarts", [])]):
                     console.print(f"getting ready, these streams start again first: {names}")
             try:
                 run = _follow(v2, run, quiet=as_json)
@@ -379,15 +378,24 @@ def print_check(found: dict[str, Any]) -> None:
     problems = _rows(found.get("problems"))
     if not problems:
         console.print(f"{name} ({duration}) can run on this engine")
-        if restarts := found.get("restarts"):
+        if rewinds := _names(found.get("rewinds", [])):
+            console.print(
+                "As the run starts, these streams start again from the start of their file: "
+                f"{rewinds}"
+            )
+        if restarts := _names(found.get("restarts", [])):
             console.print(
                 "To get ready for the picture effects, these streams start again as the run "
-                "starts, and once more as it ends: " + escape(", ".join(map(str, restarts)))
+                f"starts, and once more as it ends: {restarts}"
             )
         return
     console.print(f"{name} ({duration}) cannot run on this engine:")
     for problem in problems:
         console.print(f"  - {escape(_where(problem))}: {escape(problem['message'])}")
+
+
+def _names(streams: list[object]) -> str:
+    return escape(", ".join(dict.fromkeys(map(str, streams))))
 
 
 def _refusal(exc: ControlClientError) -> str:

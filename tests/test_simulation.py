@@ -24,7 +24,8 @@ from vcam.models import (
     VideoSettings,
 )
 from vcam.probe import MediaInfo
-from vcam.supervisor import CameraRuntime, ManagedProcess, SimulationScheduler
+from vcam.simulation import SimulationScheduler
+from vcam.supervisor import CameraRuntime, ManagedProcess
 
 URL = "rtsp://127.0.0.1:8554/cam1"
 

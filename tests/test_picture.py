@@ -21,6 +21,8 @@ from vcam.models import (
     CameraSpec,
     CameraStack,
     SensorFormat,
+    SimulationMode,
+    SimulationSpec,
     StreamMode,
     VideoCodec,
     VideoSettings,
@@ -34,6 +36,7 @@ from vcam.processes import (
     ManagedProcess,
     SourceCheck,
 )
+from vcam.simulation import SimulationScheduler
 from vcam.supervisor import Supervisor, SupervisorError
 
 BLACK, NOISE, FREEZE, DEGRADE = (PictureEffect(n) for n in ("black", "noise", "freeze", "degrade"))
@@ -444,6 +447,51 @@ def test_only_the_publishers_that_change_start_again(
     assert modes(supervisor) == before
     assert "-nostdin" in gate.process._command()
     assert supervisor.not_ready() == {}
+
+
+def test_the_files_of_a_run_start_again_together(
+    engine: tuple[Supervisor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    supervisor, restarted = engine
+    up, paths = {"sensor lobby", "gate/main"}, {"lobby/main", "lobby/sub", "gate/main"}
+    monkeypatch.setattr(ManagedProcess, "running", property(lambda self: self.name in up))
+    monkeypatch.setattr(ManagedProcess, "stop", lambda self: restarted.append(f"-{self.name}"))
+    monkeypatch.setattr("vcam.supervisor._ready_paths", lambda url: paths)
+    supervisor.instances = [supervisor.runtimes[0].instance]
+    keys = tuple((8554, runtime.camera.name) for runtime in supervisor.runtimes)
+
+    def rewind(**effects: set[PictureEffect]) -> None:
+        restarted.clear()
+        wanted = {(8554, name.replace("_", "/")): frozenset(e) for name, e in effects.items()}
+        now = time.monotonic()
+        result = supervisor._execute(ReadyCommand(wanted, streams=keys[:3]))
+        assert isinstance(result, StepResult) and result.errors == []
+        assert now + 0.9 < result.began < now + 5, "a common start, a second away"
+
+    rewind()
+    assert restarted == ["-sensor lobby", "-gate/main", "lobby/main", "gate/main"]
+    assert supervisor.not_ready() == {}
+    paths.remove("lobby/sub")
+    assert supervisor.not_ready() == {"lobby/sub": ""}, "its ffmpeg runs, and sends nothing yet"
+    up.remove("gate/main")
+    assert supervisor.not_ready() == {"lobby/sub": "", "gate/main": ""}
+    rewind(gate_main={BLACK})
+    assert restarted == ["-sensor lobby", "-gate/main", "lobby/main", "gate/main"]
+
+    # A `flaky` camera begins its cycle again, down or not; one that is stopped stays so.
+    lobby, gate = supervisor.runtimes[0], supervisor.runtimes[2]
+    assert isinstance(lobby.process, ManagedProcess) and isinstance(gate.process, ManagedProcess)
+    up.clear()
+    lobby.process.suspended, gate.process.held = True, True
+    flaky = SimulationSpec(mode=SimulationMode.FLAKY, interval=30, duration=5)
+    lobby.scheduler = SimulationScheduler(lobby, flaky, now=0.0)
+    lobby.scheduler.state = "event"
+    ready(supervisor)
+    assert lobby.process.suspended, "only a run that starts changes its cycle"
+    rewind()
+    assert restarted == ["-sensor lobby", "lobby/main"]
+    assert (lobby.process.suspended, lobby.scheduler.state) == (False, "up")
+    assert lobby.scheduler._next_event > time.monotonic() + 30
 
 
 def test_live_and_device_publishers_have_the_effects_in_their_command(

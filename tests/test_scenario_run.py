@@ -287,10 +287,16 @@ class Commands:
         self.asked: list[Command] = []
         self.fail: Callable[[Any], Exception | None] = lambda command: None
         self.errors: list[str] = []
+        self.rewound: list[ReadyCommand] = []
+        """What only started the files of a run, which every run does."""
         self.ahead = 0.0
         """How long after the command a picture changes."""
 
     def submit(self, command: Command) -> Future:
+        if isinstance(command, ReadyCommand) and command.streams and not command.effects:
+            self.rewound.append(command)
+            command.future.set_result(StepResult(time.monotonic(), []))
+            return command.future
         self.asked.append(command)
         error = self.fail(command)
         if error is None:
@@ -308,6 +314,7 @@ def commands(engine: Controller, monkeypatch: pytest.MonkeyPatch) -> Iterator[Co
     """``engine``, serving every stream, with its commands caught."""
     caught = Commands()
     monkeypatch.setattr(scenario_run, "LOOK_SECONDS", 0.05)
+    monkeypatch.setattr(control_scenarios, "START_SECONDS", 0)
     monkeypatch.setattr(engine.supervisor, "submit", caught.submit)
     monkeypatch.setattr(engine.supervisor, "engine_state", "running")
     state = {"status": "running", "network": {"status": "running"}}
@@ -424,6 +431,68 @@ def test_a_run_makes_its_streams_ready_for_the_picture_effects(
     ]
 
 
+def test_two_runs_have_the_same_steps_at_the_same_times(
+    engine: Controller, commands: Commands, client: TestClient
+) -> None:
+    steps = [
+        {"at": 0.5, "targets": "all", "action": "restart", "repeat": {"every": 1}},
+        {"at": 0.3, "targets": ["gate"], "action": "network", "faults": {"loss": 5}, "for": 1},
+        {"at": 1.5, "targets": ["gate"], "action": "network", "faults": {"loss": 5}, "for": 1},
+    ]
+    runs, sent = [], []
+    for _ in range(2):
+        body = {"text": text(*steps, duration=3)}
+        runs.append(finished(client, client.post("/api/v2/runs", json=body).json()["id"]))
+        sent.append(
+            [
+                command.links if isinstance(command, LinkCommand) else (type(command), command)
+                for command in commands.asked
+            ]
+        )
+        commands.asked.clear()
+    links = [[item for item in each if isinstance(item, dict)] for each in sent]
+    assert links[0] == links[1] and len(links[0]) == 4
+    seeds = [link.faults.seed for each in links[0] for link in each.values() if link]
+    assert None not in seeds and len(set(seeds)) == 2
+    first, second = (run["firings"] for run in runs)
+    assert len(first) == len(second) == 5
+    for one, other in zip(first, second, strict=True):
+        assert (one["step"], one["at"], one["until"]) == (
+            other["step"],
+            other["at"],
+            other["until"],
+        )
+        # The tolerance that docs/scenarios.md gives, when the engine has nothing else to do.
+        assert abs(one["started_at"] - other["started_at"]) < 0.5
+        assert abs(one["ended_at"] - other["ended_at"]) < 0.5
+
+
+def test_the_files_of_a_run_start_from_their_beginning(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control_scenarios, "START_SECONDS", 0.6)
+    body = {"text": text(off("gate", 0, **{"for": 1}), duration=1)}
+    asked = time.time()
+    run = finished(client, client.post("/api/v2/runs", json=body).json()["id"])
+    assert 0.6 <= run["started_at"] - asked < 2, "the same time for each run"
+    assert run["rewinds"][:2] == ["gate/main", "lobby/main"]
+    [ready] = commands.rewound
+    assert {GATE, SUB} <= set(ready.streams) and ready.captures == ()
+
+    # With picture effects, one command does both.
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {})
+    finished(client, client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"])
+    first = next(c for c in commands.asked if isinstance(c, ReadyCommand))
+    assert first.effects.keys() == {SUB, GATE} and first.streams == ready.streams
+    assert len(commands.rewound) == 1
+
+    # A stop does not wait.
+    monkeypatch.setattr(control_scenarios, "START_SECONDS", 60)
+    run_id = client.post("/api/v2/runs", json=body).json()["id"]
+    until(lambda: len(commands.rewound) == 2)
+    assert client.post(f"/api/v2/runs/{run_id}/stop").json()["status"] == "stopped"
+
+
 def test_a_run_whose_streams_do_not_come_back_fails(
     engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -511,7 +580,7 @@ def test_a_picture_step_whose_camera_is_gone_fails(
 ) -> None:
     monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {})
     known = ScenarioRuns._streams
-    calls = iter([known, known])
+    calls = iter([known] * 3)  # the two streams of the step, then the files
 
     def streams(self: ScenarioRuns, targets: Any) -> Any:
         found = next(calls, None)
@@ -629,7 +698,7 @@ def test_a_command_that_has_begun_is_waited_for(
     run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=1)}).json()["id"]
     [firing] = finished(client, run_id)["firings"]
     assert firing["error"] is None and firing["ended_at"] >= 0.3
-    assert len(commands.asked) == 1
+    assert [type(command) for command in commands.asked] == [ReadyCommand, StreamsCommand]
 
 
 CAPTURE = """
