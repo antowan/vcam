@@ -261,6 +261,7 @@ for authentication, timeout and synthetic-publisher verification.
 | [Capture replay](docs/capture-replay.md) | replay `tcpdump` captures byte for byte, looping, redaction |
 | [Capture cameras](docs/capture-cameras.md) | a `.pcap` as a v2 sensor: exact replay on port 8600, re-encoded streams, scenes |
 | [Network faults](docs/network-faults.md) | a faulted copy of a stream: loss, delay, jitter, reordering, bandwidth cap, outages, over UDP and TCP |
+| [Scenarios](docs/scenarios.md) | a timeline of faults across cameras in a file, checked against a running engine |
 | [Network chaos](docs/network-chaos.md) | Toxiproxy sidecar: latency, bandwidth, stalls, disconnects |
 | [Configuration](docs/configuration.md) | full `cameras.yaml` reference, auth, health file, server binary |
 | [Clock sync](docs/clock-sync.md) | RTCP NTP timestamps, visible system-clock adjustment and skew testing |
