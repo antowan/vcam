@@ -1,8 +1,12 @@
 """Running a scenario: its steps in time, undone, and what the API and the command say of it."""
 
+# ruff: noqa: F811 - `engine` is a fixture of test_scenario
+
 from __future__ import annotations
 
+import concurrent.futures
 import json
+import queue
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -15,12 +19,14 @@ import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from test_scenario import STACK, running, scenario
-from vcam import scenario_run
+from test_scenario import STACK, engine, running, scenario  # noqa: F401 - engine is a fixture
+from vcam import control_cli_scenarios, control_scenarios, scenario_run
 from vcam.capture_host import LinkFault
 from vcam.cli import app
 from vcam.control import Controller
 from vcam.control_api import ControlServer, create_app
+from vcam.control_client import ControlClientError
+from vcam.control_client_v2 import ControlClientV2
 from vcam.control_v2 import V2Views
 from vcam.model_v2 import StackV2
 from vcam.netfaults import OutageMode
@@ -160,12 +166,13 @@ class Commands:
     def __init__(self) -> None:
         self.asked: list[ClockCommand | LinkCommand] = []
         self.fail: Callable[[Any], Exception | None] = lambda command: None
+        self.errors: list[str] = []
 
     def submit(self, command: ClockCommand | LinkCommand) -> Future:
         self.asked.append(command)
         error = self.fail(command)
         if error is None:
-            command.future.set_result({})
+            command.future.set_result({"began": time.monotonic(), "errors": self.errors})
         else:
             command.future.set_exception(error)
         return command.future
@@ -264,22 +271,69 @@ def test_a_network_step_faults_the_copy_and_gives_its_own_faults_back(
     assert links[1] == links[3] == links[5] == {copy: None}
 
 
-def test_one_stream_that_fails_does_not_keep_the_others(
+def finished(client: TestClient, run_id: str) -> dict[str, Any]:
+    until(lambda: client.get(f"/api/v2/runs/{run_id}").json()["finished_at"] is not None)
+    return client.get(f"/api/v2/runs/{run_id}").json()
+
+
+def test_a_step_asks_once_and_says_what_failed(commands: Commands, client: TestClient) -> None:
+    commands.errors = ["lobby/sub is gone"]
+    steps = [{"at": 0, "targets": ["lobby"], "action": "restart"}]
+    started = client.post("/api/v2/runs", json={"text": text(*steps, duration=1)}).json()
+    [firing] = finished(client, started["id"])["firings"]
+    assert firing["error"] == "lobby/sub is gone"
+    [command] = commands.asked  # what did restart is not restarted again
+    assert isinstance(command, ClockCommand) and command.keep_going
+
+
+def test_a_step_is_undone_however_busy_the_engine_is(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control_scenarios, "RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(control_scenarios, "COMMAND_SECONDS", 0.05)
+    answer, busy = commands.submit, 5
+
+    def submit(command: ClockCommand | LinkCommand) -> Future:
+        nonlocal busy
+        if not isinstance(command, ClockCommand) or command.action != "start" or not busy:
+            return answer(command)
+        busy -= 1
+        monkeypatch.setattr(engine.supervisor, "engine_state", "starting")
+        if busy % 2:
+            raise queue.Full
+        return command.future  # never taken: the run withdraws it
+
+    monkeypatch.setattr(engine.supervisor, "submit", submit)
+    steps = [off("gate", 0, **{"for": 1})]
+    run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=2)}).json()["id"]
+    [firing] = finished(client, run_id)["firings"]
+    assert (busy, firing["error"]) == (0, None)
+    assert [c.action for c in commands.asked if isinstance(c, ClockCommand)] == ["stop", "start"]
+
+
+def test_a_step_that_the_engine_never_took_has_nothing_to_undo(
     commands: Commands, client: TestClient
 ) -> None:
-    def fail(command: ClockCommand) -> Exception | None:
-        if command.action == "start" and (8554, "lobby/sub") in command.streams:
-            return LookupError("lobby/sub is gone")
-        return None
-
-    commands.fail = fail
-    steps = [off("lobby", 0, **{"for": 1})]
+    commands.fail = lambda command: concurrent.futures.CancelledError()
+    steps = [off("gate", 0, **{"for": 1})]
     run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=1)}).json()["id"]
-    until(lambda: client.get(f"/api/v2/runs/{run_id}").json()["finished_at"] is not None)
-    [firing] = client.get(f"/api/v2/runs/{run_id}").json()["firings"]
-    assert firing["error"] == "lobby/sub is gone"
-    alone = [c.streams for c in commands.asked if isinstance(c, ClockCommand)]
-    assert ((8554, "lobby/main"),) in alone
+    assert finished(client, run_id)["firings"][0]["error"] == "the engine is shutting down"
+    assert len(commands.asked) == 1
+
+
+def test_a_late_step_says_when_the_engine_acted(fake: Fake) -> None:
+    begin = fake.begin
+
+    def late(step: Step, planned: PlannedStep) -> Begun:
+        time.sleep(0.4)
+        begun = begin(step, planned)
+        begun.at = time.monotonic()
+        return begun
+
+    fake.begin = late  # type: ignore[method-assign]
+    run = fake.run(off("gate", 0, **{"for": 1}), duration=1)
+    assert run.wait(5)
+    assert run.to_dict()["firings"][0]["started_at"] >= 0.4
 
 
 def test_the_commands_run_follow_and_stop(
@@ -308,11 +362,28 @@ def test_the_commands_run_follow_and_stop(
         assert "step 1: end of disconnect gate/main" in followed.output
         assert "1 of 1 steps fired" in followed.output
 
-        commands.fail = lambda command: LookupError("gone")
+        commands.errors = ["gone"]
         failed = run("run", str(file))
         assert failed.exit_code == 1
         assert "failed: gone" in failed.output
-        commands.fail = lambda command: None
+        commands.errors = []
+
+        # An engine that does not answer for a moment does not end the command.
+        look, refused_once = ControlClientV2.run, iter([True])
+
+        def flaky(self: ControlClientV2, run_id: str) -> dict[str, Any]:
+            if next(refused_once, False):
+                raise ControlClientError("cannot reach control endpoint", code="unavailable")
+            return look(self, run_id)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ControlClientV2, "run", flaky)
+            assert run("run", str(file)).exit_code == 0
+            patch.setattr(control_cli_scenarios, "PATIENCE", 0)
+            refused_once = iter([True])
+            lost = run("run", str(file))
+            assert lost.exit_code == 1 and "the run may still be going" in lost.output
+        until(lambda: '"completed"' in run("status", "--json").output)
 
         file.write_text(text(off("nowhere", 0)), encoding="utf-8")
         refused = run("run", str(file))

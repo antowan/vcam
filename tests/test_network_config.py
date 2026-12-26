@@ -22,7 +22,7 @@ from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack, ServerSpec
 from vcam.netfaults import NetworkFaults, OutageMode
 from vcam.reconcile import plan_changes
-from vcam.supervisor import LinkCommand, ManagedProcess, Supervisor, SupervisorError
+from vcam.supervisor import LinkCommand, ManagedProcess, Supervisor
 
 
 def stack(*cameras: dict[str, Any], **extra: Any) -> StackV2:
@@ -502,8 +502,8 @@ def test_the_supervisor_serves_copies_and_changes_them_in_place(
             runtime.stack, runtime.engine_state = changed, "running"
             name = changed.network_copies[0].name
 
-            def link(fault: LinkFault | None, name: str = name) -> None:
-                runtime._execute(LinkCommand({name: fault}))
+            def link(fault: LinkFault | None, name: str = name) -> list[str]:
+                return runtime._execute(LinkCommand({name: fault}))["errors"]
 
             link(LinkFault(down=OutageMode.STALL))
             assert report()["connections"][0]["outage"] == "stalled", "applied when it returns"
@@ -512,13 +512,21 @@ def test_the_supervisor_serves_copies_and_changes_them_in_place(
             link(None)
             assert report()["connections"][0]["outage"] == "up"
             assert host.copies[name].route["network"] == {"loss": 100.0}, "its own faults are back"
-            with pytest.raises(LookupError, match="no such faulted copy: lobby/other@network"):
-                link(LinkFault(down=OutageMode.RESET), "lobby/other@network")
+            other = "lobby/other@network"
+            assert link(LinkFault(down=OutageMode.RESET), other) == [
+                f"no such faulted copy: {other}"
+            ]
             assert runtime.link_faults == {}
-            monkeypatch.setattr(host, "wait_applied", lambda *a: None)
             monkeypatch.setattr(host, "status", lambda name: None)
-            with pytest.raises(SupervisorError, match="did not apply it to lobby/main@network"):
-                link(LinkFault(faults=NetworkFaults(loss=1)))
+            monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 0.2)
+            late = [f"the capture server did not apply it to {name}"]
+            assert link(LinkFault(faults=NetworkFaults(loss=1))) == late
+            # A server that is down is not waited for: its restart needs this thread.
+            monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 60)
+            monkeypatch.setattr(ManagedProcess, "running", property(lambda self: False))
+            began = time.monotonic()
+            assert link(LinkFault(faults=NetworkFaults(loss=2))) == late
+            assert time.monotonic() - began < 1
             monkeypatch.undo()
             link(None)
         finally:

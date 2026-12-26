@@ -5,8 +5,11 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import functools
+import logging
 import queue
 import threading
+import time
+from collections.abc import Callable
 from typing import Any
 
 from pydantic import ValidationError
@@ -31,10 +34,14 @@ from .scenario_run import Begun, ScenarioRun
 from .sources import redact_text
 from .supervisor import CameraKey, ClockCommand, LinkCommand
 
+logger = logging.getLogger("vcam")
+
 #: How many runs are kept, in memory.
 MAX_RUNS = 20
-#: How long the engine gets to run one command of a step.
+#: How long the engine gets to take the command of a step.
 COMMAND_SECONDS = 60.0
+#: How long before a command that the engine did not take is sent again.
+RETRY_SECONDS = 1.0
 #: How long a request to stop waits for the streams to be back.
 STOP_SECONDS = 20.0
 
@@ -77,6 +84,10 @@ def check_document(scenario: Scenario, found: Checked) -> dict[str, Any]:
         "problems": [problem.as_dict() for problem in found.problems],
         "steps": [step.to_dict() for step in found.steps],
     }
+
+
+class _NotTaken(Exception):
+    """The engine did not take a command, and never will: nothing was done."""
 
 
 class ScenarioRuns:
@@ -150,44 +161,65 @@ class ScenarioRuns:
         return not supervisor.stopping and supervisor.engine_state == "running"
 
     def _begin(self, stack: StackV2, step: Step, planned: PlannedStep) -> Begun:
+        command: Callable[[str], ClockCommand | LinkCommand]
         if step.action in NETWORK_ACTIONS:
             down = {Action.STALL: OutageMode.STALL, Action.RESET: OutageMode.RESET}
             link = LinkFault(faults=step.faults, down=down.get(step.action))
             names = [f"{target}@network" for target in planned.target_names]
-            error = self._run(LinkCommand(dict.fromkeys(names, link)))
-            return Begun(lambda: self._run(LinkCommand(dict.fromkeys(names))), error)
-        streams, captures = _publishers(stack, planned)
-        if step.action is Action.RESTART:
-            return Begun(error=self._act("restart", streams, captures))
-        error = self._act("stop", streams, captures)
-        return Begun(lambda: self._act("start", streams, captures), error)
 
-    def _act(self, action: str, streams: list[CameraKey], captures: list[CameraKey]) -> str | None:
-        """Act on every stream, even when one fails; what failed."""
-        error = self._run(ClockCommand((), action, tuple(streams), tuple(captures)))
-        if error is None or len(streams) + len(captures) == 1:
-            return error
-        # The first failure ended the command: try each on its own.
-        errors = [
-            *(self._run(ClockCommand((), action, captures=(key,))) for key in captures),
-            *(self._run(ClockCommand((), action, (key,))) for key in streams),
-        ]
-        return "; ".join(filter(None, errors)) or None
+            def command(action: str) -> LinkCommand:
+                return LinkCommand(dict.fromkeys(names, link if action == "stop" else None))
+        else:
+            streams, captures = _publishers(stack, planned)
 
-    def _run(self, command: ClockCommand | LinkCommand) -> str | None:
-        """Run a command on the engine; what failed."""
+            def command(action: str) -> ClockCommand:
+                return ClockCommand((), action, tuple(streams), tuple(captures), keep_going=True)
+
+        restart = step.action is Action.RESTART
         try:
-            self.controller.supervisor.submit(command).result(COMMAND_SECONDS)
+            began, error = self._run(command("restart" if restart else "stop"))
+        except _NotTaken as exc:
+            return Begun(error=str(exc))
+        undo = None if restart else lambda: self._undo(lambda: command("start"))
+        return Begun(undo, error, began)
+
+    def _run(self, command: ClockCommand | LinkCommand) -> tuple[float | None, str | None]:
+        """Run a command on the engine; when it began to act, and what failed.
+
+        One that the engine did not take in time is withdrawn: it never acts late.
+        """
+        try:
+            future = self.controller.supervisor.submit(command)
+            try:
+                result = future.result(COMMAND_SECONDS)
+            except TimeoutError:
+                if future.cancel():
+                    raise _NotTaken(f"the engine was busy for {COMMAND_SECONDS:g} s") from None
+                result = future.result()  # It has begun: wait for its end.
         except queue.Full:
-            return "the engine has too many commands to run"
+            raise _NotTaken("the engine has too many commands to run") from None
         except concurrent.futures.CancelledError:
-            return "the engine is shutting down"
-        except TimeoutError:
-            command.future.cancel()
-            return f"the engine did not answer in {COMMAND_SECONDS:g} s"
+            raise _NotTaken("the engine is shutting down") from None
+        except _NotTaken:
+            raise
         except Exception as exc:  # whatever stopped one stream, the run goes on
-            return redact_text(str(exc))
-        return None
+            return None, redact_text(str(exc))
+        return result["began"], redact_text("; ".join(result["errors"])) or None
+
+    def _undo(self, command: Callable[[], ClockCommand | LinkCommand]) -> str | None:
+        """Undo a step; back only once the engine has tried, however busy it is.
+
+        What a step holds outlives an engine restart: a command that never ran
+        would leave a stream stopped for good.
+        """
+        while True:
+            try:
+                return self._run(command())[1]
+            except _NotTaken as exc:
+                if self.controller.supervisor.stopping:
+                    return str(exc)
+                logger.warning("scenario: cannot undo a step yet: %s", exc)
+            time.sleep(RETRY_SECONDS)
 
 
 def _publishers(stack: StackV2, planned: PlannedStep) -> tuple[list[CameraKey], list[CameraKey]]:

@@ -32,6 +32,8 @@ class Begun:
     undo: Callable[[], str | None] | None = None
     """Gives back what failed, or None."""
     error: str | None = None
+    at: float | None = None
+    """When the engine began to act, on the monotonic clock; None if it never did."""
 
 
 Begin = Callable[[Step, PlannedStep], Begun]
@@ -182,6 +184,8 @@ class ScenarioRun:
         started = round(self._now(), 3)
         begun = self._begin(self.scenario.steps[firing.step], planned)
         with self._lock:
+            if begun.at is not None:
+                started = round(begun.at - self._origin, 3)
             firing.started_at, firing.undo, firing.error = started, begun.undo, begun.error
             if begun.undo is None:
                 firing.ended_at = round(self._now(), 3)

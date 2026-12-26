@@ -168,8 +168,14 @@ class FaultStage[T]:
         return cls(faults, random.Random(faults.seed))
 
     def update(self, faults: NetworkFaults) -> None:
-        """Take new values for the packets to come; what is already queued keeps its time."""
-        self.faults = faults
+        """Take new values for the packets to come; what is already queued keeps its time.
+
+        They start their own pattern: with a seed, the same one each time.
+        """
+        if faults == self.faults:
+            return
+        self.faults, self.rng = faults, random.Random(faults.seed)
+        self._in_burst, self._jitter = False, None
 
     # -- in ----------------------------------------------------------------
 

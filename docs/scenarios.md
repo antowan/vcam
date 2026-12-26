@@ -108,7 +108,7 @@ command prints each step as it starts and ends, and exits with 1 when the run di
   the steps still act on it, and the end of a `disconnect` starts it.
 
 A step starts when it is due, or a little later: the engine carries out one change at a time. A faulted copy takes up to
-half a second to follow. The run gives the times at which each step really started and ended.
+half a second to follow. The run gives the time at which the engine began each step, and the time at which it had undone it.
 
 A run ends as:
 

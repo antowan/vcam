@@ -72,8 +72,8 @@ REPLAY_PASSWORD_ENV = "VCAM_REPLAY_PASSWORD"
 
 #: Bound on queued control commands; submitters get queue.Full beyond it.
 COMMAND_QUEUE_SIZE = 32
-#: How long the capture server gets to apply new faults to a copy.
-LINK_SECONDS = 5.0
+#: How long the capture servers get to apply new faults; the monitor loop waits for them.
+LINK_SECONDS = 2.0
 
 
 @dataclass
@@ -242,6 +242,8 @@ class ClockCommand:
     streams: tuple[CameraKey, ...] = ()
     captures: tuple[CameraKey, ...] = ()
     """Capture programs, by port and name, that the action also reaches."""
+    keep_going: bool = False
+    """Act on every stream and capture even when one fails; the result has the ``errors``."""
     future: Future = field(default_factory=Future)
 
 
@@ -1009,6 +1011,8 @@ class Supervisor:
         if isinstance(command, CameraCommand):
             return self._camera_action(command.key, command.action)
         if isinstance(command, ClockCommand):
+            if command.keep_going:
+                return self._act_on_each(command)
             clocks = [self._clock_action(name, command.action) for name in command.groups]
             captures = [self._capture_action(key, command.action) for key in command.captures]
             streams: list[dict[str, Any]] = []
@@ -1120,7 +1124,28 @@ class Supervisor:
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
         return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
 
+    def _act_on_each(self, command: ClockCommand) -> dict[str, Any]:
+        """Act on each capture and stream of ``command``, whatever happens to the others."""
+        began, errors = time.monotonic(), []
+        acted: set[int] = set()
+        for act, keys in (
+            (self._capture_action, command.captures),
+            (self._camera_action, command.streams),
+        ):
+            for key in keys:
+                runtime = self.runtime_for(key) if act == self._camera_action else None
+                if runtime is not None and id(runtime.process) in acted:
+                    continue  # Published with a stream that was already acted on.
+                try:
+                    act(key, command.action)
+                except (LookupError, OSError, VcamError) as exc:
+                    errors.append(str(exc))
+                if runtime is not None:
+                    acted.add(id(runtime.process))
+        return {"began": began, "errors": errors}
+
     def _fault_links(self, links: dict[str, LinkFault | None]) -> dict[str, Any]:
+        began = time.monotonic()
         for name, link in links.items():
             if link is None:
                 self.link_faults.pop(name, None)
@@ -1129,26 +1154,36 @@ class Supervisor:
         if self.engine_state == "running":
             self._sync_copies(self.stack)
         served = {copy.name for copy in self.stack.enabled_copies}
+        errors = []
         if missing := sorted(name for name, link in links.items() if link and name not in served):
             for name in missing:
                 del self.link_faults[name]
-            raise LookupError(f"no such faulted copy: {', '.join(missing)}")
+            errors.append(f"no such faulted copy: {', '.join(missing)}")
         if late := self._links_not_applied(set(links)):
-            raise SupervisorError(f"the capture server did not apply it to {', '.join(late)}")
-        return {"links": sorted(links)}
+            errors.append(f"the capture server did not apply it to {', '.join(late)}")
+        return {"began": began, "errors": errors}
 
     def _links_not_applied(self, names: set[str]) -> list[str]:
-        """The copies of ``names`` that the capture server does not serve as asked."""
-        late = []
-        for copy in self.stack.enabled_copies:
-            host, program = self.capture_hosts.get(copy.port), copy.program or copy.name
-            if copy.name not in names or host is None or host.spec(program) is None:
-                continue  # A copy whose capture is stopped has nothing to fault.
-            host.wait_applied({program}, LINK_SECONDS, self._stop)
-            status = host.status(program)
-            if status is None or status.get("status") != "running":
-                late.append(copy.name)
-        return late
+        """The copies of ``names`` that the capture server does not serve as asked, in the end."""
+        waiting = {
+            copy.name: (host, copy.program or copy.name)
+            for copy in self.stack.enabled_copies
+            if copy.name in names
+            and (host := self.capture_hosts.get(copy.port)) is not None
+            # A copy whose capture is stopped has nothing to fault.
+            and host.spec(copy.program or copy.name) is not None
+        }
+        deadline = time.monotonic() + LINK_SECONDS
+        while True:
+            for name, (host, program) in list(waiting.items()):
+                if (host.status(program) or {}).get("status") == "running":
+                    del waiting[name]
+            # A server that is down is this thread's to restart: do not wait for it.
+            alive = any(host.process.running for host, _ in waiting.values())
+            if not alive or time.monotonic() >= deadline or self._stop.is_set():
+                return sorted(waiting)
+            self._tick_sync_groups()
+            self._stop.wait(0.05)
 
     def _capture_action(self, key: CameraKey, action: str) -> dict[str, Any]:
         """Stop, start or restart one capture program: its camera's exact stream."""

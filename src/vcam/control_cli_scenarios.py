@@ -29,6 +29,9 @@ from .control_client import ControlClientError
 from .control_client_v2 import ControlClientV2
 from .scenario import show_time
 
+#: How long following a run bears an engine that does not answer.
+PATIENCE = 60.0
+
 scenario_app = typer.Typer(
     no_args_is_help=True,
     help="Work with scenarios: a timeline of faults across the cameras of a running instance.",
@@ -190,7 +193,23 @@ def _follow(v2: ControlClientV2, run: dict[str, Any], *, quiet: bool) -> dict[st
         if run["finished_at"] is not None:
             return run
         time.sleep(1)
-        run = v2.run(run["id"])
+        run = _look(v2, run["id"])
+
+
+def _look(v2: ControlClientV2, run_id: str) -> dict[str, Any]:
+    """The run as it is now; an engine that does not answer gets ``PATIENCE`` seconds."""
+    deadline = time.monotonic() + PATIENCE
+    while True:
+        try:
+            return v2.run(run_id)
+        except ControlClientError as exc:
+            if exc.status is not None and exc.status < 500:
+                raise
+            if time.monotonic() >= deadline:
+                raise _fail(
+                    f"{exc}; the run may still be going: `vcam scenario status {run_id}`"
+                ) from exc
+        time.sleep(1)
 
 
 def _print_firing(run: dict[str, Any], firing: dict[str, Any], ended: bool = False) -> None:

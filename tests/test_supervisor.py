@@ -7,12 +7,14 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from vcam.models import AuthSpec, CameraSpec, CameraStack, StreamMode
 from vcam.processes import BACKOFF_MAX
-from vcam.supervisor import ManagedProcess, Supervisor, SupervisorError
+from vcam.supervisor import ClockCommand, ManagedProcess, Supervisor, SupervisorError
 
 
 @pytest.fixture
@@ -242,3 +244,28 @@ def test_stop_cuts_stream_verification_short(
 
     assert time.monotonic() - started < 5
     assert "not publishing yet" not in caplog.text
+
+
+def test_a_command_that_keeps_going_acts_once_on_each_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = Supervisor(CameraStack(), None, work_dir=tmp_path, allow_empty=True)
+    shared, alone = SimpleNamespace(process=object()), SimpleNamespace(process=object())
+    served = {"main": shared, "sub": shared, "door": alone}
+    acted: list[str] = []
+
+    def act(key: tuple[int, str], action: str) -> dict[str, Any]:
+        acted.append(f"{action} {key[1]}")
+        if key[1] in ("gone", "cam"):
+            raise LookupError(f"{key[1]} is not being served")
+        return {}
+
+    monkeypatch.setattr(runtime, "runtime_for", lambda key: served.get(key[1]))
+    monkeypatch.setattr(runtime, "_camera_action", act)
+    monkeypatch.setattr(runtime, "_capture_action", act)
+    streams = tuple((8554, name) for name in ("main", "gone", "sub", "door"))
+    command = ClockCommand((), "restart", streams, ((8600, "cam"),), keep_going=True)
+    result = runtime._execute(command)
+    assert acted == ["restart cam", "restart main", "restart gone", "restart door"]
+    assert result["errors"] == ["cam is not being served", "gone is not being served"]
+    assert result["began"] <= time.monotonic()
