@@ -76,6 +76,7 @@ from .control_v2 import API_VERSIONS, CAPABILITIES, DEVICE_CAPABILITY, devices_d
 from .errors import ProbeError
 from .model_v2 import StackV2
 from .models import LOOPBACK_HOSTS, CameraSpec, CameraStack
+from .samples import SampleHistory
 
 logger = logging.getLogger("vcam")
 
@@ -652,9 +653,17 @@ def _display_host(stack: CameraStack, host: str | None) -> str:
 
 
 def _event_stream(
-    app: FastAPI, log: EventLog, request: Request, last_event_id: str | None
+    app: FastAPI,
+    log: EventLog,
+    request: Request,
+    last_event_id: str | None,
+    samples: SampleHistory | None = None,
 ) -> StreamingResponse:
-    """Server-sent events from ``log``, resuming after ``Last-Event-ID``."""
+    """Server-sent events from ``log``, resuming after ``Last-Event-ID``.
+
+    ``samples`` adds the measures as they are taken. They have no ID: the log
+    does not keep them, so they never push an event out of it.
+    """
     seq = log.parse_cursor(last_event_id)
     if app.state.sse_clients >= MAX_SSE_CLIENTS:
         raise ControlError(429, "too_many_subscribers", "too many event subscribers")
@@ -662,8 +671,12 @@ def _event_stream(
 
     async def stream():
         nonlocal seq
+        sampled = 0
         try:
             last_sent = time.monotonic()
+            if samples is not None:
+                # What to resume from, when samples come before any event.
+                yield f"id: {log.instance_id}:{seq}\n\n"
             while not app.state.closing.is_set():
                 pending = log.since(seq)
                 if pending and pending[0]["seq"] > seq + 1:
@@ -678,6 +691,12 @@ def _event_stream(
                         f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
                     )
                     last_sent = time.monotonic()
+                number, rows = samples.latest() if samples is not None else (0, [])
+                if number != sampled:
+                    sampled = number
+                    for row in rows:
+                        last_sent = time.monotonic()
+                        yield (f"event: sample\ndata: {json.dumps(row, separators=(',', ':'))}\n\n")
                 if time.monotonic() - last_sent >= KEEPALIVE_SECONDS:
                     yield ": keepalive\n\n"
                     last_sent = time.monotonic()
@@ -1000,9 +1019,17 @@ def _v2_router(controller: Controller) -> APIRouter:
         responses={200: {"content": {"text/event-stream": {"schema": {"type": "string"}}}}},
     )
     async def events(
-        request: Request, last_event_id: str | None = Header(default=None)
+        request: Request,
+        samples: bool = False,
+        last_event_id: str | None = Header(default=None),
     ) -> StreamingResponse:
-        return _event_stream(request.app, controller.events_v2, request, last_event_id)
+        return _event_stream(
+            request.app,
+            controller.events_v2,
+            request,
+            last_event_id,
+            controller.samples if samples else None,
+        )
 
     @v2.post("/diagnostics/doctor")
     def doctor() -> dict[str, Any]:
@@ -1420,6 +1447,15 @@ def _v2_router(controller: Controller) -> APIRouter:
 
     media_routes("thumbnail")
     media_routes("preview")
+
+    @v2.get("/cameras/{camera_id}/streams/{stream}/samples")
+    def stream_samples(
+        camera_id: str = Path(pattern=ID_PATTERN),
+        stream: str = Path(pattern=ID_PATTERN),
+        since: float = Query(default=0, ge=0, allow_inf_nan=False),
+    ) -> dict[str, Any]:
+        return controller.stream_samples_v2(camera_id, stream, since)
+
     return v2
 
 

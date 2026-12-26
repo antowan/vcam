@@ -195,8 +195,12 @@ jitter, on the engine's own RTSP port), and who left and came back; see
 [Reader measures](camera-model.md#reader-measures). With capability
 `stream-metrics`, it also gives what the stream really sends: frame rate,
 bitrate, keyframes and timestamp jumps; see
-[Stream measures](camera-model.md#stream-measures). v2 events (`camera`, `stream`, `scene`, plus `engine`
-and `config`) name cameras by ID and have their own cursors; a v1
+[Stream measures](camera-model.md#stream-measures). With capability
+`metric-samples`, `GET /cameras/{id}/streams/{stream}/samples` returns the last
+hour of both, one sample a second, and `GET /events?samples=true` adds them to
+the events as they are taken; see
+[Samples over time](camera-model.md#samples-over-time). v2 events (`camera`,
+`stream`, `scene`, plus `engine` and `config`) name cameras by ID and have their own cursors; a v1
 `Last-Event-ID` returns `409 event_cursor_wrong_instance`.
 
 **Write sequence.** On startup, wait for `GET /ready` to return `200`. Status is
@@ -282,6 +286,7 @@ for entry in client.assets("media")["entries"]:
 client.create_input({"id": "door-clip", "path": "door.mp4"})  # a file, saved by name
 Path("door.jpg").write_bytes(client.input_thumbnail("door-clip"))  # one JPEG frame
 Path("gate.mp4").write_bytes(client.camera_preview("gate", "main"))  # what it publishes
+print(client.stream_samples("gate", "main")["samples"]["fps"])  # each second of the last hour
 ```
 
 ### The CLI on a v2 config
