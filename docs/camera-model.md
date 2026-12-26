@@ -1922,12 +1922,12 @@ Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
 the reserved ones and these: `camera-credentials` and `capture-cameras` come
 in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
-`input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
+`input-previews`, `camera-previews` and `media-paths` in 0.11.0,
 `asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
-and `reader-faults`, `reader-metrics`, `stream-metrics`, `metric-samples`, `scenarios`, `scenario-runs` and `run-records` in 0.14.0.
-A feature
-added later comes with a new capability; a client hides it on engines that do
-not list it.
+and `reader-faults`, `reader-metrics`, `stream-metrics`, `metric-samples`,
+`scenarios`, `scenario-runs` and `run-records` in 0.14.0. A feature added
+later comes with a new capability; a client hides it on engines that do not
+list it.
 
 ## Migration from v1
 
