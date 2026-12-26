@@ -207,7 +207,7 @@ vcam scenario delete <run> -c cameras.yaml
 - `note` and `record` take the latest run, unless you give another one. `note --at 00:05:00` gives the time in the run;
   without it, the note is for now, so a run that is over needs it. A run takes 1000 notes.
 - The measures of 8 hours take about 5 MB for 5 streams with a reader each, and 70 MB for 50 streams with two each.
-- What is new goes to the disk every 5 s. An engine that is killed loses no more than that: its run is then shown as
+- What is new goes to the disk every 5 s. An engine that is killed loses about that much: its run is then shown as
   `interrupted`.
 - When the disk is full or too slow, the run goes on and its `record_error` says so: some of its measures are
   missing. A run whose record cannot be created at all is refused (`record_failed`).
