@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .capture_server import read_json, spec_hash, write_json
 from .models import AuthSpec, CameraStack, NetworkCopySpec, ReplaySpec
+from .netfaults import NetworkFaults, OutageMode
 from .processes import ManagedProcess
 
 #: What a reader of a faulted copy meets, as the observed state names it.
@@ -48,20 +49,34 @@ def program_routes(replay: ReplaySpec, auth: AuthSpec | None) -> list[dict[str, 
     return routes
 
 
-def copy_route(copy: NetworkCopySpec, auth: AuthSpec | None) -> dict[str, Any]:
+@dataclass(frozen=True)
+class LinkFault:
+    """What a copy's link does for a while, in place of what its configuration says."""
+
+    faults: NetworkFaults | None = None
+    down: OutageMode | None = None
+
+
+def copy_route(
+    copy: NetworkCopySpec, auth: AuthSpec | None, link: LinkFault | None = None
+) -> dict[str, Any]:
     """The route that serves ``copy``, with the credentials its readers need."""
     credentials = {"username": auth.username, "password": auth.password} if auth else {}
-    return {
+    faults = link.faults if link is not None and link.faults is not None else copy.faults
+    route = {
         "path": copy.path,
         **credentials,
-        "network": copy.faults.model_dump(mode="json", exclude_defaults=True),
+        "network": faults.model_dump(mode="json", exclude_defaults=True),
     }
+    if link is not None and link.down is not None:
+        route["down"] = link.down.value
+    return route
 
 
 def relay_program(
-    copy: NetworkCopySpec, auth: AuthSpec | None, upstream_auth: AuthSpec | None
+    copy: NetworkCopySpec, route: dict[str, Any], upstream_auth: AuthSpec | None
 ) -> dict[str, Any]:
-    """The relay program that serves ``copy`` of a MediaMTX stream."""
+    """The relay program that serves ``copy`` of a MediaMTX stream at ``route``."""
     assert copy.upstream is not None
     credentials = (
         {"username": upstream_auth.username, "password": upstream_auth.password}
@@ -71,24 +86,28 @@ def relay_program(
     return {
         "name": copy.name,
         "relay": {"url": copy.upstream, **credentials},
-        "routes": [copy_route(copy, auth)],
+        "routes": [route],
     }
 
 
-def served_copies(stack: CameraStack) -> dict[int, dict[str, NetworkCopy]]:
+def served_copies(
+    stack: CameraStack, links: Mapping[str, LinkFault] | None = None
+) -> dict[int, dict[str, NetworkCopy]]:
     """The faulted copies ``stack`` declares, by capture port and name, as hosts serve them.
 
     A copy of an exact stream is a route of its capture program; any other
     copy is a relay program that reads its stream as its readers would.
+    ``links`` are the faults set for a while, by the name of the copy.
     """
+    links = links or {}
     wanted: dict[int, dict[str, NetworkCopy]] = {}
     for copy in stack.enabled_copies:
         auth = stack.copy_auth(copy)
-        route = copy_route(copy, auth)
+        route = copy_route(copy, auth, links.get(copy.name))
         entry = (
             NetworkCopy(route=route, program=copy.program)
             if copy.program is not None
-            else NetworkCopy(route=route, relay=relay_program(copy, auth, auth))
+            else NetworkCopy(route=route, relay=relay_program(copy, route, auth))
         )
         wanted.setdefault(copy.port, {})[copy.name] = entry
     return wanted
@@ -149,8 +168,12 @@ class CaptureHost:
         """Serve ``copies`` instead of the current ones, in one rewrite; True if any changed."""
         if copies == self.copies:
             return False
-        self.copies = dict(copies)
-        self.write()
+        before, self.copies = self.copies, dict(copies)
+        try:
+            self.write()
+        except OSError:
+            self.copies = before  # Not served: the next call must write again.
+            raise
         if self.copies:
             self._start()
         return True
@@ -233,6 +256,18 @@ class CaptureHost:
             report["upstream"] = status["relay"].get("upstream")
             report["upstream_error"] = status["relay"].get("error")
         return report
+
+    def unapplied_copies(self, names: set[str]) -> set[str]:
+        """The copies of ``names`` that the server does not serve as asked, now."""
+        late = set()
+        for name in names & self.copies.keys():
+            program = self.copies[name].program or name
+            # A copy whose capture is stopped has nothing to serve.
+            if self.spec(program) is None:
+                continue
+            if (self.status(program) or {}).get("status") != "running":
+                late.add(name)
+        return late
 
     def wait_applied(self, names: set[str], timeout: float, stop: threading.Event) -> None:
         """Wait until the server serves (or failed to serve) every program in ``names``.

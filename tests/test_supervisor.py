@@ -7,12 +7,14 @@ import socket
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from vcam.models import AuthSpec, CameraSpec, CameraStack, StreamMode
 from vcam.processes import BACKOFF_MAX
-from vcam.supervisor import ManagedProcess, Supervisor, SupervisorError
+from vcam.supervisor import ManagedProcess, StepResult, StreamsCommand, Supervisor, SupervisorError
 
 
 @pytest.fixture
@@ -242,3 +244,38 @@ def test_stop_cuts_stream_verification_short(
 
     assert time.monotonic() - started < 5
     assert "not publishing yet" not in caplog.text
+
+
+def test_a_step_acts_once_on_each_stream_whatever_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime = Supervisor(CameraStack(), None, work_dir=tmp_path, allow_empty=True)
+    shared, alone = SimpleNamespace(process=object()), SimpleNamespace(process=object())
+    served = {"main": shared, "sub": shared, "door": alone}
+    reports = {
+        "cam": {"state": "running"},
+        "moved": {"state": "failed", "last_error": "no such file"},
+        "slow": {"state": "starting"},
+    }
+    acted: list[str] = []
+
+    def act(key: tuple[int, str], action: str) -> dict[str, Any]:
+        acted.append(key[1])
+        if key[1].startswith("gone"):
+            raise LookupError(f"{key[1]} is not being served")
+        return reports.get(key[1], {})
+
+    monkeypatch.setattr(runtime, "runtime_for", lambda key: served.get(key[1]))
+    monkeypatch.setattr(runtime, "_camera_action", act)
+    monkeypatch.setattr(runtime, "_capture_action", act)
+    streams = tuple((8554, name) for name in ("main", "gone", "sub", "door"))
+    captures = tuple((8600, name) for name in ("cam", "moved", "gone-too", "slow"))
+    result = runtime._execute(StreamsCommand("restart", streams, captures))
+    assert acted == ["cam", "moved", "gone-too", "slow", "main", "gone", "door"]
+    assert isinstance(result, StepResult) and result.began <= time.monotonic()
+    assert result.errors == [
+        "capture 'moved' on port 8600: no such file",
+        "gone-too is not being served",
+        "capture 'slow' on port 8600: not served yet",
+        "gone is not being served",
+    ]

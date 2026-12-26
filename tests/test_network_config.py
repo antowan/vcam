@@ -14,14 +14,15 @@ from pydantic import ValidationError
 
 from captures import rtp_series, write_udp_capture
 from test_rtsp_replay import RtspClient
-from vcam.capture_host import CaptureHost, NetworkCopy, copy_route, relay_program
+from vcam.capture_host import CaptureHost, LinkFault, NetworkCopy, copy_route, relay_program
 from vcam.capture_server import spec_hash, write_json
 from vcam.config import ConfigError, parse_stack_text
 from vcam.control_v2 import CAPABILITIES, V2Views, camera_document, impact
 from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack, ServerSpec
+from vcam.netfaults import NetworkFaults, OutageMode
 from vcam.reconcile import plan_changes
-from vcam.supervisor import ManagedProcess, Supervisor
+from vcam.supervisor import LinkCommand, ManagedProcess, StepResult, Supervisor
 
 
 def stack(*cameras: dict[str, Any], **extra: Any) -> StackV2:
@@ -145,7 +146,7 @@ def test_a_stream_of_mediamtx_is_copied_by_a_relay_with_its_readers_credentials(
     assert copy.faults.rate == 2_000_000
     assert copy.udp_ports == "8700-8799"
     assert target.copy_url(copy) == "rtsp://u:p@127.0.0.1:8600/gate/main"
-    relay = relay_program(copy, target.copy_auth(copy), target.copy_auth(copy))
+    relay = relay_program(copy, copy_route(copy, target.copy_auth(copy)), target.copy_auth(copy))
     assert relay == {
         "name": "gate/main@network",
         "relay": {"url": "rtsp://127.0.0.1:8555/gate/main", "username": "u", "password": "p"},
@@ -426,7 +427,9 @@ def test_a_copy_reports_its_readers_and_what_its_faults_did(tmp_path: Path) -> N
     assert host.copy_report("lobby/main@network") == {"state": "stopped", "clients": [client]}
 
 
-def test_the_supervisor_serves_copies_and_changes_them_in_place(tmp_path: Path) -> None:
+def test_the_supervisor_serves_copies_and_changes_them_in_place(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A copy added, changed and removed through the capture server, readers kept."""
     capture = tmp_path / "cam.pcap"
     write_udp_capture(capture, packets=rtp_series(200), interval=0.01)
@@ -494,6 +497,47 @@ def test_the_supervisor_serves_copies_and_changes_them_in_place(tmp_path: Path) 
                 time.sleep(0.1)
             assert report()["readers"] == 1, "the reader stayed connected"
             assert report()["connections"][0]["lost"] > 0, "the new faults reached it"
+
+            # A scenario faults the link for a while, apart from the configuration.
+            runtime.stack, runtime.engine_state = changed, "running"
+            name = changed.network_copies[0].name
+
+            def link(fault: LinkFault | None, name: str = name) -> list[str]:
+                result = runtime._execute(LinkCommand({name: fault}))
+                assert isinstance(result, StepResult)
+                return result.errors
+
+            monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 20)
+            assert link(LinkFault(down=OutageMode.STALL)) == []
+            assert report()["connections"][0]["outage"] == "stalled", "applied when it returns"
+            runtime._sync_copies(changed)
+            assert report()["connections"][0]["outage"] == "stalled", "a reload keeps it"
+            # A write that fails is made again by the next try.
+            with monkeypatch.context() as patch:
+                full = OSError("no space left on device")
+                patch.setattr(host, "write", lambda: (_ for _ in ()).throw(full))
+                with pytest.raises(OSError, match="no space left"):
+                    link(None)
+            assert link(None) == []
+            assert report()["connections"][0]["outage"] == "up"
+            assert host.copies[name].route["network"] == {"loss": 100.0}, "its own faults are back"
+            other = "lobby/other@network"
+            assert link(LinkFault(down=OutageMode.RESET), other) == [
+                f"no such faulted copy: {other}"
+            ]
+            assert runtime.link_faults == {}
+            monkeypatch.setattr(host, "status", lambda name: None)
+            monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 0.2)
+            late = [f"the capture server did not apply it to {name}"]
+            assert link(LinkFault(faults=NetworkFaults(loss=1))) == late
+            # A server that is down is not waited for: its restart needs this thread.
+            monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 60)
+            monkeypatch.setattr(ManagedProcess, "running", property(lambda self: False))
+            began = time.monotonic()
+            assert link(LinkFault(faults=NetworkFaults(loss=2))) == late
+            assert time.monotonic() - began < 1
+            monkeypatch.undo()
+            link(None)
         finally:
             reader.close()
         runtime._sync_copies(None)

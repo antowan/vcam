@@ -73,7 +73,7 @@ from .control_models import (
     StreamLink,
     StreamLinks,
 )
-from .control_scenarios import check_scenario
+from .control_scenarios import ScenarioRuns, check_scenario
 from .control_v2 import API_VERSIONS, CAPABILITIES, DEVICE_CAPABILITY, devices_document
 from .errors import ProbeError
 from .model_v2 import StackV2
@@ -1461,6 +1461,24 @@ def _v2_router(controller: Controller) -> APIRouter:
     @v2.post("/scenarios/check")
     def scenario_check(body: ScenarioRequest) -> dict[str, Any]:
         return check_scenario(controller, body.text)
+
+    runs = ScenarioRuns(controller)
+
+    @v2.get("/runs")
+    def run_list() -> dict[str, Any]:
+        return {"runs": runs.latest()}
+
+    @v2.post("/runs", status_code=201)
+    def run_start(body: ScenarioRequest) -> dict[str, Any]:
+        return runs.start(body.text)
+
+    @v2.get("/runs/{run_id}")
+    def run_state(run_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
+        return runs.get(run_id).to_dict()
+
+    @v2.post("/runs/{run_id}/stop")
+    def run_stop(run_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
+        return runs.stop(run_id)
 
     return v2
 

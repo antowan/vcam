@@ -320,3 +320,45 @@ def test_removed_faults_leave_the_status(server, capture) -> None:
         assert copy.interleaved(5)
     finally:
         copy.close()
+
+
+def test_a_link_goes_down_and_comes_back_without_a_schedule(tmp_path: Path) -> None:
+    """``down`` in a route of the programs file, as a scenario sets it."""
+    capture_path = tmp_path / "cam.pcap"
+    write_udp_capture(capture_path, packets=rtp_series(PACKETS), interval=INTERVAL)
+    replay = ReplayServer(host="127.0.0.1", port=0)
+    host = CaptureServer(replay, tmp_path / "programs.json", None)
+
+    def apply(**route: object) -> None:
+        routes = [{"path": "lobby/main"}, {"path": "lobby/main-net", "network": {}, **route}]
+        host.apply([{"name": "lobby/cam", "source": str(capture_path), "routes": routes}])
+
+    def outage() -> object:
+        return host.status()["programs"]["lobby/cam"]["network"][0]["outage"]
+
+    replay.start()
+    apply()
+    copy, clean = play_tcp(replay, "lobby/main-net"), play_tcp(replay, "lobby/main")
+    try:
+        assert copy.interleaved(5) and outage() == "up"
+        apply(down="stall")
+        assert outage() == "stall"
+        drain(copy)
+        assert nothing_arrives(copy, 0.5)
+        assert clean.interleaved(50), "the clean stream does not stall"
+        apply()
+        assert len(copy.interleaved(10)) == 10, "the same reader, again"
+        apply(down="reset")
+        copy.socket.settimeout(2)
+        with pytest.raises((ConnectionResetError, AssertionError)):
+            while True:
+                copy.interleaved(1)
+        assert clean.interleaved(5)
+        apply()
+        again = play_tcp(replay, "lobby/main-net")
+        assert again.interleaved(5)
+        again.close()
+    finally:
+        copy.close()
+        clean.close()
+        replay.shutdown()

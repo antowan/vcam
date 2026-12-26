@@ -291,6 +291,18 @@ class PlannedStep:
     targets: list[Target]
     firings: list[tuple[float, float]]
 
+    @property
+    def target_names(self) -> list[str]:
+        """``gate/main``, as a scenario writes them."""
+        return ["/".join(target) for target in self.targets]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "action": self.action.value,
+            "targets": self.target_names,
+            "firings": [{"at": start, "until": end} for start, end in self.firings],
+        }
+
 
 @dataclass(frozen=True)
 class Checked:

@@ -71,8 +71,8 @@ RTCP is delayed with the rest but never lost, reordered or capped, so tools
 that read sender reports keep working.
 
 With a `seed`, the pattern is the same for every reader and every run, counted
-from the reader's first packet: for example its 12th, 13th and 57th packets are
-lost. Which pictures that breaks depends on where in the stream the reader
+from the reader's first packet, or from the moment its faults change: for
+example its 12th, 13th and 57th packets are lost. Which pictures that breaks depends on where in the stream the reader
 joined.
 
 ### Over UDP and over TCP

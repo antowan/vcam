@@ -72,6 +72,7 @@ CAPABILITIES = [
     "onvif-host-match",
     "reader-metrics",
     "replay-scenes",
+    "scenario-runs",
     "scenarios",
     "scene-actions",
     "scenes",

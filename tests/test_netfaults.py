@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import threading
+import time
 
 import pytest
 from pydantic import ValidationError
@@ -251,3 +253,55 @@ def test_held_packets_go_out_when_the_stream_ends() -> None:
     assert faults.pop_due(1.0) == []
     faults.release_held()
     assert faults.pop_due(1.0) == [1]
+
+
+def test_new_faults_start_their_own_pattern_and_the_same_ones_do_not() -> None:
+    def lost(before: int, *, again: bool = False) -> list[int]:
+        """The packets lost of 200 sent after ``before`` others, once the faults change."""
+        stage: FaultStage[int] = FaultStage.build(NetworkFaults())
+        for number in range(before):
+            stage.push(number, 100, 0.0)
+        seeded = NetworkFaults(loss=10, loss_burst=3, seed=42)
+        stage.update(seeded)
+        gone = []
+        for number in range(200):
+            if again and number == 100:
+                stage.update(NetworkFaults(loss=10, loss_burst=3, seed=42))
+            count = stage.counters.lost
+            stage.push(number, 100, 1.0)
+            if stage.counters.lost > count:
+                gone.append(number)
+        return gone
+
+    assert lost(0) == lost(57) != []
+    assert lost(0, again=True) == lost(0), "a reload that changes nothing leaves the pattern"
+
+
+def test_faults_can_change_while_another_thread_sends() -> None:
+    stage: FaultStage[int] = FaultStage.build(NetworkFaults(delay_ms=9, jitter_ms=5))
+    stop, failures = threading.Event(), []
+
+    def send() -> None:
+        now = 0.0
+        while not stop.is_set():
+            now += 0.001
+            try:
+                stage.push(1, 100, now)
+                stage.push(1, 100, now, faulted=False)
+                stage.pop_due(now)
+            except Exception as exc:
+                failures.append(exc)
+                return
+
+    sender = threading.Thread(target=send)
+    sender.start()
+    faults = [NetworkFaults(delay_ms=9, jitter_ms=jitter) for jitter in (5, 6)]
+    try:
+        for number in range(20_000):
+            stage.update(faults[number % 2])
+            if number % 20 == 0:
+                time.sleep(0)  # let the other thread in
+    finally:
+        stop.set()
+        sender.join()
+    assert failures == []

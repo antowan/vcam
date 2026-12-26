@@ -833,6 +833,7 @@ engine without the field serves v1 only.
 | `PUT /scenes/{id}`, `DELETE /scenes/{id}` | Create or replace membership; dissolve a scene |
 | `POST /scenes/{id}/actions` | Start, stop or restart every member together (capability `scene-actions`) |
 | `POST /scenarios/check` | What a scenario would do on the cameras, and why it could not run; changes nothing (capability `scenarios`) |
+| `GET`, `POST /runs`, `GET /runs/{id}`, `POST /runs/{id}/stop` | Run a scenario, follow it and stop it (capability `scenario-runs`) |
 | `GET /replays`, `GET /replays/{id}` | Read-only; change replays with a configuration plan |
 | `GET /urls` | `[{camera, stream, kind, url}]` and `[{replay, kind, url}]`, without credentials; `kind` is `camera`, `network` for a stream's [faulted copy](#network-faults), or `replay` |
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
@@ -1790,6 +1791,9 @@ status (see [Compatibility](#compatibility)).
 | 422 | `input_is_file` | A probe of an `input://` source that names a file input; as a `validation_failed` code, a sensor or stream that does |
 | 422 / 502 | `preview_unsupported` / `preview_failed` | A thumbnail or a preview this engine or this source cannot give; the source could not be read or did not answer in time ([Thumbnails and previews](#thumbnails-and-previews)) |
 | 422 / 502 | `onvif_unauthorized`, `onvif_unsupported` / `onvif_unreachable` | An ONVIF lookup failed ([ONVIF discovery](#onvif-discovery)) |
+| 404 | `run_not_found` | Unknown run, or one no longer kept ([Scenarios](scenarios.md)) |
+| 409 | `scenario_refused` | A scenario that could not run on the engine as it is (`details.problems`) |
+| 409 | `run_active` | Another scenario is running (`details.id`) |
 | 409 | `disruption_required` | Disruptive configuration change without `allow_disruption=true` |
 | 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
@@ -1838,6 +1842,7 @@ Messages never contain credentials.
 | `ingest` | `{id, ready}`: a simulator feed started or stopped publishing (capability `ingest-feeds`) |
 | `sample` | `{time, camera, stream, status, …, connections}`: the [samples](#samples-over-time) of one stream, each second, only with `?samples=true` (capability `metric-samples`) |
 | `input` | `{id, change}`: a saved input was `added`, `changed` or `removed` (capabilities `network-inputs` and `file-inputs`) |
+| `run` | `{id, scenario, status}` when a run ends; with `phase`, `action`, `targets` and the firing when a step starts, ends or fails (capability `scenario-runs`, [Scenarios](scenarios.md)) |
 | `resync` | Refetch snapshots, then resubscribe |
 
 ### Capabilities
@@ -1877,6 +1882,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `stream-metrics` | What each stream really sends: frame rate, bitrate, keyframes, missing packets and timestamp jumps, in `metrics` ([Stream measures](#stream-measures)) |
 | `metric-samples` | The last hour of these measures, one sample a second: `GET /cameras/{id}/streams/{stream}/samples`, and `sample` events ([Samples over time](#samples-over-time)) |
 | `scenarios` | Checking a scenario, a timeline of faults in a file, against the cameras: `POST /scenarios/check` ([Scenarios](scenarios.md)) |
+| `scenario-runs` | Running a scenario in the engine: `/runs` ([Scenarios](scenarios.md)) |
 | `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
@@ -1885,7 +1891,7 @@ in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
 `asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
-and `reader-metrics`, `stream-metrics`, `metric-samples` and `scenarios` in 0.14.0.
+and `reader-metrics`, `stream-metrics`, `metric-samples`, `scenarios` and `scenario-runs` in 0.14.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

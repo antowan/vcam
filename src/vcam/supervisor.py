@@ -20,7 +20,13 @@ from pathlib import Path
 from typing import Any
 
 from . import devices, encoders
-from .capture_host import CaptureHost, CaptureProgram, program_routes, served_copies
+from .capture_host import (
+    CaptureHost,
+    CaptureProgram,
+    LinkFault,
+    program_routes,
+    served_copies,
+)
 from .errors import SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
@@ -66,6 +72,8 @@ REPLAY_PASSWORD_ENV = "VCAM_REPLAY_PASSWORD"
 
 #: Bound on queued control commands; submitters get queue.Full beyond it.
 COMMAND_QUEUE_SIZE = 32
+#: How long the capture servers get to apply new faults; the monitor loop waits for them.
+LINK_SECONDS = 2.0
 
 
 @dataclass
@@ -253,7 +261,41 @@ class ApplyCommand:
     future: Future = field(default_factory=Future)
 
 
-ControlCommand = EngineCommand | CameraCommand | ClockCommand | ApplyCommand
+@dataclass(frozen=True)
+class StepResult:
+    """What a step of a scenario did: it acts on all it can, whatever fails."""
+
+    began: float
+    """When the engine began to act, on the monotonic clock."""
+    errors: list[str]
+
+
+@dataclass
+class StreamsCommand:
+    """One action on each of some streams and capture programs; a :class:`StepResult`."""
+
+    action: str  # "start" | "stop" | "restart"
+    streams: tuple[CameraKey, ...] = ()
+    captures: tuple[CameraKey, ...] = ()
+    future: Future = field(default_factory=Future)
+
+
+@dataclass
+class LinkCommand:
+    """Fault the links of some copies for a while; None gives a copy its own faults back.
+
+    Nothing restarts, and the configuration does not change: readers stay
+    connected, unless their link is reset. Its result is a :class:`StepResult`.
+    """
+
+    links: dict[str, LinkFault | None]
+    """By the name of the copy."""
+    future: Future = field(default_factory=Future)
+
+
+ControlCommand = (
+    EngineCommand | CameraCommand | ClockCommand | ApplyCommand | StreamsCommand | LinkCommand
+)
 
 
 class ApplyError(SupervisorError):
@@ -315,6 +357,8 @@ class Supervisor:
         # Clocks stopped on request; like held cameras, they stay stopped
         # across engine restarts until started again.
         self.held_groups: set[str] = set()
+        # Faults set on copies for a while, apart from the configuration.
+        self.link_faults: dict[str, LinkFault] = {}
         # Epochs of scenes whose members are all replays, chosen on first use.
         self.scene_epochs: dict[str, int] = {}
         self._capture_periods: dict[tuple[Path, Path | None, tuple[int, ...]], float] = {}
@@ -449,7 +493,7 @@ class Supervisor:
         file: a copy added, changed or removed restarts nothing, its stream
         included, and the readers of a copy whose faults change stay connected.
         """
-        wanted = served_copies(stack) if stack is not None else {}
+        wanted = served_copies(stack, self.link_faults) if stack is not None else {}
         for copy in stack.enabled_copies if stack is not None else []:
             self._capture_host(copy.port, copy.host or self.stack.server.host, copy.udp_ports)
         for port, host in self.capture_hosts.items():
@@ -980,7 +1024,7 @@ class Supervisor:
                 return
             command.future.cancel()
 
-    def _execute(self, command: ControlCommand) -> dict[str, Any]:
+    def _execute(self, command: ControlCommand) -> dict[str, Any] | StepResult:
         if isinstance(command, EngineCommand):
             return self._engine_action(command.action)
         if isinstance(command, CameraCommand):
@@ -1004,6 +1048,10 @@ class Supervisor:
             if captures:
                 result["captures"] = captures
             return result
+        if isinstance(command, StreamsCommand):
+            return self._act_on_each(command)
+        if isinstance(command, LinkCommand):
+            return self._fault_links(command.links)
         if command.before_apply is not None:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:
@@ -1065,6 +1113,8 @@ class Supervisor:
                     self._add_sensor(camera.sensor, declare=lambda _: not new_instance)
                 runtime = self.runtime_for(key)
         if runtime is None:
+            if action == "start":
+                self.held_keys.discard(key)  # It starts with the engine again.
             raise LookupError(f"camera {key[1]!r} on port {key[0]} is not being served")
         process = runtime.process
         if isinstance(process, SyncMember):
@@ -1093,6 +1143,59 @@ class Supervisor:
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
         return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
 
+    def _act_on_each(self, command: StreamsCommand) -> StepResult:
+        """Act on each capture and stream of ``command``, whatever happens to the others."""
+        result = StepResult(time.monotonic(), [])
+        for key in command.captures:
+            try:
+                report = self._capture_action(key, command.action)
+            except (LookupError, OSError, VcamError) as exc:
+                result.errors.append(str(exc))
+                continue
+            if command.action != "stop" and report["state"] in ("failed", "starting"):
+                why = report.get("last_error") or "not served yet"
+                result.errors.append(f"capture {key[1]!r} on port {key[0]}: {why}")
+        acted: set[int] = set()
+        for key in command.streams:
+            runtime = self.runtime_for(key)
+            if runtime is not None:
+                if id(runtime.process) in acted:
+                    continue  # Published with a stream that was already acted on.
+                acted.add(id(runtime.process))
+            try:
+                self._camera_action(key, command.action)
+            except (LookupError, OSError, VcamError) as exc:
+                result.errors.append(str(exc))
+        return result
+
+    def _fault_links(self, links: dict[str, LinkFault | None]) -> StepResult:
+        result = StepResult(time.monotonic(), [])
+        served = {copy.name for copy in self.stack.enabled_copies}
+        if missing := sorted(name for name, link in links.items() if link and name not in served):
+            result.errors.append(f"no such faulted copy: {', '.join(missing)}")
+        for name, link in links.items():
+            if link is None:
+                self.link_faults.pop(name, None)
+            elif name in served:
+                self.link_faults[name] = link
+        if self.engine_state == "running":
+            self._sync_copies(self.stack)
+            if late := self._wait_for_links(set(links)):
+                result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
+        return result
+
+    def _wait_for_links(self, names: set[str]) -> list[str]:
+        """Give the capture servers a moment to serve copies as asked; those they do not."""
+        deadline = time.monotonic() + LINK_SECONDS
+        while True:
+            late = [(host, host.unapplied_copies(names)) for host in self.capture_hosts.values()]
+            # A server that is down is this thread's to restart: do not wait for it.
+            waiting = any(copies and host.process.running for host, copies in late)
+            if not waiting or time.monotonic() >= deadline or self._stop.is_set():
+                return sorted(name for _, copies in late for name in copies)
+            self._tick_sync_groups()
+            self._stop.wait(0.05)
+
     def _capture_action(self, key: CameraKey, action: str) -> dict[str, Any]:
         """Stop, start or restart one capture program: its camera's exact stream."""
         if action not in {"start", "stop", "restart"}:
@@ -1102,6 +1205,8 @@ class Supervisor:
             None,
         )
         if replay is None:
+            if action == "start":
+                self.held_keys.discard(key)
             raise LookupError(f"capture {key[1]!r} on port {key[0]} is not being served")
         if action in {"stop", "restart"}:
             self.held_keys.add(key)

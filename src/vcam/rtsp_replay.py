@@ -178,6 +178,11 @@ class Route:
     Left out of equality on purpose: new values reach the readers already
     connected instead of disconnecting them (see :meth:`ReplayServer.add_program`).
     """
+    down: OutageMode | None = field(default=None, compare=False)
+    """The link is down for as long as this is set, whatever ``faults`` says.
+
+    Left out of equality for the same reason.
+    """
 
     @classmethod
     def build(
@@ -189,6 +194,7 @@ class Route:
         loopback_only: bool = False,
         track: int | str | None = None,
         faults: NetworkFaults | None = None,
+        down: OutageMode | None = None,
     ) -> Route:
         if (username is None) != (password is None):
             raise ValueError("username and password must be given together")
@@ -201,7 +207,7 @@ class Route:
             if username is not None
             else None
         )
-        return cls(path.strip("/"), credentials, loopback_only, track, faults)
+        return cls(path.strip("/"), credentials, loopback_only, track, faults, down)
 
     def tracks(self, source: ReplaySource) -> list[ReplayTrack]:
         """The tracks served here: every one, or the one ``track`` names if the capture has it."""
@@ -276,6 +282,8 @@ def route_outage(route: Route | None, start_ns: int) -> OutageMode | None:
     Every reader of the route meets the same outage at the same time, as they
     would behind one failed link.
     """
+    if route is not None and route.down is not None:
+        return route.down
     if route is None or route.faults is None or route.faults.outage is None:
         return None
     elapsed = (time.monotonic_ns() - start_ns) / 1e9

@@ -770,6 +770,28 @@ class ControlClientV2:
         """
         return _object(self.http.request("POST", "scenarios/check", {"text": text}), "check")
 
+    def start_run(self, text: str) -> dict[str, Any]:
+        """Run a scenario file (``scenario-runs``); the engine goes on without this client.
+
+        ``409 scenario_refused`` gives why it cannot run, in ``details.problems``;
+        ``409 run_active`` means that another one is running.
+        """
+        return _object(self.http.request("POST", "runs", {"text": text}), "run")
+
+    def runs(self) -> list[dict[str, Any]]:
+        """The runs since the engine started, the latest first."""
+        return _list(self.http.request("GET", "runs"), "runs")
+
+    def run(self, run_id: str) -> dict[str, Any]:
+        """One run, with every step as it was planned and as it fired."""
+        return _object(self.http.request("GET", f"runs/{_id(run_id)}"), "run")
+
+    def stop_run(self, run_id: str, *, timeout: float = 30) -> dict[str, Any]:
+        """End a run; every stream it acted on comes back."""
+        return _object(
+            self.http.request("POST", f"runs/{_id(run_id)}/stop", timeout=timeout), "run"
+        )
+
     def engine_action(
         self,
         action: Action,
