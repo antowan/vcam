@@ -7,7 +7,7 @@ be read after an engine that was killed.
 
 from __future__ import annotations
 
-import contextlib
+import fcntl
 import gzip
 import json
 import logging
@@ -29,15 +29,18 @@ logger = logging.getLogger("vcam")
 FORMAT = 1
 #: How often what is new goes to the disk: what a killed engine loses.
 SAVE_SECONDS = 5.0
-#: How often a new sample is looked for; there is one a second.
+#: How often there is something to write; a sample comes every second.
 POLL_SECONDS = 0.25
+#: The samples that wait for a slow disk, in memory: ten minutes.
+MAX_WAITING = 600
+#: How long the record of a run that is over waits for what was done by hand.
+SETTLE_SECONDS = 60.0
+UNSETTLED = frozenset({"queued", "running"})
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _DOCUMENT, _SAMPLES = "run.json", "samples.jsonl.gz"
 
 Document = dict[str, Any]
-#: The last sample of every stream, and its number, which tells a new one.
-Latest = Callable[[], tuple[int, list[dict[str, Any]]]]
 
 
 class RunRecordError(VcamError):
@@ -81,6 +84,8 @@ class RunStore:
             return None
         path = self._folder(run_id) / _DOCUMENT
         try:
+            # Asked first: a run that ends meanwhile is then read complete.
+            played = self._held(run_id)
             written = path.stat().st_mtime_ns
             with self._lock:
                 known = self._read.get(run_id)
@@ -88,7 +93,7 @@ class RunStore:
                 document = json.loads(path.read_text(encoding="utf-8"))
                 if not isinstance(document, dict) or document.get("format") != FORMAT:
                     return None
-                known = (written, _closed(document, written / 1e9))
+                known = (written, document)
                 with self._lock:
                     self._read[run_id] = known
         except FileNotFoundError:
@@ -96,7 +101,24 @@ class RunStore:
         except (OSError, ValueError) as exc:
             logger.warning("cannot read the record of run %s: %s", run_id, exc)
             return None
-        return known[1]
+        return known[1] if played else _closed(known[1], written / 1e9)
+
+    def hold(self, run_id: str) -> int:
+        """Tell the other engines that this run is played, until what is returned is closed."""
+        held = os.open(self._folder(run_id), os.O_RDONLY)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        return held
+
+    def _held(self, run_id: str) -> bool:
+        """Whether an engine plays this run; two can share an inline stack."""
+        probe = os.open(self._folder(run_id), os.O_RDONLY)
+        try:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(probe)
+        return False
 
     def exists(self, run_id: str) -> bool:
         return self._folder(run_id).is_dir()
@@ -150,30 +172,33 @@ class RunRecorder:
     """
 
     def __init__(
-        self,
-        store: RunStore,
-        run_id: str,
-        run: Callable[[], Document],
-        about: Document,
-        latest: Latest,
+        self, store: RunStore, run_id: str, run: Callable[[], Document], about: Document
     ) -> None:
-        self._store, self._id, self._run, self._latest = store, run_id, run, latest
-        self._about = about
+        self._store, self._id, self._run, self._about = store, run_id, run, about
         self._actions: list[Callable[[], Document]] = []
         self._notes: list[Document] = []
+        self._samples: list[list[Document]] = []
+        """Those that are not on the disk yet."""
         self._error: str | None = None
         self._lock = threading.Lock()
-        self._over = False
+        self._discarded = threading.Event()
+        self.closed = False
+        """Whether the record is complete on the disk, for good."""
         store.create(run_id, self.document())
+        self._held = store.hold(run_id)
         self._thread = threading.Thread(target=self._write, name="vcam-run-record", daemon=True)
 
     def start(self) -> None:
         self._thread.start()
 
-    def wait(self, timeout: float) -> bool:
-        """Whether the record is complete on the disk within ``timeout`` seconds."""
+    def wait(self, timeout: float) -> None:
+        """Wait for the record to be complete, ``timeout`` seconds at most."""
         self._thread.join(timeout)
-        return not self._thread.is_alive()
+
+    def discard(self) -> None:
+        """Write nothing more: the run is being deleted."""
+        self._discarded.set()
+        self._thread.join()
 
     def document(self) -> Document:
         run = self._run()
@@ -192,10 +217,19 @@ class RunRecorder:
         with self._lock:
             self._actions.append(action)
 
+    def add_samples(self, rows: list[Document]) -> None:
+        """Keep a sample of every stream; it never waits for the disk."""
+        with self._lock:
+            full = len(self._samples) >= MAX_WAITING
+            if not full:
+                self._samples.append(rows)
+        if full:
+            self._failed("the disk is too slow for the measures")
+
     def add_note(self, note: Document) -> bool:
         """Keep ``note``; False once the record is on the disk for good."""
         with self._lock:
-            if self._over:
+            if self.closed:
                 return False
             self._notes.append(note)
             return True
@@ -203,42 +237,58 @@ class RunRecorder:
     # -- the thread -----------------------------------------------------------
 
     def _write(self) -> None:
-        self._write_samples()
-        while not self._save(last=True):
-            time.sleep(SAVE_SECONDS)
+        try:
+            self._write_samples()
+            self._save()
+            # What was done by hand can take longer than the run, such as an engine stop.
+            deadline = time.monotonic() + SETTLE_SECONDS
+            while self._unsettled() and time.monotonic() < deadline and not self._pause():
+                pass
+            while not self._save(last=True) and not self._discarded.wait(SAVE_SECONDS):
+                pass
+        except Exception as exc:  # it is then served from memory, with the reason
+            logger.exception("run %s: the record failed", self._id)
+            self._failed(str(exc) or type(exc).__name__)
+        finally:
+            os.close(self._held)
+
+    def _pause(self) -> bool:
+        """Wait a moment; whether the run was deleted meanwhile."""
+        return self._discarded.wait(POLL_SECONDS)
+
+    def _unsettled(self) -> bool:
+        return any(action["status"] in UNSETTLED for action in self.document()["actions"])
 
     def _write_samples(self) -> None:
         """Add each new sample until the run is over."""
-        last, saved = self._latest()[0], time.monotonic()
+        saved = time.monotonic()
         stream: gzip.GzipFile | None = None
         try:
             stream = self._store.open_samples(self._id)
         except OSError as exc:
-            self._failed(exc)
-        while True:
+            self._failed(_reason(exc))
+        over = False
+        while not over and not self._pause():
             over = self._run()["finished_at"] is not None
-            number, rows = self._latest()
             due = time.monotonic() - saved >= SAVE_SECONDS
+            with self._lock:
+                taken, self._samples = self._samples, []
             try:
-                if stream is not None and number != last:
+                if stream is not None:
+                    rows = (row for sample in taken for row in sample)
                     lines = (json.dumps(row, separators=(",", ":")) + "\n" for row in rows)
                     stream.write("".join(lines).encode())
-                if stream is not None and due:
-                    stream.flush()
-                if stream is not None and over:
-                    stream.close()
+                    if due:
+                        stream.flush()
             except (OSError, ValueError) as exc:
-                self._failed(exc)
-                with contextlib.suppress(OSError):
-                    stream.close()  # type: ignore[union-attr]
+                self._failed(_reason(exc))
+                _close(stream)
                 stream = None
-            last = number
-            if over:
-                return
             if due:
                 self._save()
                 saved = time.monotonic()
-            time.sleep(POLL_SECONDS)
+        if (failure := _close(stream)) is not None:
+            self._failed(_reason(failure))
 
     def _save(self, *, last: bool = False) -> bool:
         while True:
@@ -246,21 +296,36 @@ class RunRecorder:
             try:
                 self._store.save(self._id, document)
             except OSError as exc:
-                if last and not self._store.exists(self._id):
-                    return True  # Its folder was removed by hand: there is nothing to complete.
-                self._failed(exc)
+                if not self._store.exists(self._id):
+                    self.closed = last  # Removed by hand: there is nothing to complete.
+                    return last
+                self._failed(_reason(exc))
                 return False
             with self._lock:
                 # A note can come while the last save is written: save it too.
                 if not last or len(document["notes"]) == len(self._notes):
-                    self._over = last
+                    self.closed = last
                     return True
 
-    def _failed(self, exc: Exception) -> None:
+    def _failed(self, reason: str) -> None:
         with self._lock:
-            known, self._error = self._error, getattr(exc, "strerror", None) or str(exc)
+            known, self._error = self._error, self._error or reason
         if known is None:
-            logger.error("cannot write the record of run %s: %s", self._id, self._error)
+            logger.error("the record of run %s is not complete: %s", self._id, reason)
+
+
+def _reason(exc: Exception) -> str:
+    return getattr(exc, "strerror", None) or str(exc) or type(exc).__name__
+
+
+def _close(stream: gzip.GzipFile | None) -> OSError | None:
+    """Close ``stream``; what failed as its end was written."""
+    try:
+        if stream is not None:
+            stream.close()
+    except OSError as exc:
+        return exc
+    return None
 
 
 __all__ = ["RunRecordError", "RunRecorder", "RunStore"]

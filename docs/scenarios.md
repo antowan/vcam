@@ -170,7 +170,7 @@ The engine writes down each run on its own disk as it goes, and keeps it until y
 - what was changed through the control API or the `vcam` commands during the run: the action, the camera, when, and
   how it went, not the values sent;
 - your notes;
-- the version of vcam, and the configuration as the run started, without its passwords.
+- the version of vcam, and the configuration the engine had as the run started, without its passwords.
 
 ```bash
 vcam scenario note "camera 3 shown offline" -c cameras.yaml
@@ -184,8 +184,8 @@ vcam scenario delete <run> -c cameras.yaml
 - The measures of 8 hours take about 5 MB for 5 streams with a reader each, and 70 MB for 50 streams with two each.
 - What is new goes to the disk every 5 s. An engine that is killed loses no more than that: its run is then shown as
   `interrupted`.
-- When the disk is full, the run goes on and its `record_error` says so: its measures stop there. A run whose record
-  cannot be created at all is refused (`record_failed`).
+- When the disk is full or too slow, the run goes on and its `record_error` says so: some of its measures are
+  missing. A run whose record cannot be created at all is refused (`record_failed`).
 - Records are in the `runs` folder beside that of the control token, readable by the user of the engine only. They
   belong to the configuration file: an engine started on it later has them too.
 
@@ -216,7 +216,7 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 | Request | What it does |
 | --- | --- |
 | `POST /api/v2/runs` | Runs the scenario in `{"text": "<the file>"}` and returns the run, `201`. `409 scenario_refused` has the `problems`, `409 run_active` the `id` of the run in progress |
-| `GET /api/v2/runs` | The runs that are kept, the latest first, without their `steps` and `firings` |
+| `GET /api/v2/runs` | The runs that are kept, the one in progress first, then the latest, without their `steps` and `firings` |
 | `GET /api/v2/runs/{id}` | One run |
 | `GET /api/v2/runs/{id}/record` | All that is kept of it but the measures: `run`, `actions`, `notes`, the scenario (`text`), `configuration`, `vcam_version` and `record_error` |
 | `GET /api/v2/runs/{id}/samples` | Its measures, a line of JSON each (`application/x-ndjson`), in the order they were taken, up to now for a run in progress. A line has the fields of a [`sample` event](camera-model.md#events) |

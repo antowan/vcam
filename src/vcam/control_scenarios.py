@@ -22,7 +22,7 @@ from .commands import (
     StepResult,
     StreamsCommand,
 )
-from .control import ControlError, Controller, Operation, runs_dir
+from .control import ControlError, Controller, Operation, redact, runs_dir
 from .control_v2 import validation_errors
 from .model_v2 import CameraV2, StackV2, StreamSpec
 from .netfaults import OutageMode
@@ -125,6 +125,7 @@ class ScenarioRuns:
         self._live: dict[str, tuple[ScenarioRun, RunRecorder]] = {}
         self._lock = threading.RLock()
         controller.on_operation = self._note_operation
+        controller.on_samples = self._note_samples
 
     def start(self, text: str) -> dict[str, Any]:
         """Check the scenario and run it; refuses one that could not run, or a second run."""
@@ -156,11 +157,13 @@ class ScenarioRuns:
             about = {
                 "vcam_version": __version__,
                 "text": text,
-                "configuration": self.controller.config_v2()["declared"],
+                # What the engine plays, which the file on the disk may not be.
+                "configuration": redact(
+                    self.controller.v2_views()[0].stack.model_dump(mode="json")
+                ),
             }
-            latest = self.controller.samples.latest
             try:
-                recorder = RunRecorder(self._store, run.id, run.to_dict, about, latest)
+                recorder = RunRecorder(self._store, run.id, run.to_dict, about)
             except RunRecordError as exc:
                 # Better now than after a night.
                 raise ControlError(507, "record_failed", str(exc)) from exc
@@ -171,7 +174,9 @@ class ScenarioRuns:
         return _shown(recorder.document())
 
     def latest(self) -> list[dict[str, Any]]:
-        """The runs that are kept, the latest first, without their steps and firings."""
+        """The runs that are kept, without their steps and firings: the active one, then
+        the latest first.
+        """
         with self._lock:
             ids = {*self._store.ids(), *self._live}
             documents = [document for run_id in ids if (document := self._document(run_id))]
@@ -180,7 +185,10 @@ class ScenarioRuns:
             {key: value for key, value in document["run"].items() if key not in hidden}
             for document in documents
         ]
-        return sorted(runs, key=lambda run: run["started_at"], reverse=True)
+        # The clock of the host may have been set back since the others.
+        return sorted(
+            runs, key=lambda run: (run["finished_at"] is None, run["started_at"]), reverse=True
+        )
 
     def get(self, run_id: str) -> dict[str, Any]:
         """A run, with what was done by hand and noted meanwhile."""
@@ -201,8 +209,8 @@ class ScenarioRuns:
 
     def stop(self, run_id: str) -> dict[str, Any]:
         """End a run; it answers once every stream is back, or after ``STOP_SECONDS``."""
-        self.record(run_id)
         with self._lock:
+            self._refuse_foreign(run_id)
             live = self._live.get(run_id)
         if live is not None:
             live[0].stop()
@@ -212,7 +220,7 @@ class ScenarioRuns:
     def add_note(self, run_id: str, text: str, at: float | None) -> dict[str, Any]:
         """Keep what the tester saw, ``at`` seconds into the run, or now."""
         with self._lock:
-            document = self.record(run_id)
+            document = self._refuse_foreign(run_id)
             if len(document["notes"]) >= MAX_NOTES:
                 raise ControlError(409, "too_many_notes", f"a run takes {MAX_NOTES} notes")
             run = document["run"]
@@ -221,7 +229,7 @@ class ScenarioRuns:
             note = {"at": run["elapsed"] if at is None else at, "text": text}
             live = self._live.get(run_id)
             if live is None or not live[1].add_note(note):
-                document = self.record(run_id) if live is None else self._stored(run_id)
+                document = self.record(run_id)  # complete now, if it was not above
                 try:
                     self._store.save(run_id, {**document, "notes": [*document["notes"], note]})
                 except OSError as exc:
@@ -230,11 +238,11 @@ class ScenarioRuns:
 
     def delete(self, run_id: str) -> None:
         with self._lock:
-            if self.record(run_id)["run"]["finished_at"] is None:
+            if self._refuse_foreign(run_id)["run"]["finished_at"] is None:
                 raise ControlError(409, "run_active", "stop the run before deleting it")
             live = self._live.get(run_id)
-            if live is not None and not live[1].wait(CLOSE_SECONDS):
-                raise ControlError(409, "record_busy", "the record of the run is being written")
+            if live is not None:
+                live[1].discard()
             try:
                 self._store.delete(run_id)
             except RunRecordError as exc:
@@ -251,17 +259,19 @@ class ScenarioRuns:
 
     def _document(self, run_id: str) -> dict[str, Any] | None:
         live = self._live.get(run_id)
-        if live is not None and not live[1].wait(0):
+        if live is not None and not live[1].closed:
             return live[1].document()
         return self._store.load(run_id)
 
-    def _stored(self, run_id: str) -> dict[str, Any]:
-        """The record on the disk of a run that is just over."""
-        self._live[run_id][1].wait(CLOSE_SECONDS)
-        return self.record(run_id)
+    def _refuse_foreign(self, run_id: str) -> dict[str, Any]:
+        """The record of a run, unless another engine is playing it."""
+        document = self.record(run_id)
+        if document["run"]["finished_at"] is None and run_id not in self._live:
+            raise ControlError(409, "run_elsewhere", "another engine is playing this run")
+        return document
 
     def _forget_closed(self) -> None:
-        self._live = {key: live for key, live in self._live.items() if not live[1].wait(0)}
+        self._live = {key: live for key, live in self._live.items() if not live[1].closed}
 
     def _note_operation(self, operation: Operation, asked: Any) -> None:
         """Record what a client changes during a run."""
@@ -270,6 +280,11 @@ class ScenarioRuns:
                 recorder.add_action(
                     functools.partial(_action_document, operation, asked, run.elapsed)
                 )
+
+    def _note_samples(self, rows: list[dict[str, Any]]) -> None:
+        for run, recorder in tuple(self._live.values()):
+            if run.active:
+                recorder.add_samples(rows)
 
     # -- what a step does -----------------------------------------------------
 
@@ -419,13 +434,15 @@ def _action_document(operation: Operation, asked: Any, at: float) -> dict[str, A
     request = asked.get("request", asked) if isinstance(asked, dict) else {}
     named = request if isinstance(request, dict) else {}
     done = operation.to_dict()
+    made = done["status"] == "succeeded" or done["config_persisted"]
     return {
         "at": at,
         "kind": operation.kind.removeprefix("v2."),
         "target": named.get("id") or named.get("name"),
         "status": done["status"],
         "error": done["error"]["message"] if done["error"] else None,
-        "revision": (done["result"] or {}).get("revision"),
+        # The engine knows it before it makes it.
+        "revision": (done["result"] or {}).get("revision") if made else None,
     }
 
 

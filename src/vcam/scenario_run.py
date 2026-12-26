@@ -137,7 +137,8 @@ class ScenarioRun:
     @property
     def elapsed(self) -> float:
         """Seconds of the run so far, 0 until its streams are ready."""
-        return round(self._now() if self._elapsed is None else self._elapsed, 3)
+        elapsed = self._elapsed  # once: the run may start meanwhile
+        return round(self._now() if elapsed is None else elapsed, 3)
 
     def to_dict(self) -> dict[str, Any]:
         with self._lock:

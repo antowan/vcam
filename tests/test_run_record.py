@@ -7,7 +7,7 @@ from __future__ import annotations
 import gzip
 import json
 import stat
-import time
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +19,9 @@ from test_scenario import engine  # noqa: F401
 from test_scenario_run import Commands, client, commands, finished, off, text, until  # noqa: F401
 from vcam import __version__, run_record
 from vcam.cli import app
-from vcam.control import Controller, runs_dir
+from vcam.control import ControlError, Controller, Operation, runs_dir
 from vcam.control_api import ControlServer
-from vcam.control_scenarios import ScenarioRuns
+from vcam.control_scenarios import ScenarioRuns, _action_document
 from vcam.run_record import RunRecorder, RunStore
 
 RUN = "0123456789abcdef0123456789abcdef"
@@ -56,15 +56,14 @@ def test_a_run_keeps_its_steps_measures_actions_and_notes(
     engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert "run-records" in client.get("/api/v2/status").json()["capabilities"]
-    taken = [(3, [{"camera": "gate", "stream": "main", "time": 1.5}])]
-    monkeypatch.setattr(engine.samples, "latest", lambda: taken[-1])
     run_id = start(client, off("gate", 0, **{"for": 1}))
     until(lambda: client.get(f"/api/v2/runs/{run_id}").json()["status"] == "running")
+    assert engine.on_samples is not None
     for number in (4, 5):
         row = {"camera": "gate", "stream": "main", "time": number / 2, "fps": None}
-        taken.append((number, [row, {**row, "stream": "sub"}]))
-        time.sleep(0.1)
+        engine.on_samples([row, {**row, "stream": "sub"}])
 
+    monkeypatch.setattr(engine, "on_samples", None)
     engine.tick(engine.supervisor)  # which now says that it runs
     assert client.post("/api/v2/cameras/gate/actions", json={"action": "stop"}).status_code == 202
     note = client.post(f"/api/v2/runs/{run_id}/notes", json={"text": "gate shown offline"})
@@ -230,7 +229,7 @@ def test_a_full_disk_does_not_stop_a_run(
 def test_a_note_that_comes_with_the_last_save_is_kept(tmp_path: Path) -> None:
     store = RunStore(tmp_path / "runs")
     run = {"id": RUN, "finished_at": 1.0}
-    recorder = RunRecorder(store, RUN, lambda: run, {}, lambda: (0, []))
+    recorder = RunRecorder(store, RUN, lambda: run, {})
     save, came = store.save, [False]
 
     def noted(run_id: str, document: dict[str, Any]) -> None:
@@ -240,7 +239,8 @@ def test_a_note_that_comes_with_the_last_save_is_kept(tmp_path: Path) -> None:
 
     store.save = noted  # type: ignore[method-assign]
     recorder.start()
-    assert recorder.wait(5)
+    recorder.wait(5)
+    assert recorder.closed
     document = store.load(RUN)
     assert document is not None and len(document["notes"]) == 1
     assert not recorder.add_note({"at": 2, "text": "too late"})
@@ -264,8 +264,6 @@ def test_the_commands_list_note_record_and_delete(
 ) -> None:
     monkeypatch.setenv("COLUMNS", "200")
     row = {"camera": "gate", "stream": "main", "time": 1.0}
-    number = iter(range(1, 10_000))
-    monkeypatch.setattr(engine.samples, "latest", lambda: (next(number), [row]))
 
     def run(*words: str) -> Any:
         config = str(tmp_path / "cameras.yaml")
@@ -277,7 +275,10 @@ def test_the_commands_list_note_record_and_delete(
     try:
         server.start()
         engine.publish_discovery(server.endpoint)
-        assert run("run", str(file)).exit_code == 0
+        assert run("run", str(file), "--detach").exit_code == 0
+        assert engine.on_samples is not None
+        engine.on_samples([row])
+        until(lambda: "completed" in run("status").output)
         assert "noted at 00:00:30" in run("note", "it came back", "--at", "30s").output
         assert run("note", "now").exit_code == 1, "the run is over"
         assert run("note", "x", "--at", "soon").exit_code == 1
@@ -296,3 +297,154 @@ def test_the_commands_list_note_record_and_delete(
         assert run("delete", run_id).exit_code == 1
     finally:
         server.stop()
+
+
+def test_the_engine_gives_each_sample_once(engine: Controller) -> None:
+    given: list[list[dict[str, Any]]] = []
+    engine.on_samples = given.append
+    engine.samples._taken_at = -1e9
+    engine.tick(engine.supervisor)
+    engine.tick(engine.supervisor)  # too soon for another one
+    assert len(given) == 1 and {row["camera"] for row in given[0]} >= {"gate", "lobby"}
+
+
+def test_the_configuration_kept_is_that_of_the_engine(
+    engine: Controller, commands: Commands, client: TestClient
+) -> None:
+    assert engine.config_path is not None
+    engine.config_path.write_text("cameras: [half an edit")
+    run_id = start(client, off("gate", 0, **{"for": 1}), duration=1)
+    finished(client, run_id)
+    cameras = complete(engine, run_id)["configuration"]["cameras"]
+    assert {camera["id"] for camera in cameras} >= {"gate", "lobby"}
+
+
+def recorder(
+    tmp_path: Path, over: list[bool], status: list[str] | None = None
+) -> tuple[RunStore, RunRecorder]:
+    """A record on its own, of a run that is over once ``over`` says so."""
+    store = RunStore(tmp_path / "runs")
+
+    def run() -> dict[str, Any]:
+        return {"id": RUN, "status": "running", "finished_at": 1.0 if over[0] else None}
+
+    found = RunRecorder(store, RUN, run, {})
+    if status is not None:
+        found.add_action(lambda: {"kind": "engine.stop", "status": status[0]})
+    found.start()
+    return store, found
+
+
+def test_the_record_waits_for_what_was_done_by_hand(tmp_path: Path) -> None:
+    status = ["running"]
+    store, record = recorder(tmp_path, [True], status)
+    until(lambda: (store.load(RUN) or {})["run"]["finished_at"] is not None)
+    record.wait(0.2)
+    assert not record.closed
+    status[0] = "failed"
+    record.wait(5)
+    kept = store.load(RUN)
+    assert record.closed and kept is not None
+    assert kept["actions"] == [{"kind": "engine.stop", "status": "failed"}]
+
+
+def test_a_slow_disk_loses_no_sample(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_record, "MAX_WAITING", 5)
+    over, slow = [False], threading.Event()
+    save = RunStore.save
+
+    def waits(self: RunStore, run_id: str, document: dict[str, Any]) -> None:
+        saving.set()
+        slow.wait(5)
+        save(self, run_id, document)
+
+    saving = threading.Event()
+    store, record = recorder(tmp_path, over)
+    monkeypatch.setattr(RunStore, "save", waits)
+    assert saving.wait(5)
+    for number in range(5):
+        record.add_samples([{"time": number}])
+    assert record.document()["record_error"] is None
+    record.add_samples([{"time": 5}])
+    assert record.document()["record_error"] == "the disk is too slow for the measures"
+    slow.set()
+    over[0] = True
+    record.wait(5)
+    assert [json.loads(line)["time"] for line in store.samples(RUN)] == [0, 1, 2, 3, 4]
+
+
+def test_a_run_that_filled_the_disk_can_be_deleted(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = start(client, off("gate", 0, **{"for": 1}), duration=1)
+
+    def full(*a: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(RunStore, "save", full)
+    finished(client, run_id)
+    until(lambda: client.get(f"/api/v2/runs/{run_id}").json()["record_error"] is not None)
+    assert client.delete(f"/api/v2/runs/{run_id}").status_code == 200
+    assert not (runs_dir(engine) / run_id).exists()
+
+
+def test_a_record_that_breaks_is_not_taken_for_an_interrupted_run(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*a: object) -> None:
+        raise AttributeError("a bug")
+
+    monkeypatch.setattr(RunRecorder, "_write_samples", broken)
+    run_id = start(client, off("gate", 0, **{"for": 1}))
+    until(lambda: not any(t.name == "vcam-run-record" for t in threading.enumerate()))
+    seen = client.get(f"/api/v2/runs/{run_id}").json()
+    assert (seen["finished_at"], seen["record_error"]) == (None, "a bug")
+    assert client.post(f"/api/v2/runs/{run_id}/stop").json()["status"] == "stopped"
+
+
+def test_a_run_of_another_engine_is_left_to_it(
+    engine: Controller, commands: Commands, client: TestClient
+) -> None:
+    run_id = start(client, off("gate", 0, **{"for": 1}))
+    until(lambda: client.get(f"/api/v2/runs/{run_id}").json()["status"] == "running")
+    played = engine.on_samples, engine.on_operation
+    other = ScenarioRuns(engine)  # as an engine of the same inline stack
+    engine.on_samples, engine.on_operation = played
+    assert other.get(run_id)["finished_at"] is None
+    for change in (
+        lambda: other.stop(run_id),
+        lambda: other.delete(run_id),
+        lambda: other.add_note(run_id, "x", 1),
+    ):
+        with pytest.raises(ControlError) as refused:
+            change()
+        assert refused.value.code == "run_elsewhere"
+    client.post(f"/api/v2/runs/{run_id}/stop")
+    complete(engine, run_id)
+    until(lambda: other.get(run_id)["status"] == "stopped")
+    other.delete(run_id)
+
+
+def test_the_active_run_comes_first_whatever_the_clock_says(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    finished(client, start(client, off("gate", 0, **{"for": 1}), duration=1))
+    monkeypatch.setattr("vcam.scenario_run.time.time", lambda: 1000.0)
+    run_id = start(client, off("gate", 0, **{"for": 1}))
+    assert client.get("/api/v2/runs").json()["runs"][0]["id"] == run_id
+    client.post(f"/api/v2/runs/{run_id}/stop")
+
+
+def test_a_change_that_failed_made_no_revision() -> None:
+    operation = Operation(id="1", kind="v2.camera.patch", instance_id="i")
+    operation.result = {"revision": "abc"}
+    asked = {"request": {"id": "gate", "body": {}}, "allow_disruption": False}
+    for status, persisted, revision in (
+        ("failed", False, None),
+        ("failed", True, "abc"),
+        ("succeeded", False, "abc"),
+    ):
+        operation.status, operation.config_persisted = status, persisted
+        document = _action_document(operation, asked, 1.5)
+        assert (document["kind"], document["target"]) == ("camera.patch", "gate")
+        assert document["revision"] == revision
