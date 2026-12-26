@@ -22,7 +22,7 @@ from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack, ServerSpec
 from vcam.netfaults import NetworkFaults, OutageMode
 from vcam.reconcile import plan_changes
-from vcam.supervisor import LinkCommand, ManagedProcess, Supervisor
+from vcam.supervisor import LinkCommand, ManagedProcess, StepResult, Supervisor
 
 
 def stack(*cameras: dict[str, Any], **extra: Any) -> StackV2:
@@ -503,13 +503,22 @@ def test_the_supervisor_serves_copies_and_changes_them_in_place(
             name = changed.network_copies[0].name
 
             def link(fault: LinkFault | None, name: str = name) -> list[str]:
-                return runtime._execute(LinkCommand({name: fault}))["errors"]
+                result = runtime._execute(LinkCommand({name: fault}))
+                assert isinstance(result, StepResult)
+                return result.errors
 
-            link(LinkFault(down=OutageMode.STALL))
+            monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 20)
+            assert link(LinkFault(down=OutageMode.STALL)) == []
             assert report()["connections"][0]["outage"] == "stalled", "applied when it returns"
             runtime._sync_copies(changed)
             assert report()["connections"][0]["outage"] == "stalled", "a reload keeps it"
-            link(None)
+            # A write that fails is made again by the next try.
+            with monkeypatch.context() as patch:
+                full = OSError("no space left on device")
+                patch.setattr(host, "write", lambda: (_ for _ in ()).throw(full))
+                with pytest.raises(OSError, match="no space left"):
+                    link(None)
+            assert link(None) == []
             assert report()["connections"][0]["outage"] == "up"
             assert host.copies[name].route["network"] == {"loss": 100.0}, "its own faults are back"
             other = "lobby/other@network"

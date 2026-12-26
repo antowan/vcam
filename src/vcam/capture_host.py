@@ -168,8 +168,12 @@ class CaptureHost:
         """Serve ``copies`` instead of the current ones, in one rewrite; True if any changed."""
         if copies == self.copies:
             return False
-        self.copies = dict(copies)
-        self.write()
+        before, self.copies = self.copies, dict(copies)
+        try:
+            self.write()
+        except OSError:
+            self.copies = before  # Not served: the next call must write again.
+            raise
         if self.copies:
             self._start()
         return True
@@ -252,6 +256,18 @@ class CaptureHost:
             report["upstream"] = status["relay"].get("upstream")
             report["upstream_error"] = status["relay"].get("error")
         return report
+
+    def unapplied_copies(self, names: set[str]) -> set[str]:
+        """The copies of ``names`` that the server does not serve as asked, now."""
+        late = set()
+        for name in names & self.copies.keys():
+            program = self.copies[name].program or name
+            # A copy whose capture is stopped has nothing to serve.
+            if self.spec(program) is None:
+                continue
+            if (self.status(program) or {}).get("status") != "running":
+                late.add(name)
+        return late
 
     def wait_applied(self, names: set[str], timeout: float, stop: threading.Event) -> None:
         """Wait until the server serves (or failed to serve) every program in ``names``.

@@ -49,6 +49,7 @@ class Firing:
     started_at: float | None = None
     ended_at: float | None = None
     error: str | None = None
+    end_error: str | None = None
     undo: Callable[[], str | None] | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -59,6 +60,7 @@ class Firing:
             "started_at": self.started_at,
             "ended_at": self.ended_at,
             "error": self.error,
+            "end_error": self.end_error,
         }
 
 
@@ -80,6 +82,7 @@ class ScenarioRun:
         """``running``, then ``completed``, ``stopped`` or ``interrupted`` (the engine stopped)."""
         self.started_at = time.time()
         self.finished_at: float | None = None
+        self._elapsed: float | None = None
         self.firings = sorted(
             (
                 Firing(index, start, end)
@@ -121,12 +124,7 @@ class ScenarioRun:
                 "duration": self.scenario.duration,
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
-                "elapsed": round(
-                    self._now()
-                    if self.finished_at is None
-                    else max(0.0, self.finished_at - self.started_at),
-                    3,
-                ),
+                "elapsed": round(self._now() if self._elapsed is None else self._elapsed, 3),
                 "steps": [step.to_dict() for step in self.checked.steps],
                 "firings": [firing.to_dict() for firing in self.firings],
             }
@@ -137,15 +135,18 @@ class ScenarioRun:
         return time.monotonic() - self._origin
 
     def _play(self) -> None:
+        status = "interrupted"
         try:
             status = self._steps()
         except Exception:  # the streams must come back whatever went wrong
             logger.exception("scenario %s: the run failed", self.scenario.scenario)
-            status = "interrupted"
-        for firing in self.firings:
-            self._end(firing)
-        with self._lock:
-            self.status, self.finished_at = status, time.time()
+        try:
+            for firing in self.firings:
+                self._end(firing)
+        finally:
+            with self._lock:
+                self._elapsed = self._now()
+                self.status, self.finished_at = status, time.time()
         logger.info("scenario %s: %s", self.scenario.scenario, status)
         self._notify({"id": self.id, "scenario": self.scenario.scenario, "status": status})
 
@@ -181,15 +182,17 @@ class ScenarioRun:
 
     def _start(self, firing: Firing) -> None:
         planned = self.checked.steps[firing.step]
-        started = round(self._now(), 3)
+        sent = self._now()
         begun = self._begin(self.scenario.steps[firing.step], planned)
         with self._lock:
-            if begun.at is not None:
-                started = round(begun.at - self._origin, 3)
-            firing.started_at, firing.undo, firing.error = started, begun.undo, begun.error
-            if begun.undo is None:
-                firing.ended_at = round(self._now(), 3)
-        self._tell(firing, "started")
+            firing.undo, firing.error = begun.undo, begun.error
+            fired = begun.at is not None or begun.undo is not None
+            if fired:
+                at = sent if begun.at is None else begun.at - self._origin
+                firing.started_at = round(at, 3)
+                if begun.undo is None:
+                    firing.ended_at = round(self._now(), 3)
+        self._tell(firing, "started" if fired else "failed")
 
     def _end(self, firing: Firing) -> None:
         if firing.undo is None:
@@ -198,26 +201,31 @@ class ScenarioRun:
         for attempt in range(UNDO_TRIES):
             if attempt:
                 time.sleep(LOOK_SECONDS)
-            error = firing.undo()
+            try:
+                error = firing.undo()
+            except Exception as exc:  # the other streams must come back too
+                logger.exception("scenario %s: cannot undo a step", self.scenario.scenario)
+                error = str(exc) or type(exc).__name__
             if not self._serving():
                 error = None  # Nothing is served, and the next start serves every stream.
             if error is None:
                 break
         with self._lock:
             firing.undo, firing.ended_at = None, round(self._now(), 3)
-            firing.error = "; ".join(filter(None, (firing.error, error))) or None
+            firing.end_error = error
         self._tell(firing, "ended")
 
     def _tell(self, firing: Firing, phase: str) -> None:
         step = self.checked.steps[firing.step]
-        log = logger.warning if firing.error else logger.info
+        error = firing.end_error if phase == "ended" else firing.error
+        log = logger.warning if error else logger.info
         log(
             "scenario %s: step %d (%s) %s%s",
             self.scenario.scenario,
             firing.step + 1,
             step.action.value,
             phase,
-            f": {firing.error}" if firing.error else "",
+            f": {error}" if error else "",
         )
         self._notify(
             {

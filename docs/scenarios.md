@@ -101,14 +101,17 @@ command prints each step as it starts and ends, and exits with 1 when the run di
   the run and returns at once.
 - One scenario runs at a time on an engine.
 - `vcam scenario status` shows the latest run, and `vcam scenario stop` ends it. Both take the ID of a run.
+  `stop` exits with 1 when the engine is too busy to have brought every stream back within 20 s; it still does.
 - At the end of a run, on a stop, and when the engine stops, every stream a step acted on comes back: it starts again,
   and its faulted copy gets the faults of its configuration back. The configuration never changes.
 - A step that fails on one stream still acts on the others, and the run goes on. The run says what failed.
-- A run follows the cameras it was checked against. When a camera is changed, stopped or started by hand during a run,
-  the steps still act on it, and the end of a `disconnect` starts it.
+- A camera can be changed, stopped or started by hand during a run: the steps still act on it, and the end of a
+  `disconnect` starts it. Changing the path or the port of a stream while a step holds it brings it back at once. A step
+  whose camera was removed or disabled fails, and the run says so.
 
 A step starts when it is due, or a little later: the engine carries out one change at a time. A faulted copy takes up to
-half a second to follow. The run gives the time at which the engine began each step, and the time at which it had undone it.
+half a second to follow. The run gives the time at which the engine began each step, and the time at which it had undone
+it.
 
 A run ends as:
 
@@ -155,15 +158,18 @@ run. `path` counts steps from 0; messages and the command count them from 1. A t
   "started_at": 1790000000.0, "finished_at": null, "elapsed": 312.5,
   "steps": [{"action": "disconnect", "targets": ["gate/main"], "firings": [{"at": 300.0, "until": 330.0}]}],
   "firings": [
-    {"step": 0, "at": 300.0, "until": 330.0, "started_at": 300.004, "ended_at": null, "error": null}
+    {"step": 0, "at": 300.0, "until": 330.0, "started_at": 300.004, "ended_at": null,
+     "error": null, "end_error": null}
   ]
 }
 ```
 
 `firings` has every firing of every step, by time: `at` and `until` as planned, `started_at` and `ended_at` as they
-happened, all in seconds from the start of the run. Both stay `null` for a step that never fired. The run's own
-`started_at` and `finished_at` are clock times.
+happened, all in seconds from the start of the run. Both stay `null` for a step that never fired. `error` is what failed
+as the step fired, `end_error` what failed as its streams came back; either can concern some of its streams only. The
+run's own `started_at` and `finished_at` are clock times.
 
-The v2 event stream sends a `run` event when a step starts or ends (`phase`), and when the run ends (`status`).
+The v2 event stream sends a `run` event with the fields of a firing, its `action` and its `targets`, when a step
+`started`, `ended` or `failed` to fire (`phase`), and one without `phase` when the run ends.
 
 In Python: `ControlClientV2.check_scenario(text)`, `start_run(text)`, `runs()`, `run(id)` and `stop_run(id)`.

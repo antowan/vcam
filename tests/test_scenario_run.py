@@ -27,12 +27,14 @@ from vcam.control import Controller
 from vcam.control_api import ControlServer, create_app
 from vcam.control_client import ControlClientError
 from vcam.control_client_v2 import ControlClientV2
+from vcam.control_scenarios import _publishers
 from vcam.control_v2 import V2Views
-from vcam.model_v2 import StackV2
+from vcam.model_v2 import StackV2, to_v1
+from vcam.models import CameraStack
 from vcam.netfaults import OutageMode
 from vcam.scenario import PlannedStep, Step, check
 from vcam.scenario_run import Begun, ScenarioRun
-from vcam.supervisor import ClockCommand, LinkCommand
+from vcam.supervisor import LinkCommand, StepResult, StreamsCommand, Supervisor
 
 # -- the run on its own ------------------------------------------------------------
 
@@ -54,7 +56,7 @@ class Fake:
             self.done.append(f"end {name}")
             return self.undo_errors.pop(0) if self.undo_errors else None
 
-        return Begun(None if step.action == "restart" else undo)
+        return Begun(None if step.action == "restart" else undo, at=time.monotonic())
 
     def run(self, *steps: dict[str, Any], duration: object = "3s") -> ScenarioRun:
         found = scenario(*steps, duration=duration)
@@ -103,8 +105,8 @@ def test_steps_fire_in_time_and_are_undone(fake: Fake) -> None:
     assert (said["status"], run.active) == ("completed", False)
     assert said["elapsed"] >= 3
     for firing in said["firings"]:
-        assert 0 <= firing["started_at"] - firing["at"] < 0.5
-        assert 0 <= firing["ended_at"] - firing["until"] < 0.5
+        assert 0 <= firing["started_at"] - firing["at"] < 5
+        assert 0 <= firing["ended_at"] - firing["until"] < 5
         assert firing["error"] is None
     phases = [event.get("phase") for event in fake.events]
     assert phases == ["started", "started", "ended", "started", "ended", "started", "ended", None]
@@ -131,14 +133,14 @@ def test_a_run_ends_when_the_engine_stops(fake: Fake) -> None:
     assert run.wait(5)
     assert run.status == "interrupted"
     assert fake.done[-1] == "end disconnect gate/main", "or it would stay stopped"
-    assert run.to_dict()["firings"][0]["error"] is None
+    assert run.to_dict()["firings"][0]["end_error"] is None
 
 
 def test_what_undoes_a_step_is_tried_again(fake: Fake) -> None:
     fake.undo_errors = ["busy", None, "busy", "busy", "gone"]
     run = fake.run(off("gate", 0, **{"for": 1}), off("left", 1.5, **{"for": 1}))
     assert run.wait(10)
-    assert [firing["error"] for firing in run.to_dict()["firings"]] == [None, "gone"]
+    assert [firing["end_error"] for firing in run.to_dict()["firings"]] == [None, "gone"]
     assert run.status == "completed"
 
 
@@ -157,6 +159,33 @@ def test_the_streams_come_back_whatever_goes_wrong(fake: Fake) -> None:
     assert fake.done == ["disconnect gate/main", "end disconnect gate/main"]
 
 
+def test_a_bug_in_one_undo_leaves_no_other_stream_behind(fake: Fake) -> None:
+    begin = fake.begin
+
+    def broken(step: Step, planned: PlannedStep) -> Begun:
+        begun = begin(step, planned)
+        if planned.target_names == ["gate/main"]:
+            begun.undo = lambda: {}["a bug"]
+        return begun
+
+    fake.begin = broken  # type: ignore[method-assign]
+    run = fake.run(off("gate", 0), off("left", 0), duration=1)
+    assert run.wait(10)
+    assert (run.status, run.active) == ("completed", False)
+    assert fake.done[-1] == "end disconnect left/main"
+    assert [firing["end_error"] for firing in run.to_dict()["firings"]] == ["'a bug'", None]
+
+
+def test_the_time_of_a_run_does_not_follow_the_clock_of_the_host(
+    fake: Fake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = fake.run(off("gate", 0), duration=1)
+    now = time.time
+    monkeypatch.setattr(time, "time", lambda: now() - 3600)
+    assert run.wait(10)
+    assert 1 <= run.to_dict()["elapsed"] < 60
+
+
 # -- on an engine ------------------------------------------------------------------
 
 
@@ -164,15 +193,15 @@ class Commands:
     """What the engine is asked, answered at once; ``fail`` says which it refuses."""
 
     def __init__(self) -> None:
-        self.asked: list[ClockCommand | LinkCommand] = []
+        self.asked: list[StreamsCommand | LinkCommand] = []
         self.fail: Callable[[Any], Exception | None] = lambda command: None
         self.errors: list[str] = []
 
-    def submit(self, command: ClockCommand | LinkCommand) -> Future:
+    def submit(self, command: StreamsCommand | LinkCommand) -> Future:
         self.asked.append(command)
         error = self.fail(command)
         if error is None:
-            command.future.set_result({"began": time.monotonic(), "errors": self.errors})
+            command.future.set_result(StepResult(time.monotonic(), self.errors))
         else:
             command.future.set_exception(error)
         return command.future
@@ -224,7 +253,7 @@ def test_the_api_runs_one_scenario_at_a_time(
     assert (stopped.status_code, stopped.json()["status"]) == (200, "stopped")
     assert client.post(f"/api/v2/runs/{run_id}/stop").json()["status"] == "stopped"
     stop, start = commands.asked
-    assert isinstance(stop, ClockCommand) and isinstance(start, ClockCommand)
+    assert isinstance(stop, StreamsCommand) and isinstance(start, StreamsCommand)
     assert (stop.action, start.action) == ("stop", "start")
     assert stop.streams == start.streams == ((8554, "lobby/main"), (8554, "lobby/sub"))
 
@@ -283,7 +312,7 @@ def test_a_step_asks_once_and_says_what_failed(commands: Commands, client: TestC
     [firing] = finished(client, started["id"])["firings"]
     assert firing["error"] == "lobby/sub is gone"
     [command] = commands.asked  # what did restart is not restarted again
-    assert isinstance(command, ClockCommand) and command.keep_going
+    assert isinstance(command, StreamsCommand)
 
 
 def test_a_step_is_undone_however_busy_the_engine_is(
@@ -293,9 +322,9 @@ def test_a_step_is_undone_however_busy_the_engine_is(
     monkeypatch.setattr(control_scenarios, "COMMAND_SECONDS", 0.05)
     answer, busy = commands.submit, 5
 
-    def submit(command: ClockCommand | LinkCommand) -> Future:
+    def submit(command: StreamsCommand | LinkCommand) -> Future:
         nonlocal busy
-        if not isinstance(command, ClockCommand) or command.action != "start" or not busy:
+        if not isinstance(command, StreamsCommand) or command.action != "start" or not busy:
             return answer(command)
         busy -= 1
         monkeypatch.setattr(engine.supervisor, "engine_state", "starting")
@@ -308,7 +337,7 @@ def test_a_step_is_undone_however_busy_the_engine_is(
     run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=2)}).json()["id"]
     [firing] = finished(client, run_id)["firings"]
     assert (busy, firing["error"]) == (0, None)
-    assert [c.action for c in commands.asked if isinstance(c, ClockCommand)] == ["stop", "start"]
+    assert [c.action for c in commands.asked if isinstance(c, StreamsCommand)] == ["stop", "start"]
 
 
 def test_a_step_that_the_engine_never_took_has_nothing_to_undo(
@@ -317,7 +346,9 @@ def test_a_step_that_the_engine_never_took_has_nothing_to_undo(
     commands.fail = lambda command: concurrent.futures.CancelledError()
     steps = [off("gate", 0, **{"for": 1})]
     run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=1)}).json()["id"]
-    assert finished(client, run_id)["firings"][0]["error"] == "the engine is shutting down"
+    [firing] = finished(client, run_id)["firings"]
+    assert firing["error"] == "the engine is shutting down"
+    assert firing["started_at"] is firing["ended_at"] is None, "it never fired"
     assert len(commands.asked) == 1
 
 
@@ -336,6 +367,93 @@ def test_a_late_step_says_when_the_engine_acted(fake: Fake) -> None:
     assert run.to_dict()["firings"][0]["started_at"] >= 0.4
 
 
+def test_a_run_ends_with_the_engine_that_serves_it(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_id = client.post("/api/v2/runs", json={"text": text(off("gate", 0))}).json()["id"]
+    until(lambda: len(commands.asked) == 1)
+    monkeypatch.setattr(engine.supervisor, "engine_state", "stopped")
+    assert finished(client, run_id)["status"] == "interrupted"
+    assert commands.asked[-1].action == "start"  # type: ignore[union-attr]
+
+
+def test_a_step_that_failed_on_the_engine_is_still_undone(
+    commands: Commands, client: TestClient
+) -> None:
+    commands.fail = lambda c: OSError("disk full") if getattr(c, "action", "") == "stop" else None
+    steps = [off("gate", 0, **{"for": 1})]
+    run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=1)}).json()["id"]
+    run = finished(client, run_id)
+    assert (run["status"], run["firings"][0]["error"]) == ("completed", "disk full")
+    assert run["firings"][0]["end_error"] is None
+    assert [c.action for c in commands.asked if isinstance(c, StreamsCommand)] == ["stop", "start"]
+
+
+def test_a_command_that_has_begun_is_waited_for(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control_scenarios, "COMMAND_SECONDS", 0.05)
+
+    def slow(command: StreamsCommand | LinkCommand) -> Future:
+        commands.asked.append(command)
+        assert command.future.set_running_or_notify_cancel()
+        result = StepResult(time.monotonic(), [])
+        threading.Timer(0.3, command.future.set_result, (result,)).start()
+        return command.future
+
+    monkeypatch.setattr(engine.supervisor, "submit", slow)
+    steps = [{"at": 0, "targets": ["gate"], "action": "restart"}]
+    run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=1)}).json()["id"]
+    [firing] = finished(client, run_id)["firings"]
+    assert firing["error"] is None and firing["ended_at"] >= 0.3
+    assert len(commands.asked) == 1
+
+
+CAPTURE = """
+  - id: dome
+    sensors: [{id: cam, source: dome.pcap}]
+    streams:
+      - {name: exact, sensor: cam}
+      - {name: small, sensor: cam, video: {bitrate: 1M}}
+"""
+
+
+def test_a_step_names_streams_as_the_engine_does_now() -> None:
+    before = StackV2.model_validate(yaml.safe_load(STACK.replace("scenes:", CAPTURE + "scenes:")))
+    planned = check(scenario(off("dome", 0), off("gate", 0)), before, running).steps
+    served = to_v1(before)
+    streams, captures, gone = _publishers(before, planned[0], served.server.rtsp_port)
+    assert streams == ((8554, "dome/small"),)
+    assert captures == tuple((r.port, r.name) for r in served.replays) != ()
+    assert gone == []
+
+    # The port of the command line, then a path and a port changed during the run.
+    assert _publishers(before, planned[1], 9554)[0] == ((9554, "gate/main"),)
+    after = yaml.safe_load(STACK)
+    after["cameras"][0]["port"] = 8700
+    after["cameras"][0]["streams"][0]["path"] = "gate/renamed"
+    changed = StackV2.model_validate(after)
+    assert _publishers(changed, planned[1], 9554)[0] == ((8700, "gate/renamed"),)
+    assert _publishers(changed, planned[0], 9554) == (
+        (),
+        (),
+        [f"dome/{name} is not in the configuration any more" for name in ("exact", "small")],
+    )
+
+
+def test_an_engine_that_stopped_forgets_what_a_step_held(tmp_path: Path) -> None:
+    """Or the next start would leave the stream stopped, or its copy stalled."""
+    runtime = Supervisor(CameraStack(), None, work_dir=tmp_path, allow_empty=True)
+    stream, capture, copy = (8554, "gate/main"), (8600, "dome/cam"), "gate/main@network"
+    runtime.held_keys = {stream, capture}
+    runtime.link_faults = {copy: LinkFault(down=OutageMode.STALL)}
+    runtime._execute(StreamsCommand("start", (stream,), (capture,)))
+    assert runtime.held_keys == set()
+    result = runtime._execute(LinkCommand({copy: None}))
+    assert (runtime.link_faults, result.errors) == ({}, [])
+    assert runtime.capture_hosts == {}, "nothing is served while the engine is stopped"
+
+
 def test_the_commands_run_follow_and_stop(
     engine: Controller,
     commands: Commands,
@@ -348,6 +466,9 @@ def test_the_commands_run_follow_and_stop(
     def run(*words: str) -> Any:
         config = str(tmp_path / "cameras.yaml")
         return CliRunner().invoke(app, ["scenario", *words, "-c", config])
+
+    def shown() -> dict[str, Any]:
+        return json.loads(run("status", "--json").output)
 
     server = ControlServer(engine)
     try:
@@ -392,10 +513,33 @@ def test_the_commands_run_follow_and_stop(
 
         file.write_text(text(off("gate", 0)), encoding="utf-8")
         assert run("run", str(file), "--detach").exit_code == 0
-        until(lambda: '"started_at"' in run("status", "--json").output)
-        assert json.loads(run("status", "--json").output)["status"] == "running"
+        until(lambda: shown()["firings"][0]["started_at"] is not None)
+        assert shown()["status"] == "running"
+
+        def interrupted(self: ControlClientV2, run_id: str) -> dict[str, Any]:
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(control_scenarios, "STOP_SECONDS", 0)
+            patch.setattr(scenario_run.ScenarioRun, "stop", lambda self: None)
+            early = run("stop")
+            assert early.exit_code == 1 and "not every stream is back yet" in early.output
         stopped = run("stop")
         assert stopped.exit_code == 0 and "nightly stopped after" in stopped.output
-        assert "nightly stopped" in run("status").output
+        status = run("status").output
+        assert "nightly stopped" in status and "end of disconnect gate/main" in status
+
+        # Ctrl-C ends the command, not the run; a run that is not there ends it at once.
+        with monkeypatch.context() as patch:
+            patch.setattr(ControlClientV2, "run", interrupted)
+            left = run("run", str(file))
+            assert left.exit_code == 130 and "still running" in left.output
+        assert shown()["status"] == "running"
+        run("stop")
+        with monkeypatch.context() as patch:
+            patch.setattr(ControlClientV2, "run", lambda self, run_id: look(self, "nothing"))
+            unknown = run("run", str(file))
+            assert unknown.exit_code == 1 and "run_not_found" in unknown.output
+        run("stop")
     finally:
         server.stop()

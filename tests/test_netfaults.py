@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import threading
+import time
 
 import pytest
 from pydantic import ValidationError
@@ -273,3 +275,33 @@ def test_new_faults_start_their_own_pattern_and_the_same_ones_do_not() -> None:
 
     assert lost(0) == lost(57) != []
     assert lost(0, again=True) == lost(0), "a reload that changes nothing leaves the pattern"
+
+
+def test_faults_can_change_while_another_thread_sends() -> None:
+    stage: FaultStage[int] = FaultStage.build(NetworkFaults(delay_ms=9, jitter_ms=5))
+    stop, failures = threading.Event(), []
+
+    def send() -> None:
+        now = 0.0
+        while not stop.is_set():
+            now += 0.001
+            try:
+                stage.push(1, 100, now)
+                stage.push(1, 100, now, faulted=False)
+                stage.pop_due(now)
+            except Exception as exc:
+                failures.append(exc)
+                return
+
+    sender = threading.Thread(target=send)
+    sender.start()
+    faults = [NetworkFaults(delay_ms=9, jitter_ms=jitter) for jitter in (5, 6)]
+    try:
+        for number in range(20_000):
+            stage.update(faults[number % 2])
+            if number % 20 == 0:
+                time.sleep(0)  # let the other thread in
+    finally:
+        stop.set()
+        sender.join()
+    assert failures == []

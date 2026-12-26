@@ -1791,6 +1791,9 @@ status (see [Compatibility](#compatibility)).
 | 422 | `input_is_file` | A probe of an `input://` source that names a file input; as a `validation_failed` code, a sensor or stream that does |
 | 422 / 502 | `preview_unsupported` / `preview_failed` | A thumbnail or a preview this engine or this source cannot give; the source could not be read or did not answer in time ([Thumbnails and previews](#thumbnails-and-previews)) |
 | 422 / 502 | `onvif_unauthorized`, `onvif_unsupported` / `onvif_unreachable` | An ONVIF lookup failed ([ONVIF discovery](#onvif-discovery)) |
+| 404 | `run_not_found` | Unknown run, or one no longer kept ([Scenarios](scenarios.md)) |
+| 409 | `scenario_refused` | A scenario that could not run on the engine as it is (`details.problems`) |
+| 409 | `run_active` | Another scenario is running (`details.id`) |
 | 409 | `disruption_required` | Disruptive configuration change without `allow_disruption=true` |
 | 409 | `disruption_not_acknowledged` | Disruptive `/config/apply` or engine action without `allow_disruption: true` in the body |
 | 409 | `path_in_use`, `listener_unavailable`, `id_in_use` | Address or ID conflict |
@@ -1839,6 +1842,7 @@ Messages never contain credentials.
 | `ingest` | `{id, ready}`: a simulator feed started or stopped publishing (capability `ingest-feeds`) |
 | `sample` | `{time, camera, stream, status, …, connections}`: the [samples](#samples-over-time) of one stream, each second, only with `?samples=true` (capability `metric-samples`) |
 | `input` | `{id, change}`: a saved input was `added`, `changed` or `removed` (capabilities `network-inputs` and `file-inputs`) |
+| `run` | `{id, scenario, status}` when a run ends; with `phase`, `action`, `targets` and the firing when a step starts, ends or fails (capability `scenario-runs`, [Scenarios](scenarios.md)) |
 | `resync` | Refetch snapshots, then resubscribe |
 
 ### Capabilities

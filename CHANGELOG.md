@@ -62,6 +62,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **New network faults start their own pattern**: when the faults of a stream
+  with a `seed` are edited, the readers already connected now get the pattern of
+  the new values from its start, instead of going on with the old one.
 - **The engine's own reads are no longer counted as readers** of a capture
   camera's exact stream: a thumbnail or a preview does not show in `readers` or
   `connections`, and what it gets late is not in `late_packets`.

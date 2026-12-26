@@ -242,8 +242,6 @@ class ClockCommand:
     streams: tuple[CameraKey, ...] = ()
     captures: tuple[CameraKey, ...] = ()
     """Capture programs, by port and name, that the action also reaches."""
-    keep_going: bool = False
-    """Act on every stream and capture even when one fails; the result has the ``errors``."""
     future: Future = field(default_factory=Future)
 
 
@@ -263,12 +261,31 @@ class ApplyCommand:
     future: Future = field(default_factory=Future)
 
 
+@dataclass(frozen=True)
+class StepResult:
+    """What a step of a scenario did: it acts on all it can, whatever fails."""
+
+    began: float
+    """When the engine began to act, on the monotonic clock."""
+    errors: list[str]
+
+
+@dataclass
+class StreamsCommand:
+    """One action on each of some streams and capture programs; a :class:`StepResult`."""
+
+    action: str  # "start" | "stop" | "restart"
+    streams: tuple[CameraKey, ...] = ()
+    captures: tuple[CameraKey, ...] = ()
+    future: Future = field(default_factory=Future)
+
+
 @dataclass
 class LinkCommand:
     """Fault the links of some copies for a while; None gives a copy its own faults back.
 
     Nothing restarts, and the configuration does not change: readers stay
-    connected, unless their link is reset.
+    connected, unless their link is reset. Its result is a :class:`StepResult`.
     """
 
     links: dict[str, LinkFault | None]
@@ -276,7 +293,9 @@ class LinkCommand:
     future: Future = field(default_factory=Future)
 
 
-ControlCommand = EngineCommand | CameraCommand | ClockCommand | ApplyCommand | LinkCommand
+ControlCommand = (
+    EngineCommand | CameraCommand | ClockCommand | ApplyCommand | StreamsCommand | LinkCommand
+)
 
 
 class ApplyError(SupervisorError):
@@ -1005,14 +1024,12 @@ class Supervisor:
                 return
             command.future.cancel()
 
-    def _execute(self, command: ControlCommand) -> dict[str, Any]:
+    def _execute(self, command: ControlCommand) -> dict[str, Any] | StepResult:
         if isinstance(command, EngineCommand):
             return self._engine_action(command.action)
         if isinstance(command, CameraCommand):
             return self._camera_action(command.key, command.action)
         if isinstance(command, ClockCommand):
-            if command.keep_going:
-                return self._act_on_each(command)
             clocks = [self._clock_action(name, command.action) for name in command.groups]
             captures = [self._capture_action(key, command.action) for key in command.captures]
             streams: list[dict[str, Any]] = []
@@ -1031,6 +1048,8 @@ class Supervisor:
             if captures:
                 result["captures"] = captures
             return result
+        if isinstance(command, StreamsCommand):
+            return self._act_on_each(command)
         if isinstance(command, LinkCommand):
             return self._fault_links(command.links)
         if command.before_apply is not None:
@@ -1124,64 +1143,56 @@ class Supervisor:
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
         return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
 
-    def _act_on_each(self, command: ClockCommand) -> dict[str, Any]:
+    def _act_on_each(self, command: StreamsCommand) -> StepResult:
         """Act on each capture and stream of ``command``, whatever happens to the others."""
-        began, errors = time.monotonic(), []
+        result = StepResult(time.monotonic(), [])
+        for key in command.captures:
+            try:
+                report = self._capture_action(key, command.action)
+            except (LookupError, OSError, VcamError) as exc:
+                result.errors.append(str(exc))
+                continue
+            if command.action != "stop" and report["state"] in ("failed", "starting"):
+                why = report.get("last_error") or "not served yet"
+                result.errors.append(f"capture {key[1]!r} on port {key[0]}: {why}")
         acted: set[int] = set()
-        for act, keys in (
-            (self._capture_action, command.captures),
-            (self._camera_action, command.streams),
-        ):
-            for key in keys:
-                runtime = self.runtime_for(key) if act == self._camera_action else None
-                if runtime is not None and id(runtime.process) in acted:
+        for key in command.streams:
+            runtime = self.runtime_for(key)
+            if runtime is not None:
+                if id(runtime.process) in acted:
                     continue  # Published with a stream that was already acted on.
-                try:
-                    act(key, command.action)
-                except (LookupError, OSError, VcamError) as exc:
-                    errors.append(str(exc))
-                if runtime is not None:
-                    acted.add(id(runtime.process))
-        return {"began": began, "errors": errors}
+                acted.add(id(runtime.process))
+            try:
+                self._camera_action(key, command.action)
+            except (LookupError, OSError, VcamError) as exc:
+                result.errors.append(str(exc))
+        return result
 
-    def _fault_links(self, links: dict[str, LinkFault | None]) -> dict[str, Any]:
-        began = time.monotonic()
+    def _fault_links(self, links: dict[str, LinkFault | None]) -> StepResult:
+        result = StepResult(time.monotonic(), [])
+        served = {copy.name for copy in self.stack.enabled_copies}
+        if missing := sorted(name for name, link in links.items() if link and name not in served):
+            result.errors.append(f"no such faulted copy: {', '.join(missing)}")
         for name, link in links.items():
             if link is None:
                 self.link_faults.pop(name, None)
-            else:
+            elif name in served:
                 self.link_faults[name] = link
         if self.engine_state == "running":
             self._sync_copies(self.stack)
-        served = {copy.name for copy in self.stack.enabled_copies}
-        errors = []
-        if missing := sorted(name for name, link in links.items() if link and name not in served):
-            for name in missing:
-                del self.link_faults[name]
-            errors.append(f"no such faulted copy: {', '.join(missing)}")
-        if late := self._links_not_applied(set(links)):
-            errors.append(f"the capture server did not apply it to {', '.join(late)}")
-        return {"began": began, "errors": errors}
+            if late := self._wait_for_links(set(links)):
+                result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
+        return result
 
-    def _links_not_applied(self, names: set[str]) -> list[str]:
-        """The copies of ``names`` that the capture server does not serve as asked, in the end."""
-        waiting = {
-            copy.name: (host, copy.program or copy.name)
-            for copy in self.stack.enabled_copies
-            if copy.name in names
-            and (host := self.capture_hosts.get(copy.port)) is not None
-            # A copy whose capture is stopped has nothing to fault.
-            and host.spec(copy.program or copy.name) is not None
-        }
+    def _wait_for_links(self, names: set[str]) -> list[str]:
+        """Give the capture servers a moment to serve copies as asked; those they do not."""
         deadline = time.monotonic() + LINK_SECONDS
         while True:
-            for name, (host, program) in list(waiting.items()):
-                if (host.status(program) or {}).get("status") == "running":
-                    del waiting[name]
+            late = [(host, host.unapplied_copies(names)) for host in self.capture_hosts.values()]
             # A server that is down is this thread's to restart: do not wait for it.
-            alive = any(host.process.running for host, _ in waiting.values())
-            if not alive or time.monotonic() >= deadline or self._stop.is_set():
-                return sorted(waiting)
+            waiting = any(copies and host.process.running for host, copies in late)
+            if not waiting or time.monotonic() >= deadline or self._stop.is_set():
+                return sorted(name for _, copies in late for name in copies)
             self._tick_sync_groups()
             self._stop.wait(0.05)
 

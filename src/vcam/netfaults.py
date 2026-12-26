@@ -155,12 +155,17 @@ class FaultStage[T]:
     _order: itertools.count[int] = field(default_factory=itertools.count, init=False, repr=False)
     _held: list[_Held[T]] = field(default_factory=list, init=False, repr=False)
     _in_burst: bool = field(default=False, init=False, repr=False)
+    _next: NetworkFaults = field(init=False, repr=False)
+    """The faults of the packets to come, until :meth:`push` takes them up."""
     _last_at: float = field(default=0.0, init=False, repr=False)
     _jitter: float | None = field(default=None, init=False, repr=False)
     _jitter_at: float = field(default=0.0, init=False, repr=False)
     _last_arrival: float = field(default=float("-inf"), init=False, repr=False)
     _last_due: float = field(default=float("-inf"), init=False, repr=False)
     _link_free: float = field(default=float("-inf"), init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._next = self.faults
 
     @classmethod
     def build(cls, faults: NetworkFaults) -> FaultStage[T]:
@@ -170,12 +175,17 @@ class FaultStage[T]:
     def update(self, faults: NetworkFaults) -> None:
         """Take new values for the packets to come; what is already queued keeps its time.
 
-        They start their own pattern: with a seed, the same one each time.
+        They start their own pattern: with a seed, the same one each time. Safe
+        from another thread than the one that sends: that one takes them up
+        with its next packet.
         """
-        if faults == self.faults:
-            return
-        self.faults, self.rng = faults, random.Random(faults.seed)
-        self._in_burst, self._jitter = False, None
+        self._next = faults
+
+    def _take_up(self, faults: NetworkFaults) -> None:
+        if faults != self.faults:
+            self.rng = random.Random(faults.seed)
+            self._in_burst, self._jitter = False, None
+        self.faults = faults
 
     # -- in ----------------------------------------------------------------
 
@@ -186,6 +196,8 @@ class FaultStage[T]:
         queued behind ``rate``: it takes the link's delay and keeps its place
         among the packets around it.
         """
+        if (faults := self._next) is not self.faults:
+            self._take_up(faults)
         self.counters.received += 1
         self._last_at = now
         if not faulted:

@@ -118,7 +118,7 @@ def scenario_status(
     ca_file: CaFileOption = None,
     as_json: JsonOption = False,
 ) -> None:
-    """Show a run: every step as it was planned and as it fired."""
+    """Show a run: the steps that fired so far, and when each one ended."""
     v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
     with _handled():
         v2.require("scenario-runs")
@@ -126,9 +126,8 @@ def scenario_status(
     if as_json:
         _emit(run)
         return
-    for firing in _rows(run.get("firings")):
-        if firing["started_at"] is not None:
-            _print_firing(run, firing)
+    for moment in _moments(run):
+        _print_moment(run, *moment)
     print_run(run)
 
 
@@ -143,12 +142,20 @@ def scenario_stop(
     ca_file: CaFileOption = None,
     as_json: JsonOption = False,
 ) -> None:
-    """End a run now; every stream it acted on comes back."""
+    """End a run now; every stream it acted on comes back.
+
+    Exits with 1 when the engine is too busy to have brought them all back yet.
+    """
     v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
     with _handled():
         v2.require("scenario-runs")
         run = v2.stop_run(run_id or _latest(v2))
     _emit(run) if as_json else print_run(run)
+    if run["finished_at"] is None:
+        raise _fail(
+            "the run is ending, but not every stream is back yet: "
+            f"see `vcam scenario status {run['id']}`"
+        )
 
 
 def _read(file: Path) -> str:
@@ -180,16 +187,10 @@ def _follow(v2: ControlClientV2, run: dict[str, Any], *, quiet: bool) -> dict[st
     """Print each step as it starts and ends, until the run is over."""
     told: set[tuple[int, str]] = set()
     while True:
-        news = [
-            (firing[phase], number, phase)
-            for number, firing in enumerate(_rows(run.get("firings")))
-            for phase in ("started_at", "ended_at")
-            if firing[phase] is not None and (number, phase) not in told
-        ]
-        for _, number, phase in sorted(news):
-            told.add((number, phase))
-            if not quiet:
-                _print_firing(run, run["firings"][number], ended=phase == "ended_at")
+        for moment in _moments(run):
+            if moment[1:] not in told and not quiet:
+                _print_moment(run, *moment)
+            told.add(moment[1:])
         if run["finished_at"] is not None:
             return run
         time.sleep(1)
@@ -212,23 +213,43 @@ def _look(v2: ControlClientV2, run_id: str) -> dict[str, Any]:
         time.sleep(1)
 
 
-def _print_firing(run: dict[str, Any], firing: dict[str, Any], ended: bool = False) -> None:
+def _moments(run: dict[str, Any]) -> list[tuple[float, int, str]]:
+    """What happened, in time: when, to which firing, and ``started``, ``ended`` or ``failed``."""
+    moments = []
+    for number, firing in enumerate(_rows(run.get("firings"))):
+        if firing["started_at"] is not None:
+            moments.append((firing["started_at"], number, "started"))
+        elif firing["error"]:
+            moments.append((firing["at"], number, "failed"))
+        if firing["ended_at"] is not None:
+            moments.append((firing["ended_at"], number, "ended"))
+    return sorted(moments)
+
+
+def _print_moment(run: dict[str, Any], at: float, number: int, phase: str) -> None:
+    firing = run["firings"][number]
     step = run["steps"][firing["step"]]
-    at = show_time(firing["ended_at" if ended else "started_at"])
-    what = "end of " if ended else ""
-    error = f" [red]failed: {escape(firing['error'])}[/]" if firing["error"] else ""
-    streams = escape(", ".join(step["targets"]))
-    console.print(f"{at}  step {firing['step'] + 1}: {what}{step['action']} {streams}{error}")
+    ended = phase == "ended"
+    error = firing["end_error" if ended else "error"]
+    console.print(
+        f"{show_time(at)}  step {firing['step'] + 1}: {'end of ' if ended else ''}{step['action']} "
+        + escape(", ".join(step["targets"]))
+        + (f" [red]failed: {escape(error)}[/]" if error else "")
+    )
+
+
+def _failed(firing: dict[str, Any]) -> bool:
+    return bool(firing["error"] or firing["end_error"])
 
 
 def _went_well(run: dict[str, Any]) -> bool:
-    return run["status"] == "completed" and not any(f["error"] for f in run["firings"])
+    return run["status"] == "completed" and not any(map(_failed, run["firings"]))
 
 
 def print_run(run: dict[str, Any]) -> None:
     firings = _rows(run.get("firings"))
     fired = sum(firing["started_at"] is not None for firing in firings)
-    failed = sum(firing["error"] is not None for firing in firings)
+    failed = sum(map(_failed, firings))
     console.print(
         f"{escape(str(run['scenario']))} {run['status']} after {show_time(run['elapsed'])} of "
         f"{show_time(run['duration'])}: {fired} of {len(firings)} steps fired"
