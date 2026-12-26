@@ -295,7 +295,9 @@ class Commands:
         error = self.fail(command)
         if error is None:
             ahead = self.ahead if isinstance(command, PictureCommand) else 0
-            command.future.set_result(StepResult(time.monotonic() + ahead, self.errors))
+            of_a_run = isinstance(command, Command)
+            done = StepResult(time.monotonic() + ahead, self.errors) if of_a_run else {}
+            command.future.set_result(done)
         else:
             command.future.set_exception(error)
         return command.future
@@ -311,7 +313,8 @@ def commands(engine: Controller, monkeypatch: pytest.MonkeyPatch) -> Iterator[Co
     state = {"status": "running", "network": {"status": "running"}}
     monkeypatch.setattr(V2Views, "stream_state", lambda *a: state)
     yield caught
-    until(lambda: not any(t.name == "vcam-scenario" for t in threading.enumerate()))
+    threads = {"vcam-scenario", "vcam-run-record"}
+    until(lambda: not any(t.name in threads for t in threading.enumerate()))
 
 
 @pytest.fixture
@@ -696,7 +699,7 @@ def test_the_commands_run_follow_and_stop(
     try:
         server.start()
         engine.publish_discovery(server.endpoint)
-        assert "no scenario ran" in run("status").output
+        assert "no run is kept" in run("status").output
 
         file.write_text(text(off("gate", 0, **{"for": 1}), duration=1), encoding="utf-8")
         followed = run("run", str(file))

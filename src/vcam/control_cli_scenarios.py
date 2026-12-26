@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -27,7 +28,7 @@ from .control_cli import (
 )
 from .control_client import ControlClientError
 from .control_client_v2 import ControlClientV2
-from .scenario import show_time
+from .scenario import parse_time, show_time
 
 #: How long following a run bears an engine that does not answer.
 PATIENCE = 60.0
@@ -161,6 +162,102 @@ def scenario_stop(
         )
 
 
+@scenario_app.command("list")
+def scenario_list(
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """List the runs that are kept, the latest first."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
+    with _handled():
+        v2.require("scenario-runs")
+        runs = v2.runs()
+    if as_json:
+        _emit({"runs": runs})
+        return
+    table = Table("run", "scenario", "started", "status", "lasted", box=None)
+    for run in runs:
+        started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(run["started_at"]))
+        name, lasted = escape(str(run["scenario"])), show_time(run["elapsed"])
+        table.add_row(run["id"], name, started, run["status"], lasted)
+    console.print(table)
+
+
+@scenario_app.command("note")
+def scenario_note(
+    text: Annotated[str, typer.Argument(help="What you saw.")],
+    run_id: Annotated[
+        str | None, typer.Option("--run", help="The run; the latest one if left out.")
+    ] = None,
+    at: Annotated[
+        str | None, typer.Option("--at", help="When, from the start of the run; now if left out.")
+    ] = None,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+) -> None:
+    """Note what you saw in the record of a run, with its time."""
+    try:
+        seconds = None if at is None else parse_time(at)
+    except ValueError as exc:
+        raise _fail(str(exc)) from exc
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
+    with _handled():
+        v2.require("run-records")
+        note = v2.add_note(run_id or _latest(v2), text, at=seconds)
+    console.print(f"noted at {show_time(note['at'])}")
+
+
+@scenario_app.command("record")
+def scenario_record(
+    run_id: Annotated[
+        str | None, typer.Argument(help="The run; the latest one if left out.")
+    ] = None,
+    samples: Annotated[
+        Path | None,
+        typer.Option("--samples", help="Also write the measures to this file, one JSON a line."),
+    ] = None,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+) -> None:
+    """Print all that is kept of a run, as JSON."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
+    with _handled():
+        v2.require("run-records")
+        run_id = run_id or _latest(v2)
+        record = v2.run_record(run_id)
+        if samples is not None:
+            try:
+                with samples.open("w", encoding="utf-8") as file:
+                    for sample in v2.run_samples(run_id):
+                        file.write(json.dumps(sample, separators=(",", ":")) + "\n")
+            except OSError as exc:
+                raise _fail(f"cannot write {samples}: {exc.strerror}") from exc
+    _emit(record)
+
+
+@scenario_app.command("delete")
+def scenario_delete(
+    run_id: Annotated[str, typer.Argument(help="The run.")],
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+) -> None:
+    """Delete a run that is over, with its measures."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
+    with _handled():
+        v2.require("run-records")
+        v2.delete_run(run_id)
+    console.print(f"run {escape(run_id)} deleted")
+
+
 def _read(file: Path) -> str:
     try:
         return file.read_text(encoding="utf-8")
@@ -182,7 +279,7 @@ def _refusals() -> Iterator[None]:
 def _latest(v2: ControlClientV2) -> str:
     runs = v2.runs()
     if not runs:
-        raise _fail("no scenario ran since the engine started")
+        raise _fail("no run is kept")
     return str(runs[0]["id"])
 
 

@@ -835,6 +835,7 @@ engine without the field serves v1 only.
 | `POST /scenes/{id}/actions` | Start, stop or restart every member together (capability `scene-actions`) |
 | `POST /scenarios/check` | What a scenario would do on the cameras, and why it could not run; changes nothing (capability `scenarios`) |
 | `GET`, `POST /runs`, `GET /runs/{id}`, `POST /runs/{id}/stop` | Run a scenario, follow it and stop it (capability `scenario-runs`) |
+| `GET /runs/{id}/record`, `GET /runs/{id}/samples`, `POST /runs/{id}/notes`, `DELETE /runs/{id}` | What is kept of a run, notes on it, and its deletion (capability `run-records`) |
 | `GET /replays`, `GET /replays/{id}` | Read-only; change replays with a configuration plan |
 | `GET /urls` | `[{camera, stream, kind, url}]` and `[{replay, kind, url}]`, without credentials; `kind` is `camera`, `network` for a stream's [faulted copy](#network-faults), or `replay` |
 | `GET /config`, `POST /config/plan`, `/config/reload`, `/config/apply` | As v1, with v2 documents |
@@ -1883,6 +1884,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `stream-metrics` | What each stream really sends: frame rate, bitrate, keyframes, missing packets and timestamp jumps, in `metrics` ([Stream measures](#stream-measures)) |
 | `metric-samples` | The last hour of these measures, one sample a second: `GET /cameras/{id}/streams/{stream}/samples`, and `sample` events ([Samples over time](#samples-over-time)) |
 | `scenarios` | Checking a scenario, a timeline of faults in a file, against the cameras: `POST /scenarios/check` ([Scenarios](scenarios.md)) |
+| `run-records` | The record of a run, on disk until it is deleted ([Scenarios](scenarios.md#the-record-of-a-run)) |
 | `scenario-runs` | Running a scenario in the engine: `/runs` ([Scenarios](scenarios.md)) |
 | `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
@@ -1892,7 +1894,7 @@ in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
 `asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
-and `reader-metrics`, `stream-metrics`, `metric-samples`, `scenarios` and `scenario-runs` in 0.14.0.
+and `reader-metrics`, `stream-metrics`, `metric-samples`, `scenarios`, `scenario-runs` and `run-records` in 0.14.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

@@ -316,6 +316,8 @@ its `api` line. On a v1 config they use v1, as before.
   `vcam scene remove ID` and `vcam scene start|stop|restart ID`.
 - `vcam scenario check FILE`: what a [scenario](scenarios.md) would do, and why it could not run.
 - `vcam scenario run FILE [--detach]`, `status [RUN]`, `stop [RUN]`: run it in the engine, follow it, end it.
+- `vcam scenario list`, `note TEXT [--run RUN] [--at TIME]`, `record [RUN] [--samples FILE]`, `delete RUN`: the
+  [record](scenarios.md#the-record-of-a-run) of a run.
 - `vcam config plan|apply FILE` plans a `version: 2` document through v2.
 
 Errors have the shape `{"error":{"code":"…","message":"…","request_id":"…","details":{}}}`.

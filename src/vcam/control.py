@@ -143,6 +143,16 @@ def state_dir() -> Path:
     return base.absolute() / "control"
 
 
+def runs_dir(controller: Controller) -> Path:
+    """Where the runs of a configuration are kept, whatever engine played them."""
+    if controller.config_path is not None:
+        key = config_key(controller.config_path)
+    else:
+        # An inline stack has no file to go by: the stack itself names it.
+        key = f"inline-{controller.expected_revision}"
+    return state_dir().parent / "runs" / key
+
+
 def config_key(config_path: Path) -> str:
     return hashlib.sha256(str(config_path.expanduser().resolve()).encode()).hexdigest()
 
@@ -692,6 +702,8 @@ class Controller:
         self._session_readers = SessionPoll()
         self._streams = StreamMonitor() if spec.stream_metrics else None
         self.samples = SampleHistory()
+        self.on_operation: Callable[[Operation, Any], None] | None = None
+        """Told of every change a client asks for, with what it asked."""
         self._feeds: dict[str, dict[str, Any]] = {}
         self._states: dict[str, str] = {}
         self._engine_state = supervisor.engine_state
@@ -1306,6 +1318,8 @@ class Controller:
         self.events.publish(
             "operation", {"id": operation.id, "kind": operation.kind, "status": "queued"}
         )
+        if self.on_operation is not None:
+            self.on_operation(operation, payload)
 
         def done(result: Future) -> None:
             if result.cancelled():

@@ -60,6 +60,7 @@ from .control_models import (
     EngineAction,
     EngineStatus,
     ErrorEnvelope,
+    NoteRequest,
     OperationResult,
     PlanRequest,
     PlanResult,
@@ -581,7 +582,8 @@ def create_app(controller: Controller, *, check_host: bool = True) -> _Guard:
         return _event_stream(app, controller.events, request, last_event_id)
 
     app.include_router(api, prefix=API_PREFIX)
-    app.include_router(_v2_router(controller), prefix=API_V2_PREFIX)
+    app.state.runs = ScenarioRuns(controller)
+    app.include_router(_v2_router(controller, app.state.runs), prefix=API_V2_PREFIX)
     return _Guard(app, controller, check_host=check_host)
 
 
@@ -722,7 +724,7 @@ def _onvif_error(exc: onvif_client.OnvifError) -> ControlError:
     return ControlError(_ONVIF_STATUS.get(exc.code, 502), exc.code, exc.message)
 
 
-def _v2_router(controller: Controller) -> APIRouter:
+def _v2_router(controller: Controller, runs: ScenarioRuns) -> APIRouter:
     """Camera model v2 resources, changes and events; see docs/camera-model.md."""
     v2 = APIRouter(responses={"default": {"model": ErrorEnvelope}})
 
@@ -1462,8 +1464,6 @@ def _v2_router(controller: Controller) -> APIRouter:
     def scenario_check(body: ScenarioRequest) -> dict[str, Any]:
         return check_scenario(controller, body.text)
 
-    runs = ScenarioRuns(controller)
-
     @v2.get("/runs")
     def run_list() -> dict[str, Any]:
         return {"runs": runs.latest()}
@@ -1474,7 +1474,24 @@ def _v2_router(controller: Controller) -> APIRouter:
 
     @v2.get("/runs/{run_id}")
     def run_state(run_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
-        return runs.get(run_id).to_dict()
+        return runs.get(run_id)
+
+    @v2.delete("/runs/{run_id}")
+    def run_delete(run_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
+        runs.delete(run_id)
+        return {"id": run_id}
+
+    @v2.get("/runs/{run_id}/record")
+    def run_record(run_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
+        return runs.record(run_id)
+
+    @v2.get("/runs/{run_id}/samples", response_class=StreamingResponse)
+    def run_samples(run_id: str = Path(pattern=ID_PATTERN)) -> StreamingResponse:
+        return StreamingResponse(runs.samples(run_id), media_type="application/x-ndjson")
+
+    @v2.post("/runs/{run_id}/notes", status_code=201)
+    def run_note(body: NoteRequest, run_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
+        return runs.add_note(run_id, body.text, body.at)
 
     @v2.post("/runs/{run_id}/stop")
     def run_stop(run_id: str = Path(pattern=ID_PATTERN)) -> dict[str, Any]:
@@ -1547,6 +1564,7 @@ class ControlServer:
         self.server.should_exit = True
         if self.thread.ident is not None:
             self.thread.join(timeout=5)
+        self.app.app.state.runs.close()
         self.socket.close()
         if self.thread.is_alive():
             raise RuntimeError("control API did not stop")

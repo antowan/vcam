@@ -779,11 +779,11 @@ class ControlClientV2:
         return _object(self.http.request("POST", "runs", {"text": text}), "run")
 
     def runs(self) -> list[dict[str, Any]]:
-        """The runs since the engine started, the latest first."""
+        """The runs that are kept, the latest first."""
         return _list(self.http.request("GET", "runs"), "runs")
 
     def run(self, run_id: str) -> dict[str, Any]:
-        """One run, with every step as it was planned and as it fired."""
+        """One run: its steps as planned and as they fired, manual actions and notes."""
         return _object(self.http.request("GET", f"runs/{_id(run_id)}"), "run")
 
     def stop_run(self, run_id: str, *, timeout: float = 30) -> dict[str, Any]:
@@ -791,6 +791,23 @@ class ControlClientV2:
         return _object(
             self.http.request("POST", f"runs/{_id(run_id)}/stop", timeout=timeout), "run"
         )
+
+    def run_record(self, run_id: str) -> dict[str, Any]:
+        """All that is kept of a run but its samples (``run-records``)."""
+        return _object(self.http.request("GET", f"runs/{_id(run_id)}/record"), "record")
+
+    def run_samples(self, run_id: str) -> Iterator[dict[str, Any]]:
+        """The measures taken during a run, as ``sample`` events have them."""
+        return self.http.read_lines(f"runs/{_id(run_id)}/samples")
+
+    def add_note(self, run_id: str, text: str, *, at: float | None = None) -> dict[str, Any]:
+        """Note something in a run, ``at`` seconds from its start, or now."""
+        body = {"text": text, "at": at}
+        return _object(self.http.request("POST", f"runs/{_id(run_id)}/notes", body), "note")
+
+    def delete_run(self, run_id: str) -> None:
+        """Delete a run that is over, and all that is kept of it."""
+        self.http.request("DELETE", f"runs/{_id(run_id)}")
 
     def engine_action(
         self,

@@ -161,7 +161,33 @@ It is over once `finished_at` is set, as:
 | `stopped` | It was stopped |
 | `interrupted` | The engine stopped during the run |
 
-The engine keeps its last 20 runs in memory, until it exits.
+## The record of a run
+
+The engine writes down each run on its own disk as it goes, and keeps it until you delete it:
+
+- the scenario, every step as planned and as it happened, and how the run ended;
+- the measures of every stream of the enabled cameras and of its readers, once a second;
+- what was changed through the control API or the `vcam` commands during the run: the action, the camera, when, and
+  how it went, not the values sent;
+- your notes;
+- the version of vcam, and the configuration as the run started, without its passwords.
+
+```bash
+vcam scenario note "camera 3 shown offline" -c cameras.yaml
+vcam scenario list -c cameras.yaml
+vcam scenario record --samples samples.jsonl -c cameras.yaml > run.json
+vcam scenario delete <run> -c cameras.yaml
+```
+
+- `note` and `record` take the latest run, unless you give another one. `note --at 00:05:00` gives the time in the run;
+  without it, the note is for now, so a run that is over needs it. A run takes 1000 notes.
+- The measures of 8 hours take about 5 MB for 5 streams with a reader each, and 70 MB for 50 streams with two each.
+- What is new goes to the disk every 5 s. An engine that is killed loses no more than that: its run is then shown as
+  `interrupted`.
+- When the disk is full, the run goes on and its `record_error` says so: its measures stop there. A run whose record
+  cannot be created at all is refused (`record_failed`).
+- Records are in the `runs` folder beside that of the control token, readable by the user of the engine only. They
+  belong to the configuration file: an engine started on it later has them too.
 
 ## Control API
 
@@ -190,8 +216,12 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 | Request | What it does |
 | --- | --- |
 | `POST /api/v2/runs` | Runs the scenario in `{"text": "<the file>"}` and returns the run, `201`. `409 scenario_refused` has the `problems`, `409 run_active` the `id` of the run in progress |
-| `GET /api/v2/runs` | The runs, the latest first, without their `steps` and `firings` |
+| `GET /api/v2/runs` | The runs that are kept, the latest first, without their `steps` and `firings` |
 | `GET /api/v2/runs/{id}` | One run |
+| `GET /api/v2/runs/{id}/record` | All that is kept of it but the measures: `run`, `actions`, `notes`, the scenario (`text`), `configuration`, `vcam_version` and `record_error` |
+| `GET /api/v2/runs/{id}/samples` | Its measures, a line of JSON each (`application/x-ndjson`), in the order they were taken, up to now for a run in progress. A line has the fields of a [`sample` event](camera-model.md#events) |
+| `POST /api/v2/runs/{id}/notes` | Adds the note `{"text": "…", "at": 312.5}` and returns it, `201`. `at` is in seconds from the start of the run; now if left out |
+| `DELETE /api/v2/runs/{id}` | Deletes a run that is over |
 | `POST /api/v2/runs/{id}/stop` | Ends a run. It answers when every stream is back, or after 20 s with a run whose `finished_at` is still `null` |
 
 ```json
@@ -202,7 +232,12 @@ counts steps from 0; messages and the command count them from 1. A text that is 
   "firings": [
     {"step": 0, "at": 300.0, "until": 330.0, "started_at": 300.004, "ended_at": null,
      "error": null, "end_error": null}
-  ]
+  ],
+  "actions": [
+    {"at": 120.2, "kind": "camera.restart", "target": "door", "status": "succeeded", "error": null, "revision": null}
+  ],
+  "notes": [{"at": 310.0, "text": "gate shown offline"}],
+  "vcam_version": "0.14.0", "record_error": null
 }
 ```
 
@@ -211,9 +246,12 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 that never fired. `error` is what failed as the step fired, `end_error` what failed as its streams came back; either
 can concern some of its streams only. The run's own `started_at` and `finished_at` are clock times; until the run is
 `running`, `started_at` is when it was asked for and `elapsed` is 0. The run's own `error` is what kept its streams
-from being ready, or from coming back at the end.
+from being ready, or from coming back at the end. `actions` has what was changed by hand, with the `revision` of the
+configuration it made, if any.
 
 The v2 event stream sends a `run` event with the fields of a firing, its `action` and its `targets`, when a step
 `started`, `ended` or `failed` to fire (`phase`), and one without `phase` when the run ends.
 
-In Python: `ControlClientV2.check_scenario(text)`, `start_run(text)`, `runs()`, `run(id)` and `stop_run(id)`.
+In Python: `ControlClientV2.check_scenario(text)`, `start_run(text)`, `runs()`, `run(id)`, `stop_run(id)`,
+`run_record(id)`, `run_samples(id)`, `add_note(id, text, at=None)` and `delete_run(id)`. The record needs the
+capability `run-records`.

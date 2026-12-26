@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import collections
 import concurrent.futures
 import functools
 import logging
 import queue
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
 from pydantic import ValidationError
 
+from . import __version__
 from .capture_host import LinkFault
 from .commands import (
     LinkCommand,
@@ -22,12 +22,13 @@ from .commands import (
     StepResult,
     StreamsCommand,
 )
-from .control import ControlError, Controller
+from .control import ControlError, Controller, Operation, runs_dir
 from .control_v2 import validation_errors
 from .model_v2 import CameraV2, StackV2, StreamSpec
 from .netfaults import OutageMode
 from .picture import PictureEffect
 from .reconcile import CameraKey
+from .run_record import RunRecorder, RunRecordError, RunStore
 from .scenario import (
     NETWORK_ACTIONS,
     PICTURE_ACTIONS,
@@ -50,8 +51,10 @@ MakeCommand = Callable[[], tuple[Command, list[str]]]
 
 logger = logging.getLogger("vcam")
 
-#: How many runs are kept, in memory.
-MAX_RUNS = 20
+#: How many notes a run takes.
+MAX_NOTES = 1000
+#: How long an engine that stops waits for the record of its run.
+CLOSE_SECONDS = 5.0
 #: How long the engine gets to take the command of a step.
 COMMAND_SECONDS = 60.0
 #: How long before a command that the engine did not take is sent again.
@@ -110,18 +113,24 @@ class _NotTaken(Exception):
 
 
 class ScenarioRuns:
-    """The runs of one engine, one at a time (capability ``scenario-runs``)."""
+    """The runs of one engine, one at a time (capability ``scenario-runs``).
+
+    A run is played in memory and recorded on disk; once its record is complete,
+    it is read from there, as the runs of the engines before this one are.
+    """
 
     def __init__(self, controller: Controller) -> None:
         self.controller = controller
-        self._runs: collections.OrderedDict[str, ScenarioRun] = collections.OrderedDict()
-        self._lock = threading.Lock()
+        self._store = RunStore(runs_dir(controller))
+        self._live: dict[str, tuple[ScenarioRun, RunRecorder]] = {}
+        self._lock = threading.RLock()
+        controller.on_operation = self._note_operation
 
     def start(self, text: str) -> dict[str, Any]:
         """Check the scenario and run it; refuses one that could not run, or a second run."""
         scenario = _parse(text)
         with self._lock:
-            if active := next((run for run in self._runs.values() if run.active), None):
+            if active := next((run for run, _ in self._live.values() if run.active), None):
                 raise ControlError(
                     409,
                     "run_active",
@@ -144,35 +153,123 @@ class ScenarioRuns:
                 self._serving,
                 functools.partial(self.controller.events_v2.publish, "run"),
             )
-            self._runs[run.id] = run
-            while len(self._runs) > MAX_RUNS:
-                self._runs.popitem(last=False)
+            about = {
+                "vcam_version": __version__,
+                "text": text,
+                "configuration": self.controller.config_v2()["declared"],
+            }
+            latest = self.controller.samples.latest
+            try:
+                recorder = RunRecorder(self._store, run.id, run.to_dict, about, latest)
+            except RunRecordError as exc:
+                # Better now than after a night.
+                raise ControlError(507, "record_failed", str(exc)) from exc
+            self._forget_closed()
+            self._live[run.id] = run, recorder
             run.start()
-        return run.to_dict()
+            recorder.start()
+        return _shown(recorder.document())
 
     def latest(self) -> list[dict[str, Any]]:
-        """The runs since the engine started, the latest first, without their firings."""
+        """The runs that are kept, the latest first, without their steps and firings."""
         with self._lock:
-            runs = list(self._runs.values())
+            ids = {*self._store.ids(), *self._live}
+            documents = [document for run_id in ids if (document := self._document(run_id))]
         hidden = {"steps", "firings"}
-        return [
-            {key: value for key, value in run.to_dict().items() if key not in hidden}
-            for run in reversed(runs)
+        runs = [
+            {key: value for key, value in document["run"].items() if key not in hidden}
+            for document in documents
         ]
+        return sorted(runs, key=lambda run: run["started_at"], reverse=True)
 
-    def get(self, run_id: str) -> ScenarioRun:
+    def get(self, run_id: str) -> dict[str, Any]:
+        """A run, with what was done by hand and noted meanwhile."""
+        return _shown(self.record(run_id))
+
+    def record(self, run_id: str) -> dict[str, Any]:
+        """All that is kept of a run but its samples."""
         with self._lock:
-            run = self._runs.get(run_id)
-        if run is None:
+            document = self._document(run_id)
+        if document is None:
             raise ControlError(404, "run_not_found", f"no run {run_id!r}")
-        return run
+        return document
+
+    def samples(self, run_id: str) -> Iterator[bytes]:
+        """The measures taken during a run, a line of JSON each."""
+        self.record(run_id)
+        return self._store.samples(run_id)
 
     def stop(self, run_id: str) -> dict[str, Any]:
         """End a run; it answers once every stream is back, or after ``STOP_SECONDS``."""
-        run = self.get(run_id)
-        run.stop()
-        run.wait(STOP_SECONDS)
-        return run.to_dict()
+        self.record(run_id)
+        with self._lock:
+            live = self._live.get(run_id)
+        if live is not None:
+            live[0].stop()
+            live[0].wait(STOP_SECONDS)
+        return self.get(run_id)
+
+    def add_note(self, run_id: str, text: str, at: float | None) -> dict[str, Any]:
+        """Keep what the tester saw, ``at`` seconds into the run, or now."""
+        with self._lock:
+            document = self.record(run_id)
+            if len(document["notes"]) >= MAX_NOTES:
+                raise ControlError(409, "too_many_notes", f"a run takes {MAX_NOTES} notes")
+            run = document["run"]
+            if at is None and run["finished_at"] is not None:
+                raise ControlError(422, "note_time_needed", "the run is over: say when, with `at`")
+            note = {"at": run["elapsed"] if at is None else at, "text": text}
+            live = self._live.get(run_id)
+            if live is None or not live[1].add_note(note):
+                document = self.record(run_id) if live is None else self._stored(run_id)
+                try:
+                    self._store.save(run_id, {**document, "notes": [*document["notes"], note]})
+                except OSError as exc:
+                    raise ControlError(507, "record_failed", f"cannot write: {exc}") from exc
+        return note
+
+    def delete(self, run_id: str) -> None:
+        with self._lock:
+            if self.record(run_id)["run"]["finished_at"] is None:
+                raise ControlError(409, "run_active", "stop the run before deleting it")
+            live = self._live.get(run_id)
+            if live is not None and not live[1].wait(CLOSE_SECONDS):
+                raise ControlError(409, "record_busy", "the record of the run is being written")
+            try:
+                self._store.delete(run_id)
+            except RunRecordError as exc:
+                raise ControlError(500, "record_failed", str(exc)) from exc
+            self._live.pop(run_id, None)
+
+    def close(self) -> None:
+        """Let the run that the end of the engine interrupts complete its record."""
+        with self._lock:
+            live = list(self._live.values())
+        deadline = time.monotonic() + CLOSE_SECONDS
+        for _, recorder in live:
+            recorder.wait(max(0.0, deadline - time.monotonic()))
+
+    def _document(self, run_id: str) -> dict[str, Any] | None:
+        live = self._live.get(run_id)
+        if live is not None and not live[1].wait(0):
+            return live[1].document()
+        return self._store.load(run_id)
+
+    def _stored(self, run_id: str) -> dict[str, Any]:
+        """The record on the disk of a run that is just over."""
+        self._live[run_id][1].wait(CLOSE_SECONDS)
+        return self.record(run_id)
+
+    def _forget_closed(self) -> None:
+        self._live = {key: live for key, live in self._live.items() if not live[1].wait(0)}
+
+    def _note_operation(self, operation: Operation, asked: Any) -> None:
+        """Record what a client changes during a run."""
+        for run, recorder in tuple(self._live.values()):
+            if run.active:
+                recorder.add_action(
+                    functools.partial(_action_document, operation, asked, run.elapsed)
+                )
 
     # -- what a step does -----------------------------------------------------
 
@@ -306,6 +403,30 @@ class ScenarioRuns:
                     return Undone(str(exc))
                 logger.warning("scenario: cannot undo a step yet: %s", exc)
             time.sleep(RETRY_SECONDS)
+
+
+def _shown(document: dict[str, Any]) -> dict[str, Any]:
+    """A run as a client that follows it needs it."""
+    kept = ("vcam_version", "actions", "notes", "record_error")
+    return {**document["run"], **{key: document[key] for key in kept}}
+
+
+def _action_document(operation: Operation, asked: Any, at: float) -> dict[str, Any]:
+    """What a client changed, ``at`` seconds into a run, and how it went.
+
+    Not what it sent: a camera or an input can hold a password.
+    """
+    request = asked.get("request", asked) if isinstance(asked, dict) else {}
+    named = request if isinstance(request, dict) else {}
+    done = operation.to_dict()
+    return {
+        "at": at,
+        "kind": operation.kind.removeprefix("v2."),
+        "target": named.get("id") or named.get("name"),
+        "status": done["status"],
+        "error": done["error"]["message"] if done["error"] else None,
+        "revision": (done["result"] or {}).get("revision"),
+    }
 
 
 def _publishers(
