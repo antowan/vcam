@@ -83,7 +83,10 @@ class NetworkFaults(BaseModel):
         match = _RATE_RE.match(value.strip())
         if match is None:
             raise ValueError("rate must be bit/s, for example 2000000, 800k or 2M")
-        return round(float(match.group(1)) * _RATE_UNITS[match.group(2).lower()])
+        try:
+            return round(float(match.group(1)) * _RATE_UNITS[match.group(2).lower()])
+        except OverflowError as exc:
+            raise ValueError("rate is too large") from exc
 
     @model_validator(mode="after")
     def _jitter_within_delay(self) -> NetworkFaults:

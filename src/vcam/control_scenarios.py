@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-import yaml
 from pydantic import ValidationError
 
 from .control import ControlError, Controller
 from .control_v2 import validation_errors
 from .model_v2 import CameraV2, StreamSpec
-from .scenario import Scenario, check, parse_scenario
+from .scenario import Checked, Scenario, ScenarioSyntaxError, check, parse_scenario
 
 
 def _parse(text: str) -> Scenario:
@@ -18,9 +17,8 @@ def _parse(text: str) -> Scenario:
         return parse_scenario(text)
     except ValidationError as exc:
         errors = validation_errors(exc)
-    except (yaml.YAMLError, ValueError, RecursionError):
-        # ValueError: a date that does not exist, which YAML reads by itself.
-        errors = [{"path": "", "code": "yaml", "message": "invalid YAML"}]
+    except ScenarioSyntaxError as exc:
+        errors = [{"path": "", "code": "yaml", "message": str(exc)}]
     raise ControlError(422, "validation_failed", "the scenario is invalid", {"errors": errors})
 
 
@@ -36,4 +34,21 @@ def check_scenario(controller: Controller, text: str) -> dict[str, Any]:
             return str(state["network"]["status"])
         return str(state["status"])
 
-    return check(scenario, views.stack, status)
+    return check_document(scenario, check(scenario, views.stack, status))
+
+
+def check_document(scenario: Scenario, found: Checked) -> dict[str, Any]:
+    return {
+        "scenario": scenario.scenario,
+        "duration": scenario.duration,
+        "ok": not found.problems,
+        "problems": [problem.as_dict() for problem in found.problems],
+        "steps": [
+            {
+                "action": step.action.value,
+                "targets": ["/".join(target) for target in step.targets],
+                "firings": [{"at": start, "until": end} for start, end in step.firings],
+            }
+            for step in found.steps
+        ],
+    }

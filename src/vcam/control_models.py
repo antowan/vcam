@@ -88,7 +88,7 @@ class PlanRequest(RequestBody):
 class ScenarioRequest(RequestBody):
     """A scenario file, as its YAML text."""
 
-    text: str = Field(min_length=1)
+    text: str
 
 
 class ApplyRequest(Confirmation):

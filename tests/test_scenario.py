@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 import yaml
+from click.testing import Result
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from typer.testing import CliRunner
@@ -19,14 +21,23 @@ from vcam.control import Controller
 from vcam.control_api import ControlServer, create_app
 from vcam.control_client import ControlClientError
 from vcam.control_client_v2 import ControlClientV2
-from vcam.control_scenarios import check_scenario
+from vcam.control_scenarios import check_document, check_scenario
 from vcam.control_v2 import V2Views
-from vcam.model_v2 import CameraV2, StackV2, StreamSpec
-from vcam.scenario import MAX_FIRINGS, Scenario, check, parse_scenario, parse_time, show_time
+from vcam.model_v2 import CameraV2, StackV2, StreamSpec, to_v1
+from vcam.scenario import (
+    MAX_FIRINGS,
+    Scenario,
+    ScenarioSyntaxError,
+    check,
+    parse_scenario,
+    parse_time,
+    show_time,
+)
 from vcam.supervisor import Supervisor
 
 STACK = """\
 version: 2
+control: {port: 0}
 cameras:
   - id: gate
     sensors: [{id: main, source: gate.mp4}]
@@ -51,6 +62,11 @@ scenes:
 """
 
 
+#: A restart that fires for the last time as the hour ends.
+FOUR_TIMES = {"every": "20m", "times": 4}
+OUTAGE = {"mode": "stall", "interval": 5, "duration": 5}
+
+
 def scenario(*steps: dict[str, Any], duration: object = "01:00:00") -> Scenario:
     return Scenario.model_validate({"scenario": "nightly", "duration": duration, "steps": steps})
 
@@ -64,7 +80,8 @@ def running(camera: CameraV2, stream: StreamSpec, copy: bool) -> str:
 
 
 def checked(*steps: dict[str, Any], status: Any = running, stack: str = STACK) -> dict[str, Any]:
-    return check(scenario(*steps), StackV2.model_validate(yaml.safe_load(stack)), status)
+    found = check(scenario(*steps), StackV2.model_validate(yaml.safe_load(stack)), status)
+    return check_document(scenario(*steps), found)
 
 
 def codes(found: dict[str, Any]) -> list[tuple[str, str]]:
@@ -161,9 +178,6 @@ def test_a_repeat_that_ends_with_the_scenario_fits() -> None:
     ("steps", "message"),
     [
         ([], "at least 1 item"),
-        ([step(at="01:00:00")], "step 1 starts at 01:00:00, but the scenario ends"),
-        ([step(at="59m45s")], "step 1 ends at 01:00:15, but the scenario ends"),
-        ([step(), step(repeat={"every": "20m", "times": 4})], "step 2 ends at 01:05:30"),
         ([step(repeat={"every": "30s"})], "must be longer than `for`"),
         ([step(**{"for": None}, repeat={"every": "5m"})], "needs `for`"),
         ([step(action="restart")], "a restart has no `for`"),
@@ -179,14 +193,19 @@ def test_a_repeat_that_ends_with_the_scenario_fits() -> None:
         ([step(targets=["gate/"])], "is not the ID"),
         ([step(targets=[4])], "a target is text"),
         ([step(targets=["gate"] * 1001)], "at most 1000 targets"),
-        (
-            [step(action="restart", **{"for": None}, at=0, repeat={"every": "20m", "times": 4})],
-            "step 1 ends at 01:00:00, but the scenario ends at 01:00:00",
-        ),
         ([step(targets=yaml.safe_load("[off]"))], "quote the ID"),
         ([step(**{"for": "0s"})], "greater than or equal to 1"),
         ([step(at=float("nan"))], "greater than or equal to 0"),
         ([step(unknown=1)], "Extra inputs"),
+        ([step()] * 1001, "at most 1000 items"),
+        ([step(targets=[f"cam{n}" for n in range(501)])] * 10, "more than 5000 targets"),
+        ([step(repeat={"every": "1m", "times": 1})], "greater than or equal to 2"),
+        ([step(repeat={"every": "1m", "times": True})], "valid integer"),
+        (
+            [step(action="network", faults={"loss": 5, "outage": OUTAGE})],
+            "takes no `outage`: use the stall or reset action",
+        ),
+        ([step(action="network", faults={"rate": "9" * 400 + "M"})], "rate is too large"),
     ],
 )
 def test_a_scenario_that_makes_no_sense_is_refused(
@@ -195,6 +214,67 @@ def test_a_scenario_that_makes_no_sense_is_refused(
     with pytest.raises(ValidationError) as refused:
         scenario(*steps)
     assert message in str(refused.value)
+
+
+def test_the_name_and_the_duration_are_checked() -> None:
+    for change in ({"scenario": "a b"}, {"duration": "168h1s"}, {"duration": 0}):
+        with pytest.raises(ValidationError):
+            Scenario.model_validate(
+                {"scenario": "nightly", "duration": 60, "steps": [step(at=0)], **change}
+            )
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ("scenario: a\n\tb: 1", "invalid YAML at line 2, column 1: found character"),
+        ("duration: 1h\nduration: 2h", "line 2, column 1: 'duration' is given twice"),
+        # A forgotten dash: the first step would vanish.
+        ("steps:\n  - at: 1m\n    for: 5s\n    at: 2m\n", "line 4, column 5: 'at' is given twice"),
+        ("scenario: 2026-02-30", "a date that does not exist; quote it"),
+        ('scenario: !!timestamp "x"', "quote it"),
+        ('scenario: !!bool "x"', "quote it"),
+        ('scenario: !!int ""', "quote it"),
+        ("[" * 5000, "nested too deeply"),
+        ("a: \x00", "invalid YAML"),
+    ],
+)
+def test_what_is_not_yaml_is_refused_with_its_place(text: str, message: str) -> None:
+    with pytest.raises(ScenarioSyntaxError) as refused:
+        parse_scenario(text)
+    assert message in str(refused.value)
+
+
+def test_a_step_can_be_written_once_and_used_again() -> None:
+    text = """\
+scenario: nightly
+duration: 1h
+steps:
+  - &drop {at: 1m, targets: all, action: disconnect, for: 5s}
+  - {<<: *drop, at: 2m}
+"""
+    assert [s.at for s in parse_scenario(text).steps] == [60, 120]
+
+
+def test_every_step_that_does_not_fit_is_named() -> None:
+    found = checked(
+        step(at="01:00:00"),
+        step(at="59m45s", targets=["left"]),
+        step(at=0, targets=["right"], repeat={"every": "20m", "times": 4}),
+        step(at=0, targets=["lobby"], action="restart", **{"for": None}, repeat=FOUR_TIMES),
+        step(at="59m50s", action="stall", repeat={"every": "10m"}),
+        step(at=0, targets=["nope"]),
+    )
+    assert codes(found) == [
+        *((f"steps.{index}.at", "too_late") for index in range(5)),
+        ("steps.5.targets.0", "unknown_target"),
+    ]
+    assert [problem["message"] for problem in found["problems"]][:4] == [
+        "starts at 01:00:00; the scenario ends at 01:00:00",
+        "ends at 01:00:15; the scenario ends at 01:00:00",
+        "ends at 01:00:30; the scenario ends at 01:00:00",
+        "ends at 01:00:00; the scenario ends at 01:00:00",
+    ]
 
 
 def test_a_scenario_cannot_fire_without_end() -> None:
@@ -309,6 +389,47 @@ cameras:
     assert checked(step(targets=["pair/b"]), stack=clocked)["ok"]
 
 
+def test_streams_that_have_a_publisher_of_their_own_stop_alone() -> None:
+    stack = """\
+version: 2
+cameras:
+  - id: cam
+    sensors: [{id: a, source: "rtsp://10.0.0.1/a"}, {id: b, source: "rtsp://10.0.0.1/b"}]
+    streams:
+      - {name: a, sensor: a, network: {}}
+      - {name: a2, sensor: a, network: {}}
+      - {name: low, sensor: a, source: "rtsp://10.0.0.1/low"}
+      - {name: b, sensor: b}
+  - id: one
+    sensors: [{id: s, source: a.mp4}]
+    streams: [{name: main, sensor: s}, {name: sub, sensor: s, mode: transcode}]
+  - id: two
+    sensors: [{id: s, source: a.mp4}]
+    streams: [{name: main, sensor: s}]
+scenes: [{id: yard, cameras: [one, two]}]
+"""
+    for target in ("cam/low", "cam/b", "one/main", "one/sub"):
+        assert checked(step(targets=[target]), stack=stack)["ok"], target
+    found = checked(step(targets=["cam/a"]), stack=stack)
+    assert "cam/a cannot stop alone: cam/a2 would" in found["problems"][0]["message"]
+    # A faulted copy has its own link, whatever publishes the stream.
+    assert checked(step(targets=["cam/a"], action="stall"), stack=stack)["ok"]
+
+    # The rule is the one the engine groups its publishers by.
+    model = StackV2.model_validate(yaml.safe_load(stack))
+    served = {camera.name: camera for camera in to_v1(model).cameras}
+    for camera in model.cameras:
+        for stream in camera.streams:
+            spec = served[camera.stream_path(stream)]
+            shared = [
+                other.name
+                for other in camera.streams
+                if other is stream
+                or (spec.sensor and served[camera.stream_path(other)].sensor == spec.sensor)
+            ]
+            assert [other.name for other in model.published_with(camera, stream)] == shared
+
+
 def test_two_steps_cannot_act_on_one_stream_at_once() -> None:
     found = checked(
         step(at=0, **{"for": "2m"}),
@@ -396,9 +517,9 @@ def test_the_api_checks_a_scenario(engine: Controller) -> None:
         for text, path in (
             (SCENARIO.replace("30s", "soon"), "steps.0.for"),
             ("steps: [", ""),
+            ("", ""),
             ("just text", ""),
             ("scenario: 2026-02-30", ""),
-            ("[" * 5000, ""),
             (ALIASES + SCENARIO.replace("[lobby]", "[*j]"), "steps.0.targets"),
         ):
             answer = client.post("/api/v2/scenarios/check", json={"text": text})
@@ -425,33 +546,70 @@ def test_a_copy_whose_stream_is_down_is_a_problem(
 def test_the_command_checks_a_file(
     engine: Controller, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    server = ControlServer(engine)
     file = tmp_path / "nightly.yaml"
     file.write_text(SCENARIO, encoding="utf-8")
     monkeypatch.setenv("COLUMNS", "200")
-    where = ["-c", str(tmp_path / "cameras.yaml")]
+
+    def run(*options: str, path: Path = file) -> Result:
+        config = str(tmp_path / "cameras.yaml")
+        return CliRunner().invoke(app, ["scenario", "check", str(path), "-c", config, *options])
+
+    server = ControlServer(engine)
     try:
         server.start()
         engine.publish_discovery(server.endpoint)
+
+        refused = run()
+        assert refused.exit_code == 1, refused.output
+        row = next(line for line in refused.output.splitlines() if "disconnect" in line)
+        assert row.split() == (
+            ["1", "00:05:00", "disconnect", "00:00:30", "2", "lobby/main,", "lobby/sub"]
+        )
+        assert "nightly (01:00:00) cannot run on this engine" in refused.output
+        assert "step 1: not running" in refused.output
+        as_json = run("--json")
+        assert as_json.exit_code == 1
+        assert codes(json.loads(as_json.output)) == [("steps.0.targets", "not_running")]
+
+        state = {"status": "running", "network": None}
+        with monkeypatch.context() as patch:
+            patch.setattr(V2Views, "stream_state", lambda *a: state)
+            passed = run()
+            assert passed.exit_code == 0, passed.output
+            assert "can run on this engine" in passed.output
+            assert json.loads(run("--json").output)["ok"] is True
+
+        # Steps count from one, as in the messages.
+        file.write_text(SCENARIO.replace("30s", "soon") + "  - {at: 1m}\n", encoding="utf-8")
+        invalid = run()
+        assert invalid.exit_code == 1
+        assert "  - step 1, for: a time is written" in invalid.output
+        assert "  - step 2, targets: Field required" in invalid.output
+        file.write_text("steps: 4\nsteps: 5\n", encoding="utf-8")
+        assert "  - invalid YAML at line 2, column 1: 'steps' is given twice" in run().output
+
+        assert "cannot read" in run(path=tmp_path / "missing.yaml").output
+        file.write_bytes(b"\xff\xfe\x00")
+        unreadable = run()
+        assert unreadable.exit_code == 1 and "cannot read" in unreadable.output
+
+        file.write_text(SCENARIO, encoding="utf-8")
+        monkeypatch.setattr("vcam.control_api.CAPABILITIES", ["cameras", "v2-writes"])
+        assert "does not offer 'scenarios'" in run().output
+    finally:
+        server.stop()
+
+
+def test_the_client_says_why_a_file_is_refused(engine: Controller) -> None:
+    server = ControlServer(engine)
+    try:
+        server.start()
         client = ControlClientV2.connect(server.endpoint, token=engine.token)
+        assert client.check_scenario(SCENARIO)["scenario"] == "nightly"
         with pytest.raises(ControlClientError) as refused:
             client.check_scenario("steps: 4")
         assert refused.value.code == "validation_failed"
-
-        result = CliRunner().invoke(app, ["scenario", "check", str(file), *where])
-        assert result.exit_code == 1, result.output
-        assert "lobby/main, lobby/sub" in result.output
-        assert "nightly (01:00:00) cannot run on this engine" in result.output
-        assert "step 1: not running" in result.output
-
-        monkeypatch.setattr("vcam.control_scenarios.check", lambda *a: checked(step()))
-        result = CliRunner().invoke(app, ["scenario", "check", str(file), *where])
-        assert result.exit_code == 0, result.output
-        assert "can run on this engine" in result.output
-
-        file.write_text(SCENARIO.replace("30s", "soon"), encoding="utf-8")
-        result = CliRunner().invoke(app, ["scenario", "check", str(file), *where])
-        assert result.exit_code == 1
-        assert "a time is written" in result.output
+        paths = [error["path"] for error in refused.value.details["errors"]]
+        assert paths == ["scenario", "duration", "steps"]
     finally:
         server.stop()

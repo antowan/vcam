@@ -24,6 +24,7 @@ from pydantic import (
     model_validator,
 )
 
+from .errors import ConfigError
 from .model_v2 import CameraV2, StackV2, StreamSpec
 from .models import CAMERA_NAME_RE
 from .netfaults import NetworkFaults
@@ -32,7 +33,9 @@ MAX_DURATION = 7 * 86_400.0
 #: Steps as written, and steps as fired once their repeats are counted.
 MAX_STEPS = 1_000
 MAX_FIRINGS = 5_000
+#: Targets of one step, and of all steps together.
 MAX_TARGETS = 1_000
+MAX_ALL_TARGETS = 5_000
 
 _CLOCK_RE = re.compile(r"(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:\.\d+)?)")
 _UNITS_RE = re.compile(
@@ -146,13 +149,18 @@ class Step(BaseModel):
                 raise ValueError(
                     f"{target[:80]!r} is not the ID of a camera or scene, or camera/stream"
                 )
-        return value
+        return list(dict.fromkeys(value))
 
     @model_validator(mode="after")
     def _check_action(self) -> Step:
         if self.action is Action.NETWORK:
             faults = self.faults
-            if faults is None or not (faults.shapes_packets or faults.outage is not None):
+            if faults is not None and faults.outage is not None:
+                # Its cycle does not start with the step, so no two runs would be alike.
+                raise ValueError(
+                    "a step takes no `outage`: use the stall or reset action, with `repeat`"
+                )
+            if faults is None or not faults.shapes_packets:
                 raise ValueError("a network step needs `faults`, with at least one fault")
         elif self.faults is not None:
             raise ValueError(f"`faults` goes with the network action, not {self.action.value}")
@@ -183,24 +191,12 @@ class Scenario(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _check_times(self) -> Scenario:
-        total = 0
-        for number, step in enumerate(self.steps, 1):
-            if step.at >= self.duration:
-                raise ValueError(
-                    f"step {number} starts at {show_time(step.at)}, "
-                    f"but the scenario ends at {show_time(self.duration)}"
-                )
-            # Counted before any list is made: `every: 1s` over a week is long.
-            total += self._count(step)
-            if total > MAX_FIRINGS:
-                raise ValueError(f"the steps fire more than {MAX_FIRINGS} times in all")
-            start, end = self.firings(step)[-1]
-            if end > self.duration or start >= self.duration:
-                raise ValueError(
-                    f"step {number} ends at {show_time(end)}, "
-                    f"but the scenario ends at {show_time(self.duration)}"
-                )
+    def _check_size(self) -> Scenario:
+        # Counted before any list is made: `every: 1s` over a week is long.
+        if sum(self._count(step) for step in self.steps) > MAX_FIRINGS:
+            raise ValueError(f"the steps fire more than {MAX_FIRINGS} times in all")
+        if sum(len(step.targets) for step in self.steps if step.targets != "all") > MAX_ALL_TARGETS:
+            raise ValueError(f"the steps have more than {MAX_ALL_TARGETS} targets in all")
         return self
 
     def _count(self, step: Step) -> int:
@@ -219,7 +215,7 @@ class Scenario(BaseModel):
         if step.action is Action.RESTART:
             length = 0.0
         elif step.duration is None:
-            length = self.duration - step.at
+            length = max(0.0, self.duration - step.at)
         else:
             length = step.duration
         every = step.repeat.every if step.repeat is not None else 0.0
@@ -227,9 +223,48 @@ class Scenario(BaseModel):
         return [(round(start, 3), round(start + length, 3)) for start in starts]
 
 
+class ScenarioSyntaxError(ConfigError):
+    """The text is not YAML, or says one thing twice."""
+
+
+class _Loader(yaml.SafeLoader):
+    """YAML that refuses a key given twice, of which the plain loader keeps the last.
+
+    A step whose ``-`` was forgotten is such a case: it would vanish.
+    """
+
+    def compose_mapping_node(self, anchor: Any) -> yaml.MappingNode:
+        node = super().compose_mapping_node(anchor)
+        seen: set[str] = set()
+        for key, _ in node.value:
+            if isinstance(key, yaml.ScalarNode):
+                if key.value in seen:
+                    raise yaml.composer.ComposerError(
+                        None, None, f"{key.value[:40]!r} is given twice", key.start_mark
+                    )
+                seen.add(key.value)
+        return node
+
+
 def parse_scenario(text: str) -> Scenario:
-    """Read a scenario file; raises ``yaml.YAMLError`` or ``ValidationError``."""
-    return Scenario.model_validate(yaml.safe_load(text))
+    """Read a scenario file; raises :class:`ScenarioSyntaxError` or ``ValidationError``."""
+    try:
+        data = yaml.load(text, _Loader)
+    except yaml.MarkedYAMLError as exc:
+        mark = exc.problem_mark
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ScenarioSyntaxError(f"invalid YAML{where}: {exc.problem}") from exc
+    except yaml.YAMLError as exc:
+        raise ScenarioSyntaxError("invalid YAML") from exc
+    except RecursionError as exc:
+        raise ScenarioSyntaxError("invalid YAML: nested too deeply") from exc
+    except (ValueError, LookupError, AttributeError, TypeError, OverflowError) as exc:
+        # What the loader raises for a value it recognizes and cannot make.
+        raise ScenarioSyntaxError(
+            "invalid YAML: a value is not what it looks like, such as a date that does not exist; "
+            "quote it"
+        ) from exc
+    return Scenario.model_validate(data)
 
 
 @dataclass(frozen=True)
@@ -248,23 +283,21 @@ Target = tuple[str, str]
 """A camera's ID and a stream's name."""
 
 
-def _published_together(camera: CameraV2, stream: StreamSpec, clocked: bool) -> list[str]:
-    """The streams that stop when ``stream`` does, itself included.
+@dataclass(frozen=True)
+class PlannedStep:
+    """One step of the file: the streams it acts on, and when it starts and ends."""
 
-    Outside a clock, the streams of one sensor come from one program
-    (:func:`vcam.model_v2.to_v1`), and a capture's re-encoded streams read its
-    exact one.
-    """
-    if clocked or stream.source is not None:
-        return [stream.name]
-    exact = camera.is_exact(stream)
-    return [
-        other.name
-        for other in camera.streams
-        if other.sensor == stream.sensor
-        and other.source is None
-        and (exact or not camera.is_exact(other))
-    ]
+    action: Action
+    targets: list[Target]
+    firings: list[tuple[float, float]]
+
+
+@dataclass(frozen=True)
+class Checked:
+    """What a scenario does on one engine. It can run there if it has no problem."""
+
+    steps: list[PlannedStep]
+    problems: list[Problem]
 
 
 class _Check:
@@ -281,31 +314,24 @@ class _Check:
         self.scenes = {scene.id: scene for scene in stack.scenes}
         self._found: list[tuple[int, Problem]] = []
 
-    def run(self) -> list[dict[str, Any]]:
+    def run(self) -> Checked:
         planned = []
         for index, step in enumerate(self.scenario.steps):
             targets = list(dict.fromkeys(self._targets(index, step)))
             self._check_streams(index, step, targets)
+            self._check_end(index, step)
             planned.append(targets)
         self._check_overlaps(planned)
-        return [
-            {
-                "action": step.action.value,
-                "targets": ["/".join(target) for target in targets],
-                "firings": [
-                    {"at": start, "until": end} for start, end in self.scenario.firings(step)
-                ],
-            }
+        steps = [
+            PlannedStep(step.action, targets, self.scenario.firings(step))
             for step, targets in zip(self.scenario.steps, planned, strict=True)
         ]
+        # In the order of the file.
+        self._found.sort(key=lambda found: found[0])
+        return Checked(steps, [problem for _, problem in self._found])
 
     def _problem(self, index: int, field: str, code: str, message: str) -> None:
         self._found.append((index, Problem(f"steps.{index}.{field}", code, message)))
-
-    @property
-    def problems(self) -> list[Problem]:
-        """In the order of the file."""
-        return [problem for _, problem in sorted(self._found, key=lambda found: found[0])]
 
     def _targets(self, index: int, step: Step) -> Iterator[Target]:
         if step.targets == "all":
@@ -360,11 +386,10 @@ class _Check:
                 down.append(f"{label} ({status})")
             if copy:
                 continue
-            clocked = self.stack.clock_of(camera) != "none"
             others = [
-                f"{camera_id}/{other}"
-                for other in _published_together(camera, stream, clocked)
-                if (camera_id, other) not in chosen
+                f"{camera_id}/{other.name}"
+                for other in self.stack.published_with(camera, stream)
+                if (camera_id, other.name) not in chosen
             ]
             if others:
                 self._problem(
@@ -383,6 +408,18 @@ class _Check:
         if down:
             what = "faulted copy not running" if copy else "not running"
             self._problem(index, "targets", "not_running", f"{what}: {', '.join(down)}")
+
+    def _check_end(self, index: int, step: Step) -> None:
+        """A step must fit in the scenario, each time it fires."""
+        last = self.scenario.duration
+        start, end = self.scenario.firings(step)[-1]
+        if step.at >= last:
+            message = f"starts at {show_time(step.at)}"
+        elif start >= last or end > last:
+            message = f"ends at {show_time(end)}"
+        else:
+            return
+        self._problem(index, "at", "too_late", f"{message}; the scenario ends at {show_time(last)}")
 
     def _check_overlaps(self, planned: list[list[Target]]) -> None:
         """Two steps cannot act on one stream, or on one faulted copy, at one time."""
@@ -417,20 +454,10 @@ def check(
     scenario: Scenario,
     stack: StackV2,
     status: Callable[[CameraV2, StreamSpec, bool], str],
-) -> dict[str, Any]:
+) -> Checked:
     """What ``scenario`` does on the cameras of ``stack``, and why it could not run.
 
     ``status`` gives the status of a stream, or of its faulted copy when its
-    last argument is true. ``steps`` lists, for each step of the file, the
-    streams it acts on and every time it fires.
+    last argument is true.
     """
-    checked = _Check(scenario, stack, status)
-    steps = checked.run()
-    problems = checked.problems
-    return {
-        "scenario": scenario.scenario,
-        "duration": scenario.duration,
-        "ok": not problems,
-        "problems": [problem.as_dict() for problem in problems],
-        "steps": steps,
-    }
+    return _Check(scenario, stack, status).run()

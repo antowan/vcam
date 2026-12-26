@@ -22,6 +22,7 @@ from .control_cli import (
     connect,
     console,
 )
+from .control_client import ControlClientError
 from .scenario import show_time
 
 scenario_app = typer.Typer(
@@ -51,7 +52,12 @@ def scenario_check(
     v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
     with _handled():
         v2.require("scenarios")
-        found = v2.check_scenario(text)
+        try:
+            found = v2.check_scenario(text)
+        except ControlClientError as exc:
+            if exc.code != "validation_failed":
+                raise
+            raise _fail(_refusal(exc)) from exc
     if as_json:
         _emit(found)
     else:
@@ -85,7 +91,20 @@ def print_check(found: dict[str, Any]) -> None:
         console.print(f"  - {escape(_where(problem))}: {escape(problem['message'])}")
 
 
-def _where(problem: dict[str, Any]) -> str:
-    """``step 2`` for ``steps.1.targets.0``: the file counts from one here, as messages do."""
+def _refusal(exc: ControlClientError) -> str:
+    """Every reason why the file is not a scenario, one a line."""
+    lines = [str(exc)]
+    for error in _rows(exc.details.get("errors")):
+        where = _where(error, field=True)
+        message = str(error["message"]).removeprefix("Value error, ")
+        lines.append(f"  - {where}: {message}" if where else f"  - {message}")
+    return "\n".join(lines)
+
+
+def _where(problem: dict[str, Any], *, field: bool = False) -> str:
+    """``step 2`` for ``steps.1.for``, or ``step 2, for``: a person counts from one."""
     parts = str(problem["path"]).split(".")
-    return f"step {int(parts[1]) + 1}"
+    if parts[0] != "steps" or len(parts) < 2:
+        return ".".join(parts)
+    rest = ".".join(parts[2:])
+    return f"step {int(parts[1]) + 1}" + (f", {rest}" if field and rest else "")
