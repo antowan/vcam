@@ -15,7 +15,8 @@ from vcam.commands import ClockCommand
 from vcam.config import parse_stack_text, replays_to_cameras
 from vcam.config_store import ConfigDocument, ConfigStore
 from vcam.control import Controller
-from vcam.control_v2 import camera_document, impact, merge_patch, moved_streams, replace_node
+from vcam.control_v2 import camera_document, impact, merge_patch, replace_node, stream_places
+from vcam.errors import SupervisorError
 from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack
 from vcam.probe import MediaInfo
@@ -1138,18 +1139,50 @@ def test_a_stop_follows_a_capture_camera() -> None:
         return StackV2.model_validate(document)
 
     program, sub = (8600, "gate/cam"), (8554, "gate/sub")
-    moved = moved_streams(stack(8600), stack(8700, path="small"), (8554, 8555))
-    assert moved == {program: {(8700, "gate/cam")}, sub: {(8555, "small")}}
+    before = stream_places(stack(8600), 8554)
+    after = stream_places(stack(8700, path="small"), 8555)
+    assert moved_holds({program}, before, after) == {(8700, "gate/cam")}
+    assert moved_holds({sub}, before, after) == {(8555, "small")}
     # The exact stream becomes a re-encoded one: the program plays on for both.
-    after = stack(8600)
-    after.cameras[0].streams[0].video = after.cameras[0].streams[1].video
-    moved = moved_streams(stack(8600), after, (8554, 8554))
-    assert moved == {program: {program, (8554, "gate/main")}, sub: {sub}}
+    both = stack(8600)
+    both.cameras[0].streams[0].video = both.cameras[0].streams[1].video
+    after = stream_places(both, 8554)
+    assert moved_holds({program}, before, after) == {program, (8554, "gate/main")}
+    assert moved_holds({program, (8554, "gate/main")}, after, before) == {program}
 
 
 def test_a_stop_stays_with_its_stream_not_with_the_place_it_leaves() -> None:
+    def places(**paths: str) -> dict[tuple[str, str, str], tuple[int, str]]:
+        return {("stream", camera, "main"): (8554, path) for camera, path in paths.items()}
+
     a, b, c = (8554, "a"), (8554, "b"), (8554, "c")
-    assert moved_holds({a}, {a: {b}, b: {a}}) == {b}
-    assert moved_holds({a, b}, {a: {b}, b: {a}}) == {a, b}
-    assert moved_holds({a}, {b: {a}}) == set(), "a was removed, and b took its place"
-    assert moved_holds({a, c}, {a: {b}}) == {b, c}, "nothing is known of c: it did not move"
+    before, swapped = places(one="a", two="b"), places(one="b", two="a")
+    assert moved_holds({a}, before, swapped) == {b}
+    assert moved_holds({a, b}, before, swapped) == {a, b}
+    assert moved_holds({a}, before, places(two="a")) == set(), "one is gone: two took its place"
+    assert moved_holds({a, c}, before, places(one="b")) == {b, c}, "nothing is known of c"
+    assert moved_holds({a}, before, {}) == {a}
+
+
+def test_a_stop_follows_a_change_that_is_retried_after_it_failed(
+    tmp_path, monkeypatch, media
+) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    runtime = owner.supervisor
+    runtime.held_keys = {(8554, "front/main")}
+    with _client(owner) as client, monkeypatch.context() as patch:
+
+        def refused(*args: object, **kwargs: object) -> None:
+            raise SupervisorError("refused")
+
+        patch.setattr(runtime, "_apply", refused)
+        accepted = client.patch("cameras/front", json={"port": 8600}).json()
+        runtime._drain_commands()
+        operation = client.get(f"operations/{accepted['id']}").json()
+        assert operation["status"] == "failed" and operation["config_persisted"]
+        assert runtime.held_keys == {(8554, "front/main")}
+    with _client(owner) as client:
+        plan = client.post("config/reload").json()
+        body = {"plan_id": plan["plan_id"], "allow_disruption": True}
+        _applied(owner, client, client.post("config/apply", json=body))
+    assert runtime.held_keys == {(8600, "front/main")}

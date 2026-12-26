@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
 from .capture_host import LinkFault
 from .models import CameraStack
 from .picture import PictureEffect
-from .reconcile import CameraKey, MediaAdmission
+from .reconcile import CameraKey, MediaAdmission, Places
 
 
 @dataclass
@@ -52,9 +52,10 @@ class ApplyCommand:
     stack: CameraStack
     full: bool = False
     before_apply: Callable[[], None] | None = None
-    moved: Mapping[CameraKey, Collection[CameraKey]] = field(default_factory=dict)
-    """Where streams and capture programs are served from now on, by where they were:
-    what is stopped stays stopped there."""
+    renamed: tuple[CameraKey, CameraKey] | None = None
+    places: Places = field(default_factory=dict)
+    """Where ``stack`` serves each stream, when streams have an identity of their
+    own (version 2): what is stopped stays stopped where it moves to."""
     admission: MediaAdmission | None = None
     future: Future = field(default_factory=Future)
 

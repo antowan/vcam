@@ -37,7 +37,7 @@ from .model_v2 import (
     network_copies,
 )
 from .models import AuthSpec, CameraSpec, CameraStack, SimulationSpec, StreamMode, VideoSettings
-from .reconcile import CameraKey, ChangePlan, Rejection, capture_memory
+from .reconcile import CameraKey, ChangePlan, Places, Rejection, capture_memory
 from .sources import (
     display_source,
     is_capture_source,
@@ -857,38 +857,25 @@ def input_document(
     return saved
 
 
-def moved_streams(
-    before: StackV2, after: StackV2, ports: tuple[int, int]
-) -> dict[CameraKey, set[CameraKey]]:
-    """Where each stream of ``before`` is served in ``after``, by where it was.
+def stream_places(stack: StackV2, port: int) -> Places:
+    """Where the runtime serves each stream and capture program of ``stack``.
 
-    A stream is known by its camera's ID and its name, a capture program by
-    its camera and its sensor. The keys are the runtime's: the port and path
-    of a stream, the capture port and ``camera/sensor`` of a program, which is
-    also what plays the sensor's exact stream. A program can so lead to two
-    keys, when its exact stream becomes a re-encoded one beside it. ``ports``
-    are the default RTSP ports before and after.
+    A stream is known by its camera's ID and its name, a program by its camera
+    and its sensor. The program is also what plays the sensor's exact stream.
+    ``port`` is the default RTSP port, which the command line may have set.
     """
-
-    def places(stack: StackV2, port: int) -> dict[tuple[str, str, str], CameraKey]:
-        found: dict[tuple[str, str, str], CameraKey] = {}
-        for camera in stack.cameras:
-            for stream in camera.streams:
-                program = (stack.captures.port, f"{camera.id}/{stream.sensor}")
-                if camera.kind == "capture":
-                    found["sensor", camera.id, stream.sensor] = program
-                found["stream", camera.id, stream.name] = (
-                    program
-                    if camera.is_exact(stream)
-                    else (camera.port or port, camera.stream_path(stream))
-                )
-        return found
-
-    old, new = places(before, ports[0]), places(after, ports[1])
-    moved: dict[CameraKey, set[CameraKey]] = {}
-    for identity in old.keys() & new.keys():
-        moved.setdefault(old[identity], set()).add(new[identity])
-    return moved
+    places: dict[tuple[str, str, str], CameraKey] = {}
+    for camera in stack.cameras:
+        for stream in camera.streams:
+            program = (stack.captures.port, f"{camera.id}/{stream.sensor}")
+            if camera.kind == "capture":
+                places["program", camera.id, stream.sensor] = program
+            places["stream", camera.id, stream.name] = (
+                program
+                if camera.is_exact(stream)
+                else (camera.port or port, camera.stream_path(stream))
+            )
+    return places
 
 
 def changed_inputs(before: StackV2, after: StackV2) -> dict[str, str]:

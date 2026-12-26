@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     from .replay_source import ReplayTrack
 
 CameraKey = tuple[int, str]
+#: Where each stream or capture program is served, by what it is in a version 2
+#: configuration: ``("stream", camera, name)`` or ``("program", camera, sensor)``.
+Places = Mapping[tuple[str, str, str], CameraKey]
 
 
 def camera_key(stack: CameraStack, camera: CameraSpec) -> CameraKey:
@@ -34,14 +37,17 @@ def enabled_by_key(stack: CameraStack) -> dict[CameraKey, CameraSpec]:
     return {camera_key(stack, camera): camera for camera in stack.enabled_cameras}
 
 
-def moved_holds(
-    held: Collection[CameraKey], moved: Mapping[CameraKey, Collection[CameraKey]]
-) -> set[CameraKey]:
-    """What is stopped once streams have ``moved``: a stop follows its stream.
+def moved_holds(held: Collection[CameraKey], before: Places, after: Places) -> set[CameraKey]:
+    """What is stopped once streams move from ``before`` to ``after``: a stop follows its stream.
 
-    A place that a moved stream takes over is that stream's from now on: the
-    stop of whatever was there before does not apply to it.
+    A place that a stream moves to is that stream's from now on: the stop of
+    whatever was there before does not apply to it. One place can lead to two,
+    when the exact stream of a capture program becomes a re-encoded one beside
+    the program. A stop of something that is not in both stays where it is.
     """
+    moved: dict[CameraKey, set[CameraKey]] = {}
+    for identity in before.keys() & after.keys():
+        moved.setdefault(before[identity], set()).add(after[identity])
     taken = {key for keys in moved.values() for key in keys}
     kept = {key for key in held if key not in moved and key not in taken}
     return kept.union(*(moved[key] for key in held if key in moved))

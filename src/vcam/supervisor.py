@@ -13,7 +13,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,6 +64,7 @@ from .processes import DevicePublisher, FilePublisher, LivePublisher, ManagedPro
 from .reconcile import (
     CameraKey,
     MediaAdmission,
+    Places,
     camera_key,
     capture_memory_rejections,
     enabled_by_key,
@@ -295,6 +296,8 @@ class Supervisor:
         self.on_ready = on_ready
         self.allow_empty = allow_empty
         self.held_keys: set[CameraKey] = set()
+        # Where the served stack has each stream, so that a stop follows it.
+        self.places: Places = {}
         # Clocks stopped on request; like held cameras, they stay stopped
         # across engine restarts until started again.
         self.held_groups: set[str] = set()
@@ -1023,8 +1026,10 @@ class Supervisor:
             return self._switch_picture(command)
         if command.before_apply is not None:
             command.before_apply()
+        if command.renamed and command.renamed[0] in self.held_keys:
+            self.held_keys.add(command.renamed[1])
         return self._apply(
-            command.stack, full=command.full, moved=command.moved, admission=command.admission
+            command.stack, full=command.full, places=command.places, admission=command.admission
         )
 
     def _engine_stop(self) -> None:
@@ -1304,17 +1309,18 @@ class Supervisor:
         stack: CameraStack,
         *,
         full: bool,
-        moved: Mapping[CameraKey, Collection[CameraKey]] | None = None,
+        places: Places | None = None,
         admission: MediaAdmission | None = None,
     ) -> dict[str, Any]:
         stack = CameraStack.model_validate(stack.model_dump())
 
         def update_holds() -> None:
             # Only once the change is accepted: a refused apply keeps every hold.
-            self.held_keys = moved_holds(self.held_keys, moved or {}) & (
+            self.held_keys = moved_holds(self.held_keys, self.places, places or {}) & (
                 {camera_key(stack, c) for c in stack.enabled_cameras}
                 | {(r.port, r.name) for r in stack.enabled_replays if r.capture}
             )
+            self.places = places or {}
             self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
 
         if self.engine_state == "failed":

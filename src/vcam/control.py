@@ -69,9 +69,9 @@ from .control_v2 import (
     impact,
     input_document,
     merge_patch,
-    moved_streams,
     plain,
     replace_node,
+    stream_places,
     validation_errors,
 )
 from .errors import ConfigError, SupervisorError, VcamError
@@ -94,6 +94,7 @@ from .reconcile import (
     CameraKey,
     ChangePlan,
     MediaAdmission,
+    Places,
     camera_key,
     check_listeners,
     file_stamp,
@@ -686,6 +687,7 @@ class Controller:
                 document = self.store.read()
                 if document.revision == revision:
                     self._desired_text = document.text
+        supervisor.places = self._places(self._desired_text, self.target_stack)
         self._launch_declared = declared or self.target_stack
         self._snapshot: dict[str, Any] = {}
         self._readiness = _PathReadiness()
@@ -1593,6 +1595,13 @@ class Controller:
 
         return self._admitted_write(prepare, lambda: self._reuse(idempotency_key, kind, payload))
 
+    @staticmethod
+    def _places(text: str | None, target: CameraStack) -> Places:
+        """Where ``target`` serves each stream; a version 1 camera is only its port and name."""
+        if text is None or text_version(text) != 2:
+            return {}
+        return stream_places(declared_v2(text, target), target.server.rtsp_port)
+
     def _commit_and_apply(
         self,
         kind: str,
@@ -1680,21 +1689,17 @@ class Controller:
         def applied() -> None:
             self.applied_revision = revision
 
-        # A version 1 camera has no identity but its port and name.
-        moved: dict[CameraKey, set[CameraKey]] = {}
-        if text_version(desired) == 2:
-            after = declared_v2(desired, target)
-            ports = (self.target_stack.server.rtsp_port, target.server.rtsp_port)
-            moved = moved_streams(self._declared_v2(), after, ports)
-        elif kind == "camera.update" and len(plan.removed) == len(plan.added) == 1:
-            moved = {plan.removed[0]: {plan.added[0]}}
+        renamed = None
+        if kind == "camera.update" and len(plan.removed) == len(plan.added) == 1:
+            renamed = (plan.removed[0], plan.added[0])
         return self._submit(
             operation,
             ApplyCommand(
                 target,
                 full=full,
                 before_apply=commit_on_owner,
-                moved=moved,
+                renamed=renamed,
+                places=self._places(desired, target),
                 admission=admission,
             ),
             idempotency_key,
