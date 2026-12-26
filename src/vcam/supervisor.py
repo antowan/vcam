@@ -526,7 +526,11 @@ class Supervisor:
         )
 
     def _capture_period(self, replay: ReplaySpec) -> float | None:
-        """A capture's own loop length, cached while the files are unchanged."""
+        """A capture's own loop length, cached while the files are unchanged.
+
+        While a file cannot be read, the last length read, which the rest of the
+        scene plays: the capture server serves the capture once it is back.
+        """
         from .replay_source import load
         from .replay_timeline import scene_loop_length
 
@@ -540,8 +544,11 @@ class Supervisor:
                 self._capture_periods[key] = scene_loop_length(source)
         except (VcamError, OSError, ValueError) as exc:
             logger.warning("%s: cannot read the capture: %s", replay.name, exc)
-            return None
-        period = self._capture_periods[key]
+            files = (replay.source, replay.sdp)
+            known = [p for key, p in self._capture_periods.items() if key[:2] == files]
+            return known[-1] if known and known[-1] > 0 else None
+        # The last one read stays last: it is the one the scene plays.
+        period = self._capture_periods[key] = self._capture_periods.pop(key)
         return period if period > 0 else None
 
     def _scene_timeline(self, name: str) -> tuple[int, float] | None:
@@ -1233,6 +1240,9 @@ class Supervisor:
             if action == "start":
                 self.held_keys.discard(key)
             raise LookupError(f"capture {key[1]!r} on port {key[0]} is not being served")
+        assert isinstance(replay.process, CaptureProgram)
+        # Starting a capture that is served leaves its readers alone.
+        renew = action == "restart" or replay.process.report()["state"] in ("stopped", "failed")
         if action in {"stop", "restart"}:
             self.held_keys.add(key)
             replay.process.held = True
@@ -1240,9 +1250,10 @@ class Supervisor:
         if action in {"start", "restart"}:
             self.held_keys.discard(key)
             replay.process.held = False
+            if renew:
+                replay.process.renew()
             self._start_replay(replay)
             self._wait_for_captures({key[1]})
-        assert isinstance(replay.process, CaptureProgram)
         return {"capture": {"port": key[0], "name": key[1]}, **replay.process.report()}
 
     def _member_action(

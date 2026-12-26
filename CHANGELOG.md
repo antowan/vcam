@@ -80,6 +80,14 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   played; thumbnails, measures and scenarios of these streams failed. A
   faulted copy read its stream at the address of the file, and never played. A
   camera sent back as it was read got the command line's port in the file.
+- **`restart` on a capture camera restarts its exact stream.** It answered
+  `running` and changed nothing: the readers stayed on the old playback. They
+  are now disconnected, and the capture is loaded again and played from the
+  start. A `stop` followed at once by a `start` had the same defect (#194).
+- **A capture that could not be loaded is served once it can be.** When its file
+  was missing for a moment (a volume not mounted yet), the stream stayed
+  `failed` until someone restarted it. The engine now looks at the file again,
+  at least every 30 seconds (#195).
 - **MediaMTX killed in the middle of an answer to the engine no longer stops
   the engine**: the engine restarts it, as after any other crash.
 - **A reader that vanishes leaves the engine's own RTSP port.** One over UDP
