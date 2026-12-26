@@ -63,7 +63,7 @@ given twice in one step is refused: most often, the `-` of the next step is miss
 | `stall` | Nothing comes any more, and connections stay open | The faulted copy |
 | `reset` | Connections are reset, and new ones refused | The faulted copy |
 | `black` | A black picture | The picture of the stream |
-| `noise` | A picture covered with noise | The picture of the stream |
+| `noise` | A strong grain over the picture, the same on every frame | The picture of the stream |
 | `freeze` | The last picture, held | The picture of the stream |
 | `degrade` | A picture made of large blocks | The picture of the stream |
 

@@ -46,9 +46,10 @@ class PictureEffect(str, Enum):
 #: The filters of each effect, off, and the commands that turn it on and off.
 #: ``{n}`` tells the outputs of one ffmpeg apart, ``{block}`` is the size of a
 #: block. The freeze keeps the brightest of each pixel and what it was: with no
-#: decay and a black input, that is the last picture.
+#: decay and a black input, that is the last picture. The grain is the same on
+#: every frame: encoders wipe one that moves, or send ten times their bitrate.
 _FILTERS: dict[PictureEffect, str] = {
-    PictureEffect.NOISE: "noise@noise{n}=alls=100:allf=t:enable=0",
+    PictureEffect.NOISE: "noise@noise{n}=c0s=100:enable=0",
     PictureEffect.DEGRADE: "pixelize@degrade{n}=w={block}:h={block}:enable=0",
     PictureEffect.FREEZE: "limiter@input{n}=max=65535,lagfun@freeze{n}=decay=0",
     PictureEffect.BLACK: "drawbox@black{n}=color=black:t=fill:enable=0",
