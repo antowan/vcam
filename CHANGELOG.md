@@ -99,6 +99,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the stop of the engine.
 - **A stopped camera stays stopped when its port or path changes**, as when
   anything else in it changes. It started again by itself.
+- **A capture camera changed while it was stopped no longer leaves its server
+  behind.** Once started again, its capture server was not watched by the
+  engine, and kept `captures.port` after the engine stopped.
 
 ## [0.13.0] - 2026-12-23
 

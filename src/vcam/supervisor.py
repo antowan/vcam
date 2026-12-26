@@ -434,6 +434,11 @@ class Supervisor:
         self.capture_hosts[port] = host
         return host
 
+    def _host_of(self, replay: ReplaySpec) -> CaptureHost:
+        """The capture server that plays ``replay``, a capture program."""
+        bind = replay.host or self.stack.server.host
+        return self._capture_host(replay.port, bind, replay.udp_ports)
+
     def _sync_copies(self, stack: CameraStack | None) -> None:
         """Serve the faulted copies ``stack`` declares (none for ``None``), in place.
 
@@ -481,9 +486,7 @@ class Supervisor:
             name=replay.name,
             kind="capture",
             command=[],
-            host=self._capture_host(
-                replay.port, replay.host or stack.server.host, replay.udp_ports
-            ),
+            host=self._host_of(replay),
             spec=spec,
             path=replay.path,
         )
@@ -589,6 +592,10 @@ class Supervisor:
         if group is not None and self._scene_timeline(group) is None:
             replay.process.held = True
             return True
+        if isinstance(replay.process, CaptureProgram):
+            # A change made while it was stopped removed its server if nothing else
+            # was on it: a start needs one that the engine watches and stops.
+            replay.process.host = self._host_of(replay.replay)
         replay.process.held = False
         return replay.process.start()
 

@@ -709,6 +709,21 @@ def test_a_stop_then_a_start_at_once_cuts_the_readers(served_capture: Any) -> No
         client.close()
 
 
+def test_a_capture_changed_while_stopped_starts_on_a_server_the_engine_stops(
+    served_capture: Any,
+) -> None:
+    supervisor, doc, port = served_capture
+    supervisor._capture_action((port, "lobby/cam"), "stop")
+    # Any change removes a capture server that has nothing to serve.
+    supervisor._apply(to_v1(doc), full=False)
+    assert supervisor.capture_hosts == {}
+    assert supervisor._capture_action((port, "lobby/cam"), "start")["state"] == "running"
+    process = supervisor.capture_hosts[port].process.process
+    _play(port, "lobby/main").close()
+    supervisor.shutdown()
+    assert process.poll() is not None, "a capture server outlives its engine"
+
+
 def test_starting_a_capture_that_is_served_keeps_its_readers(served_capture: Any) -> None:
     supervisor, _, port = served_capture
     supervisor._capture_action((port, "lobby/cam"), "restart")
