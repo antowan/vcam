@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,8 +52,45 @@ def _parse_rate(value: str | None) -> float | None:
         return None
 
 
-def probe(source: Path | str, ffprobe: str = "ffprobe", timeout: float = 20.0) -> MediaInfo:
-    """Run ffprobe on *source* and return the parsed :class:`MediaInfo`."""
+class ProbeRun:
+    """The ffprobe of one :func:`probe`, which another thread can end."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._process: subprocess.Popen[bytes] | None = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        """Kill the ffprobe, or keep it from starting. Does not wait for the probe to return."""
+        with self._lock:
+            self._cancelled = True
+            if self._process is not None:
+                self._process.kill()  # Nothing to do once it has ended.
+
+    def __call__(self, cmd: list[str], timeout: float) -> subprocess.CompletedProcess[bytes]:
+        with self._lock:
+            if self._cancelled:
+                raise ProbeError("the probe was cancelled")
+            self._process = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with self._process as process:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
+def probe(
+    source: Path | str,
+    ffprobe: str = "ffprobe",
+    timeout: float = 20.0,
+    run: ProbeRun | None = None,
+) -> MediaInfo:
+    """Run ffprobe on *source* and return the parsed :class:`MediaInfo`.
+
+    ``run`` lets another thread end it early.
+    """
     live = is_live_source(source)
     if not live and not Path(source).is_file():
         raise ProbeError(f"source file not found: {source}")
@@ -73,7 +111,10 @@ def probe(source: Path | str, ffprobe: str = "ffprobe", timeout: float = 20.0) -
     ]
     label = display_source(source)
     try:
-        completed = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
+        if run is not None:
+            completed = run(cmd, timeout)
+        else:
+            completed = subprocess.run(cmd, capture_output=True, timeout=timeout, check=False)
     except subprocess.TimeoutExpired as exc:
         raise ProbeError(f"ffprobe timed out on {label}") from exc
     except OSError as exc:

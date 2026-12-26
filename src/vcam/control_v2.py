@@ -37,7 +37,7 @@ from .model_v2 import (
     network_copies,
 )
 from .models import AuthSpec, CameraSpec, CameraStack, SimulationSpec, StreamMode, VideoSettings
-from .reconcile import CameraKey, ChangePlan, Rejection, capture_memory
+from .reconcile import CameraKey, ChangePlan, Places, Rejection, capture_memory
 from .sources import (
     display_source,
     is_capture_source,
@@ -855,6 +855,27 @@ def input_document(
     if isinstance(saved.get("onvif"), dict):
         saved["onvif"] = _compact(saved["onvif"])
     return saved
+
+
+def stream_places(stack: StackV2, port: int) -> Places:
+    """Where the runtime serves each stream and capture program of ``stack``.
+
+    A stream is known by its camera's ID and its name, a program by its camera
+    and its sensor. The program is also what plays the sensor's exact stream.
+    ``port`` is the default RTSP port, which the command line may have set.
+    """
+    places: dict[tuple[str, str, str], CameraKey] = {}
+    for camera in stack.cameras:
+        for stream in camera.streams:
+            program = (stack.captures.port, f"{camera.id}/{stream.sensor}")
+            if camera.kind == "capture":
+                places["program", camera.id, stream.sensor] = program
+            places["stream", camera.id, stream.name] = (
+                program
+                if camera.is_exact(stream)
+                else (camera.port or port, camera.stream_path(stream))
+            )
+    return places
 
 
 def changed_inputs(before: StackV2, after: StackV2) -> dict[str, str]:

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -18,7 +20,7 @@ from vcam.errors import ConfigError, ProbeError
 from vcam.ffmpeg import build_publish_command, effective_mode
 from vcam.mediamtx import plan_instances, render_server_config
 from vcam.models import CameraSpec, CameraStack, IngestSpec, SimulationSpec, StreamMode
-from vcam.probe import MediaInfo, probe
+from vcam.probe import MediaInfo, ProbeRun, probe
 from vcam.sim_manifest import import_sim
 from vcam.supervisor import LivePublisher, ManagedProcess, Supervisor
 
@@ -288,7 +290,7 @@ def live_publisher(monkeypatch: pytest.MonkeyPatch, max_restarts: int = 0) -> Li
 
 
 def finish_check(publisher: LivePublisher) -> None:
-    assert publisher._source_done.wait(1)
+    assert publisher._check is not None and publisher._check.done.wait(1)
     publisher.tick(time.monotonic())
 
 
@@ -339,17 +341,88 @@ def test_available_source_publisher_failure_respects_budget(
     assert publisher.state == "failed"
 
 
-def test_shutdown_joins_inflight_source_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_stop_does_not_wait_for_a_source_that_does_not_answer(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    publisher = live_publisher(monkeypatch)
+    monkeypatch.setattr("vcam.probe.shutil.which", lambda name: name)
+    pid = tmp_path / "pid"
+    publisher.ffprobe = str(tmp_path / "ffprobe")
+    script = f"#!/bin/sh\necho $$ > {pid}.new\nmv {pid}.new {pid}\nexec sleep 60\n"
+    Path(publisher.ffprobe).write_text(script)
+    Path(publisher.ffprobe).chmod(0o755)
+    publisher.start()
+    check = publisher._check
+    assert check is not None
+    deadline = time.monotonic() + 10
+    while not pid.exists() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    began = time.monotonic()
+    publisher.stop()
+    assert time.monotonic() - began < 1
+    assert check.done.wait(5), "its ffprobe is killed, not left to its own timeout"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+
+
+def test_a_probe_cancelled_before_it_starts_runs_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("vcam.probe.shutil.which", lambda name: name)
+    run = ProbeRun()
+    run.cancel()
+    with pytest.raises(ProbeError, match="cancelled"):
+        probe(URL, ffprobe="/nowhere/ffprobe", run=run)
+
+
+def test_a_probe_that_can_be_cancelled_keeps_its_timeout_and_its_result(tmp_path: Path) -> None:
+    ffprobe = tmp_path / "ffprobe"
+    ffprobe.write_text("#!/bin/sh\nexec sleep 60\n")
+    ffprobe.chmod(0o755)
+    with pytest.raises(ProbeError, match="timed out"):
+        probe(URL, ffprobe=str(ffprobe), timeout=0.2, run=ProbeRun())
+    streams = json.dumps({"streams": [{"codec_type": "video", "codec_name": "h264"}]})
+    ffprobe.write_text(f"#!/bin/sh\necho '{streams}'\n")
+    assert probe(URL, ffprobe=str(ffprobe), run=ProbeRun()).codec == "h264"
+
+
+def test_a_check_left_behind_by_a_stop_cannot_answer_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    publisher = live_publisher(monkeypatch)
+    late, answers = threading.Event(), iter(["late", "now"])
+
+    def answer(*args, **kwargs):
+        if next(answers) == "late":
+            late.wait(5)
+            raise ProbeError("late")
+        return MediaInfo(path=URL, codec="h264")
+
+    monkeypatch.setattr("vcam.processes.probe", answer)
+    monkeypatch.setattr(ManagedProcess, "start", lambda self: True)
+    publisher.start()
+    first = publisher._check
+    assert first is not None
+    publisher.stop()
+    publisher.start()
+    late.set()
+    assert first.done.wait(5) and first.error == "late"
+    finish_check(publisher)
+    assert publisher.state == "starting"
+    assert publisher.info is not None and publisher.info.codec == "h264"
+
+
+def test_a_check_that_breaks_is_an_outage_not_a_publisher_stuck_for_good(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     publisher = live_publisher(monkeypatch)
 
-    def slow_probe(*args, **kwargs):
-        time.sleep(0.05)
-        raise ProbeError("offline")
+    def broken(*args, **kwargs):
+        raise RuntimeError("no such thing")
 
-    monkeypatch.setattr("vcam.processes.probe", slow_probe)
+    monkeypatch.setattr("vcam.processes.probe", broken)
     publisher.start()
-    publisher.stop()
-    assert publisher._source_thread is None
+    finish_check(publisher)
+    assert publisher.state == "waiting-for-source"
+    assert publisher.said() == "cannot open the source: no such thing"
 
 
 def test_live_flaky_restart_is_planned_not_failed(monkeypatch: pytest.MonkeyPatch) -> None:

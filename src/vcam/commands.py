@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from .capture_host import LinkFault
 from .models import CameraStack
 from .picture import PictureEffect
-from .reconcile import CameraKey, MediaAdmission
+from .reconcile import CameraKey, MediaAdmission, Places
 
 
 @dataclass
@@ -53,6 +53,9 @@ class ApplyCommand:
     full: bool = False
     before_apply: Callable[[], None] | None = None
     renamed: tuple[CameraKey, CameraKey] | None = None
+    places: Places = field(default_factory=dict)
+    """Where ``stack`` serves each stream, when streams have an identity of their
+    own (version 2): what is stopped stays stopped where it moves to."""
     admission: MediaAdmission | None = None
     future: Future = field(default_factory=Future)
 

@@ -15,11 +15,12 @@ from vcam.commands import ClockCommand
 from vcam.config import parse_stack_text, replays_to_cameras
 from vcam.config_store import ConfigDocument, ConfigStore
 from vcam.control import Controller
-from vcam.control_v2 import camera_document, impact, merge_patch, replace_node
+from vcam.control_v2 import camera_document, impact, merge_patch, replace_node, stream_places
+from vcam.errors import SupervisorError
 from vcam.model_v2 import StackV2, to_v1
 from vcam.models import CameraStack
 from vcam.probe import MediaInfo
-from vcam.reconcile import AdmissionFailed, plan_changes, preflight
+from vcam.reconcile import AdmissionFailed, moved_holds, plan_changes, preflight
 from vcam.supervisor import Supervisor
 from vcam.synchronized import CopySource
 
@@ -1079,3 +1080,109 @@ def test_converted_replays_plan_and_apply_as_capture_cameras(tmp_path, monkeypat
         assert [(s["path"], s["port"], s["exact"]) for s in lobby["streams"]] == [
             ("lobby/main", 8600, True)
         ]
+
+
+# ---------------------------------------------------------------------------
+# What is stopped stays stopped where it moves to
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("change", "now"),
+    [
+        ({"port": 8600}, (8600, "front/main")),
+        ({"streams": [{"name": "main", "sensor": "cam", "path": "lobby"}]}, (8554, "lobby")),
+    ],
+)
+def test_a_stopped_camera_stays_stopped_at_its_new_address(
+    tmp_path, monkeypatch, media, change, now
+) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    owner.supervisor.held_keys = {(8554, "front/main")}
+    with _client(owner) as client:
+        _applied(owner, client, client.patch("cameras/front", json=change))
+        assert owner.supervisor.held_keys == {now}
+        # A camera that moves to where a stopped one was is not stopped by it.
+        there = {"streams": [{"name": "main", "sensor": "cam", "path": "front/main"}]}
+        _applied(owner, client, client.patch("cameras/side", json=there))
+        assert owner.supervisor.held_keys == {now}
+        _applied(owner, client, client.patch("cameras/front", json={"enabled": False}))
+        assert owner.supervisor.held_keys == set()
+
+
+def test_a_whole_new_configuration_moves_what_is_stopped(tmp_path, monkeypatch, media) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    owner.supervisor.held_keys = {(8554, "front/main")}
+    swapped = ENABLED.replace(
+        "streams: [{name: main, sensor: cam}]\n  - id: side",
+        "streams: [{name: main, sensor: cam, path: side/main}]\n  - id: side",
+    )
+    swapped = swapped.removesuffix("sensor: cam}]\n") + "sensor: cam, path: front/main}]\n"
+    with _client(owner) as client:
+        plan = client.post("config/plan", json={"text": swapped}).json()
+        body = {"plan_id": plan["plan_id"], "allow_disruption": True}
+        _applied(owner, client, client.post("config/apply", json=body))
+    assert owner.supervisor.held_keys == {(8554, "side/main")}
+
+
+def test_a_stop_follows_a_capture_camera() -> None:
+    def stack(port: int, **sub: object) -> StackV2:
+        camera = {
+            "id": "gate",
+            "sensors": [{"id": "cam", "source": "gate.pcap"}],
+            "streams": [
+                {"name": "main", "sensor": "cam"},
+                {"name": "sub", "sensor": "cam", "video": {"resolution": "320x180"}, **sub},
+            ],
+        }
+        document = {"version": 2, "captures": {"port": port}, "cameras": [camera]}
+        return StackV2.model_validate(document)
+
+    program, sub = (8600, "gate/cam"), (8554, "gate/sub")
+    before = stream_places(stack(8600), 8554)
+    after = stream_places(stack(8700, path="small"), 8555)
+    assert moved_holds({program}, before, after) == {(8700, "gate/cam")}
+    assert moved_holds({sub}, before, after) == {(8555, "small")}
+    # The exact stream becomes a re-encoded one: the program plays on for both.
+    both = stack(8600)
+    both.cameras[0].streams[0].video = both.cameras[0].streams[1].video
+    after = stream_places(both, 8554)
+    assert moved_holds({program}, before, after) == {program, (8554, "gate/main")}
+    assert moved_holds({program, (8554, "gate/main")}, after, before) == {program}
+
+
+def test_a_stop_stays_with_its_stream_not_with_the_place_it_leaves() -> None:
+    def places(**paths: str) -> dict[tuple[str, str, str], tuple[int, str]]:
+        return {("stream", camera, "main"): (8554, path) for camera, path in paths.items()}
+
+    a, b, c = (8554, "a"), (8554, "b"), (8554, "c")
+    before, swapped = places(one="a", two="b"), places(one="b", two="a")
+    assert moved_holds({a}, before, swapped) == {b}
+    assert moved_holds({a, b}, before, swapped) == {a, b}
+    assert moved_holds({a}, before, places(two="a")) == set(), "one is gone: two took its place"
+    assert moved_holds({a, c}, before, places(one="b")) == {b, c}, "nothing is known of c"
+    assert moved_holds({a}, before, {}) == {a}
+
+
+def test_a_stop_follows_a_change_that_is_retried_after_it_failed(
+    tmp_path, monkeypatch, media
+) -> None:
+    owner = _owner(tmp_path, monkeypatch, ENABLED)
+    runtime = owner.supervisor
+    runtime.held_keys = {(8554, "front/main")}
+    with _client(owner) as client, monkeypatch.context() as patch:
+
+        def refused(*args: object, **kwargs: object) -> None:
+            raise SupervisorError("refused")
+
+        patch.setattr(runtime, "_apply", refused)
+        accepted = client.patch("cameras/front", json={"port": 8600}).json()
+        runtime._drain_commands()
+        operation = client.get(f"operations/{accepted['id']}").json()
+        assert operation["status"] == "failed" and operation["config_persisted"]
+        assert runtime.held_keys == {(8554, "front/main")}
+    with _client(owner) as client:
+        plan = client.post("config/reload").json()
+        body = {"plan_id": plan["plan_id"], "allow_disruption": True}
+        _applied(owner, client, client.post("config/apply", json=body))
+    assert runtime.held_keys == {(8600, "front/main")}

@@ -64,10 +64,12 @@ from .processes import DevicePublisher, FilePublisher, LivePublisher, ManagedPro
 from .reconcile import (
     CameraKey,
     MediaAdmission,
+    Places,
     camera_key,
     capture_memory_rejections,
     enabled_by_key,
     file_stamp,
+    moved_holds,
     plan_changes,
     publishing,
     scope,
@@ -294,6 +296,8 @@ class Supervisor:
         self.on_ready = on_ready
         self.allow_empty = allow_empty
         self.held_keys: set[CameraKey] = set()
+        # Where the served stack has each stream, so that a stop follows it.
+        self.places: Places = {}
         # Clocks stopped on request; like held cameras, they stay stopped
         # across engine restarts until started again.
         self.held_groups: set[str] = set()
@@ -430,6 +434,11 @@ class Supervisor:
         self.capture_hosts[port] = host
         return host
 
+    def _host_of(self, replay: ReplaySpec) -> CaptureHost:
+        """The capture server that plays ``replay``, a capture program."""
+        bind = replay.host or self.stack.server.host
+        return self._capture_host(replay.port, bind, replay.udp_ports)
+
     def _sync_copies(self, stack: CameraStack | None) -> None:
         """Serve the faulted copies ``stack`` declares (none for ``None``), in place.
 
@@ -477,9 +486,7 @@ class Supervisor:
             name=replay.name,
             kind="capture",
             command=[],
-            host=self._capture_host(
-                replay.port, replay.host or stack.server.host, replay.udp_ports
-            ),
+            host=self._host_of(replay),
             spec=spec,
             path=replay.path,
         )
@@ -585,6 +592,10 @@ class Supervisor:
         if group is not None and self._scene_timeline(group) is None:
             replay.process.held = True
             return True
+        if isinstance(replay.process, CaptureProgram):
+            # A change made while it was stopped removed its server if nothing else
+            # was on it: a start needs one that the engine watches and stops.
+            replay.process.host = self._host_of(replay.replay)
         replay.process.held = False
         return replay.process.start()
 
@@ -1024,7 +1035,9 @@ class Supervisor:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:
             self.held_keys.add(command.renamed[1])
-        return self._apply(command.stack, full=command.full, admission=command.admission)
+        return self._apply(
+            command.stack, full=command.full, places=command.places, admission=command.admission
+        )
 
     def _engine_stop(self) -> None:
         """Stop serving but keep the loop (and the control API) alive."""
@@ -1299,25 +1312,32 @@ class Supervisor:
         return {"clock": name, "state": state, "epoch_ns": group.epoch_ns or None}
 
     def _apply(
-        self, stack: CameraStack, *, full: bool, admission: MediaAdmission | None = None
+        self,
+        stack: CameraStack,
+        *,
+        full: bool,
+        places: Places | None = None,
+        admission: MediaAdmission | None = None,
     ) -> dict[str, Any]:
         stack = CameraStack.model_validate(stack.model_dump())
 
-        def forget_dropped_holds() -> None:
+        def update_holds() -> None:
             # Only once the change is accepted: a refused apply keeps every hold.
-            self.held_keys &= {camera_key(stack, c) for c in stack.enabled_cameras} | {
-                (r.port, r.name) for r in stack.enabled_replays if r.capture
-            }
+            self.held_keys = moved_holds(self.held_keys, self.places, places or {}) & (
+                {camera_key(stack, c) for c in stack.enabled_cameras}
+                | {(r.port, r.name) for r in stack.enabled_replays if r.capture}
+            )
+            self.places = places or {}
             self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
 
         if self.engine_state == "failed":
-            forget_dropped_holds()
+            update_holds()
             self.stack = stack
             self._engine_start(admission)
             return {"mode": "recovered", "engine": self.engine_state}
         if self.engine_state != "running":
             # Nothing is serving: the next engine start picks the stack up.
-            forget_dropped_holds()
+            update_holds()
             self.stack = stack
             return {"mode": "stored", "engine": self.engine_state}
         plan = plan_changes(self.stack, stack)
@@ -1352,7 +1372,7 @@ class Supervisor:
                 raise SupervisorError(
                     "change needs a full apply: " + "; ".join(plan.engine_reasons)
                 )
-            forget_dropped_holds()
+            update_holds()
             self._engine_stop()
             self.stack = stack
             self._engine_start(admission)
@@ -1362,7 +1382,7 @@ class Supervisor:
             raise SupervisorError(
                 "change needs a confirmed apply: " + "; ".join(plan.disruptive_reasons)
             )
-        forget_dropped_holds()
+        update_holds()
         failures: dict[str, str] = {}
         current = {camera_key(stack, c): c for c in stack.enabled_cameras}
         reformed = set(plan.reformed)

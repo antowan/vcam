@@ -22,7 +22,7 @@ from .errors import ProbeError
 from .ffmpeg import NOISE_BITRATE, build_sensor_command
 from .models import CameraSpec, VideoSettings
 from .picture import PictureEffect, PictureSwitch
-from .probe import MediaInfo, probe
+from .probe import MediaInfo, ProbeRun, probe
 from .sources import display_source, redact_text
 
 logger = logging.getLogger("vcam")
@@ -253,6 +253,20 @@ class FilePublisher(Publisher):
         )
 
 
+class SourceCheck:
+    """One look at a source before ffmpeg opens it, on the ``vcam-source`` thread.
+
+    Each has its own result, so one that a stop left behind cannot answer the next.
+    """
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.probe = ProbeRun()
+        self.info: MediaInfo | None = None
+        self.opened: Opened | None = None
+        self.error: str | None = None
+
+
 class LivePublisher(Publisher):
     """Probe asynchronously before connecting; outages do not spend the restart budget."""
 
@@ -282,41 +296,54 @@ class LivePublisher(Publisher):
         self.launches = 0
         self.failed_restarts = 0
         self._planned_restart = False
-        self._source_thread: threading.Thread | None = None
-        self._source_done = threading.Event()
+        self._check: SourceCheck | None = None
+        """The look at the source under way, or whose result was not read yet."""
         self._source_error: str | None = None
 
     def start(self) -> bool:
-        if self.running or self._source_thread is not None or self.suspended or self.held:
+        if self.running or self._check is not None or self.suspended or self.held:
             return True
         if shutil.which(self.ffprobe) is None:
             logger.error("%s: %s not found on PATH", self.name, self.ffprobe)
             self.gave_up = True
             self.state = "failed"
             return False
-        self._source_done.clear()
-        self._source_thread = threading.Thread(
-            target=self._open_source, name=f"vcam-source-{self.name}", daemon=True
-        )
-        self._source_thread.start()
+        self._start_check()
         return True
 
-    def _open_source(self) -> None:
-        """Check the source before ffmpeg connects; runs on the ``vcam-source`` thread."""
+    def _start_check(self) -> None:
+        check = self._check = SourceCheck()
+
+        def run() -> None:
+            try:
+                self._look(check)
+            except Exception as exc:  # it must answer, or the publisher would wait forever
+                check.error = f"cannot open the source: {exc}"
+            finally:
+                check.done.set()
+
+        threading.Thread(target=run, name=f"vcam-source-{self.name}", daemon=True).start()
+
+    def _look(self, check: SourceCheck) -> None:
+        """Look at the source for ``check``, on its thread: change nothing else."""
         try:
-            self.info = probe(
-                self.camera.source, ffprobe=self.ffprobe, timeout=self.camera.source_timeout
+            check.info = probe(
+                self.camera.source,
+                ffprobe=self.ffprobe,
+                timeout=self.camera.source_timeout,
+                run=check.probe,
             )
-            self._source_error = None if self.info.codec else "source has no video stream"
+            check.error = None if check.info.codec else "source has no video stream"
         except ProbeError as exc:
-            self.info = None
-            self._source_error = str(exc)
-        finally:
-            self._source_done.set()
+            check.error = str(exc)
+
+    def _take(self, check: SourceCheck) -> None:
+        """Keep what the look at the source found."""
+        self.info = check.info
 
     @property
     def returning(self) -> bool:
-        looking = self._source_thread is not None and not self.source_failures
+        looking = self._check is not None and not self.source_failures
         return self.running or looking
 
     def said(self) -> str:
@@ -339,13 +366,15 @@ class LivePublisher(Publisher):
             self.note_exit(code)
             self.state = "failed"
             return
-        if self._source_thread is not None:
-            if not self._source_done.is_set():
+        check = self._check
+        if check is not None:
+            if not check.done.is_set():
                 return
-            self._source_thread.join()
-            self._source_thread = None
-            if self._source_error is not None:
-                self._wait_for_source(now, self._source_error)
+            self._check = None
+            self._source_error = check.error
+            self._take(check)
+            if check.error is not None:
+                self._unavailable(now, check.error)
                 return
             outage = self.source_failures > 0
             self.source_failures = 0
@@ -382,7 +411,7 @@ class LivePublisher(Publisher):
             effects=self.effects,
         )
 
-    def _wait_for_source(self, now: float, error: str) -> None:
+    def _unavailable(self, now: float, error: str) -> None:
         """Retry later with the outage backoff, which spends no restart budget."""
         self.state = "waiting-for-source"
         self.source_failures += 1
@@ -393,9 +422,10 @@ class LivePublisher(Publisher):
     def stop(self, timeout: float = 5.0) -> None:
         if self.suspended or self.held:
             self._planned_restart = True
-        if self._source_thread is not None:
-            self._source_thread.join(timeout=self.camera.source_timeout + 1)
-            self._source_thread = None
+        if self._check is not None:
+            # Not waited for: the monitor thread serves every other camera too.
+            self._check.probe.cancel()
+            self._check = None
         super().stop(timeout)
 
 
@@ -446,29 +476,21 @@ class DevicePublisher(LivePublisher):
         self._delivered = False
 
     def start(self) -> bool:
-        if self.running or self._source_thread is not None or self.suspended or self.held:
+        if self.running or self._check is not None or self.suspended or self.held:
             return True
-        # Each attempt has its own event and result: an attempt that outlives a
-        # stop (a listing or a probe can take seconds) cannot answer the next one.
-        done = self._source_done = threading.Event()
-        self._source_thread = threading.Thread(
-            target=self._open_attempt, args=(done,), name=f"vcam-source-{self.name}", daemon=True
-        )
-        self._source_thread.start()
+        self._start_check()
         return True
 
-    def _open_attempt(self, done: threading.Event) -> None:
-        opened: Opened | None = None
-        error: str | None = None
+    def _look(self, check: SourceCheck) -> None:
         try:
-            opened = self.devices.open(str(self.camera.source), self.camera.device_format)
+            check.opened = self.devices.open(str(self.camera.source), self.camera.device_format)
         except DeviceError as exc:
-            error = exc.message
-        except Exception as exc:  # a backend failure must not kill the thread silently
-            error = f"cannot open the device: {exc}"
-        if done is self._source_done:
-            self.opened, self._source_error = opened, error
-        done.set()
+            check.error = exc.message
+        except Exception as exc:  # whatever a backend raises
+            check.error = f"cannot open the device: {exc}"
+
+    def _take(self, check: SourceCheck) -> None:
+        self.opened = check.opened
 
     def _videos(self) -> list[VideoSettings]:
         """The settings of each stream; its bitrate must not smooth the noise of a run."""
@@ -499,9 +521,6 @@ class DevicePublisher(LivePublisher):
         if self.held or self.suspended or self.gave_up:
             super().tick(now)
             return
-        if self._source_thread is not None and self._source_done.is_set() and self._source_error:
-            self._unavailable(now, self._source_error, from_open=True)
-            return
         if self.running and not self._delivered:
             if self.delivering():
                 self._delivered = True
@@ -526,14 +545,10 @@ class DevicePublisher(LivePublisher):
     def _started_for(self) -> float:
         return time.monotonic() - self.started_at if self.started_at is not None else 0.0
 
-    def _unavailable(self, now: float, message: str, *, from_open: bool = False) -> None:
-        if from_open:
-            assert self._source_thread is not None
-            self._source_thread.join()
-            self._source_thread = None
+    def _unavailable(self, now: float, error: str) -> None:
         self.reason = "device_unavailable"
-        self.last_error = redact_text(message)
-        self._wait_for_source(now, self.last_error)
+        self.last_error = redact_text(error)
+        super()._unavailable(now, self.last_error)
 
     def _kill(self) -> None:
         """``SIGKILL``: an ffmpeg waiting for camera access ignores ``SIGTERM``."""

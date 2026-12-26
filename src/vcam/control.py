@@ -71,6 +71,7 @@ from .control_v2 import (
     merge_patch,
     plain,
     replace_node,
+    stream_places,
     validation_errors,
 )
 from .errors import ConfigError, SupervisorError, VcamError
@@ -93,6 +94,7 @@ from .reconcile import (
     CameraKey,
     ChangePlan,
     MediaAdmission,
+    Places,
     camera_key,
     check_listeners,
     file_stamp,
@@ -685,6 +687,7 @@ class Controller:
                 document = self.store.read()
                 if document.revision == revision:
                     self._desired_text = document.text
+        supervisor.places = self._places(self._desired_text, self.target_stack)
         self._launch_declared = declared or self.target_stack
         self._snapshot: dict[str, Any] = {}
         self._readiness = _PathReadiness()
@@ -1592,6 +1595,13 @@ class Controller:
 
         return self._admitted_write(prepare, lambda: self._reuse(idempotency_key, kind, payload))
 
+    @staticmethod
+    def _places(text: str | None, target: CameraStack) -> Places:
+        """Where ``target`` serves each stream; a version 1 camera is only its port and name."""
+        if text is None or text_version(text) != 2:
+            return {}
+        return stream_places(declared_v2(text, target), target.server.rtsp_port)
+
     def _commit_and_apply(
         self,
         kind: str,
@@ -1689,6 +1699,7 @@ class Controller:
                 full=full,
                 before_apply=commit_on_owner,
                 renamed=renamed,
+                places=self._places(desired, target),
                 admission=admission,
             ),
             idempotency_key,
