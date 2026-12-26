@@ -20,7 +20,13 @@ from pathlib import Path
 from typing import Any
 
 from . import devices, encoders
-from .capture_host import CaptureHost, CaptureProgram, program_routes, served_copies
+from .capture_host import (
+    CaptureHost,
+    CaptureProgram,
+    LinkFault,
+    program_routes,
+    served_copies,
+)
 from .errors import SupervisorError, VcamError
 from .ffmpeg import build_sensor_command, effective_mode
 from .mediamtx import (
@@ -66,6 +72,8 @@ REPLAY_PASSWORD_ENV = "VCAM_REPLAY_PASSWORD"
 
 #: Bound on queued control commands; submitters get queue.Full beyond it.
 COMMAND_QUEUE_SIZE = 32
+#: How long the capture server gets to apply new faults to a copy.
+LINK_SECONDS = 5.0
 
 
 @dataclass
@@ -253,7 +261,20 @@ class ApplyCommand:
     future: Future = field(default_factory=Future)
 
 
-ControlCommand = EngineCommand | CameraCommand | ClockCommand | ApplyCommand
+@dataclass
+class LinkCommand:
+    """Fault the links of some copies for a while; None gives a copy its own faults back.
+
+    Nothing restarts, and the configuration does not change: readers stay
+    connected, unless their link is reset.
+    """
+
+    links: dict[str, LinkFault | None]
+    """By the name of the copy."""
+    future: Future = field(default_factory=Future)
+
+
+ControlCommand = EngineCommand | CameraCommand | ClockCommand | ApplyCommand | LinkCommand
 
 
 class ApplyError(SupervisorError):
@@ -315,6 +336,8 @@ class Supervisor:
         # Clocks stopped on request; like held cameras, they stay stopped
         # across engine restarts until started again.
         self.held_groups: set[str] = set()
+        # Faults set on copies for a while, apart from the configuration.
+        self.link_faults: dict[str, LinkFault] = {}
         # Epochs of scenes whose members are all replays, chosen on first use.
         self.scene_epochs: dict[str, int] = {}
         self._capture_periods: dict[tuple[Path, Path | None, tuple[int, ...]], float] = {}
@@ -449,7 +472,7 @@ class Supervisor:
         file: a copy added, changed or removed restarts nothing, its stream
         included, and the readers of a copy whose faults change stay connected.
         """
-        wanted = served_copies(stack) if stack is not None else {}
+        wanted = served_copies(stack, self.link_faults) if stack is not None else {}
         for copy in stack.enabled_copies if stack is not None else []:
             self._capture_host(copy.port, copy.host or self.stack.server.host, copy.udp_ports)
         for port, host in self.capture_hosts.items():
@@ -1004,6 +1027,8 @@ class Supervisor:
             if captures:
                 result["captures"] = captures
             return result
+        if isinstance(command, LinkCommand):
+            return self._fault_links(command.links)
         if command.before_apply is not None:
             command.before_apply()
         if command.renamed and command.renamed[0] in self.held_keys:
@@ -1065,6 +1090,8 @@ class Supervisor:
                     self._add_sensor(camera.sensor, declare=lambda _: not new_instance)
                 runtime = self.runtime_for(key)
         if runtime is None:
+            if action == "start":
+                self.held_keys.discard(key)  # It starts with the engine again.
             raise LookupError(f"camera {key[1]!r} on port {key[0]} is not being served")
         process = runtime.process
         if isinstance(process, SyncMember):
@@ -1093,6 +1120,36 @@ class Supervisor:
                 raise SupervisorError(f"camera {key[1]!r} on port {key[0]} failed to start")
         return {"camera": {"port": key[0], "name": key[1]}, "state": self._camera_state(runtime)}
 
+    def _fault_links(self, links: dict[str, LinkFault | None]) -> dict[str, Any]:
+        for name, link in links.items():
+            if link is None:
+                self.link_faults.pop(name, None)
+            else:
+                self.link_faults[name] = link
+        if self.engine_state == "running":
+            self._sync_copies(self.stack)
+        served = {copy.name for copy in self.stack.enabled_copies}
+        if missing := sorted(name for name, link in links.items() if link and name not in served):
+            for name in missing:
+                del self.link_faults[name]
+            raise LookupError(f"no such faulted copy: {', '.join(missing)}")
+        if late := self._links_not_applied(set(links)):
+            raise SupervisorError(f"the capture server did not apply it to {', '.join(late)}")
+        return {"links": sorted(links)}
+
+    def _links_not_applied(self, names: set[str]) -> list[str]:
+        """The copies of ``names`` that the capture server does not serve as asked."""
+        late = []
+        for copy in self.stack.enabled_copies:
+            host, program = self.capture_hosts.get(copy.port), copy.program or copy.name
+            if copy.name not in names or host is None or host.spec(program) is None:
+                continue  # A copy whose capture is stopped has nothing to fault.
+            host.wait_applied({program}, LINK_SECONDS, self._stop)
+            status = host.status(program)
+            if status is None or status.get("status") != "running":
+                late.append(copy.name)
+        return late
+
     def _capture_action(self, key: CameraKey, action: str) -> dict[str, Any]:
         """Stop, start or restart one capture program: its camera's exact stream."""
         if action not in {"start", "stop", "restart"}:
@@ -1102,6 +1159,8 @@ class Supervisor:
             None,
         )
         if replay is None:
+            if action == "start":
+                self.held_keys.discard(key)
             raise LookupError(f"capture {key[1]!r} on port {key[0]} is not being served")
         if action in {"stop", "restart"}:
             self.held_keys.add(key)

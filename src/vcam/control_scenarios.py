@@ -2,14 +2,41 @@
 
 from __future__ import annotations
 
+import collections
+import concurrent.futures
+import functools
+import queue
+import threading
 from typing import Any
 
 from pydantic import ValidationError
 
+from .capture_host import LinkFault
 from .control import ControlError, Controller
 from .control_v2 import validation_errors
-from .model_v2 import CameraV2, StreamSpec
-from .scenario import Checked, Scenario, ScenarioSyntaxError, check, parse_scenario
+from .model_v2 import CameraV2, StackV2, StreamSpec
+from .netfaults import OutageMode
+from .scenario import (
+    NETWORK_ACTIONS,
+    Action,
+    Checked,
+    PlannedStep,
+    Scenario,
+    ScenarioSyntaxError,
+    Step,
+    check,
+    parse_scenario,
+)
+from .scenario_run import Begun, ScenarioRun
+from .sources import redact_text
+from .supervisor import CameraKey, ClockCommand, LinkCommand
+
+#: How many runs are kept, in memory.
+MAX_RUNS = 20
+#: How long the engine gets to run one command of a step.
+COMMAND_SECONDS = 60.0
+#: How long a request to stop waits for the streams to be back.
+STOP_SECONDS = 20.0
 
 
 def _parse(text: str) -> Scenario:
@@ -22,9 +49,8 @@ def _parse(text: str) -> Scenario:
     raise ControlError(422, "validation_failed", "the scenario is invalid", {"errors": errors})
 
 
-def check_scenario(controller: Controller, text: str) -> dict[str, Any]:
-    """What the scenario would do on the engine's cameras as they are now."""
-    scenario = _parse(text)
+def _check(controller: Controller, scenario: Scenario) -> tuple[StackV2, Checked]:
+    """``scenario`` against the engine's cameras as they are now."""
     views = controller.v2_views()[0]
 
     def status(camera: CameraV2, stream: StreamSpec, copy: bool) -> str:
@@ -34,7 +60,13 @@ def check_scenario(controller: Controller, text: str) -> dict[str, Any]:
             return str(state["network"]["status"])
         return str(state["status"])
 
-    return check_document(scenario, check(scenario, views.stack, status))
+    return views.stack, check(scenario, views.stack, status)
+
+
+def check_scenario(controller: Controller, text: str) -> dict[str, Any]:
+    """What the scenario would do on the engine's cameras as they are now."""
+    scenario = _parse(text)
+    return check_document(scenario, _check(controller, scenario)[1])
 
 
 def check_document(scenario: Scenario, found: Checked) -> dict[str, Any]:
@@ -43,12 +75,131 @@ def check_document(scenario: Scenario, found: Checked) -> dict[str, Any]:
         "duration": scenario.duration,
         "ok": not found.problems,
         "problems": [problem.as_dict() for problem in found.problems],
-        "steps": [
-            {
-                "action": step.action.value,
-                "targets": ["/".join(target) for target in step.targets],
-                "firings": [{"at": start, "until": end} for start, end in step.firings],
-            }
-            for step in found.steps
-        ],
+        "steps": [step.to_dict() for step in found.steps],
     }
+
+
+class ScenarioRuns:
+    """The runs of one engine, one at a time (capability ``scenario-runs``)."""
+
+    def __init__(self, controller: Controller) -> None:
+        self.controller = controller
+        self._runs: collections.OrderedDict[str, ScenarioRun] = collections.OrderedDict()
+        self._lock = threading.Lock()
+
+    def start(self, text: str) -> dict[str, Any]:
+        """Check the scenario and run it; refuses one that could not run, or a second run."""
+        scenario = _parse(text)
+        with self._lock:
+            if active := next((run for run in self._runs.values() if run.active), None):
+                raise ControlError(
+                    409,
+                    "run_active",
+                    f"scenario {active.scenario.scenario!r} is running; one runs at a time",
+                    {"id": active.id},
+                )
+            stack, found = _check(self.controller, scenario)
+            if found.problems:
+                raise ControlError(
+                    409,
+                    "scenario_refused",
+                    "the scenario cannot run on this engine",
+                    {"problems": [problem.as_dict() for problem in found.problems]},
+                )
+            run = ScenarioRun(
+                scenario,
+                found,
+                functools.partial(self._begin, stack),
+                self._serving,
+                functools.partial(self.controller.events_v2.publish, "run"),
+            )
+            self._runs[run.id] = run
+            while len(self._runs) > MAX_RUNS:
+                self._runs.popitem(last=False)
+            run.start()
+        return run.to_dict()
+
+    def latest(self) -> list[dict[str, Any]]:
+        """The runs since the engine started, the latest first, without their firings."""
+        with self._lock:
+            runs = list(self._runs.values())
+        hidden = {"steps", "firings"}
+        return [
+            {key: value for key, value in run.to_dict().items() if key not in hidden}
+            for run in reversed(runs)
+        ]
+
+    def get(self, run_id: str) -> ScenarioRun:
+        with self._lock:
+            run = self._runs.get(run_id)
+        if run is None:
+            raise ControlError(404, "run_not_found", f"no run {run_id!r}")
+        return run
+
+    def stop(self, run_id: str) -> dict[str, Any]:
+        """End a run; it answers once every stream is back, or after ``STOP_SECONDS``."""
+        run = self.get(run_id)
+        run.stop()
+        run.wait(STOP_SECONDS)
+        return run.to_dict()
+
+    # -- what a step does -----------------------------------------------------
+
+    def _serving(self) -> bool:
+        supervisor = self.controller.supervisor
+        return not supervisor.stopping and supervisor.engine_state == "running"
+
+    def _begin(self, stack: StackV2, step: Step, planned: PlannedStep) -> Begun:
+        if step.action in NETWORK_ACTIONS:
+            down = {Action.STALL: OutageMode.STALL, Action.RESET: OutageMode.RESET}
+            link = LinkFault(faults=step.faults, down=down.get(step.action))
+            names = [f"{target}@network" for target in planned.target_names]
+            error = self._run(LinkCommand(dict.fromkeys(names, link)))
+            return Begun(lambda: self._run(LinkCommand(dict.fromkeys(names))), error)
+        streams, captures = _publishers(stack, planned)
+        if step.action is Action.RESTART:
+            return Begun(error=self._act("restart", streams, captures))
+        error = self._act("stop", streams, captures)
+        return Begun(lambda: self._act("start", streams, captures), error)
+
+    def _act(self, action: str, streams: list[CameraKey], captures: list[CameraKey]) -> str | None:
+        """Act on every stream, even when one fails; what failed."""
+        error = self._run(ClockCommand((), action, tuple(streams), tuple(captures)))
+        if error is None or len(streams) + len(captures) == 1:
+            return error
+        # The first failure ended the command: try each on its own.
+        errors = [
+            *(self._run(ClockCommand((), action, captures=(key,))) for key in captures),
+            *(self._run(ClockCommand((), action, (key,))) for key in streams),
+        ]
+        return "; ".join(filter(None, errors)) or None
+
+    def _run(self, command: ClockCommand | LinkCommand) -> str | None:
+        """Run a command on the engine; what failed."""
+        try:
+            self.controller.supervisor.submit(command).result(COMMAND_SECONDS)
+        except queue.Full:
+            return "the engine has too many commands to run"
+        except concurrent.futures.CancelledError:
+            return "the engine is shutting down"
+        except TimeoutError:
+            command.future.cancel()
+            return f"the engine did not answer in {COMMAND_SECONDS:g} s"
+        except Exception as exc:  # whatever stopped one stream, the run goes on
+            return redact_text(str(exc))
+        return None
+
+
+def _publishers(stack: StackV2, planned: PlannedStep) -> tuple[list[CameraKey], list[CameraKey]]:
+    """The streams of a step as the engine names them, and its capture programs."""
+    cameras = {camera.id: camera for camera in stack.cameras}
+    streams: list[CameraKey] = []
+    captures: list[CameraKey] = []
+    for camera_id, name in planned.targets:
+        camera = cameras[camera_id]
+        stream = next(item for item in camera.streams if item.name == name)
+        if camera.is_exact(stream):
+            captures.append((stack.captures.port, f"{camera.id}/{stream.sensor}"))
+        else:
+            streams.append((stack.stream_port(camera, stream), camera.stream_path(stream)))
+    return streams, list(dict.fromkeys(captures))

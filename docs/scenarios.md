@@ -7,8 +7,7 @@ belongs to. It names cameras that the engine already has.
 The engine needs a version 2 configuration ([Camera model v2](camera-model.md)); `vcam config migrate` turns a
 version 1 file into one.
 
-This version reads a scenario and checks it against the cameras of a running engine (capability `scenarios`). It does
-not run it yet.
+The engine checks a scenario against its cameras (capability `scenarios`) and runs it (capability `scenario-runs`).
 
 ```yaml
 scenario: nightly-recovery
@@ -89,6 +88,38 @@ with 2.
 | `too_late` | A step starts or ends after the scenario does |
 | `overlap` | Two steps act on one stream at the same time. A step may start as another ends. A stream and its faulted copy are apart |
 
+## Run a scenario
+
+```bash
+vcam scenario run nightly.yaml -c cameras.yaml
+```
+
+The engine checks the scenario again, refuses it with every reason when it could not run, and otherwise plays it. The
+command prints each step as it starts and ends, and exits with 1 when the run did not reach its end or a step failed.
+
+- The engine runs the scenario, not the command. Ctrl-C, or a client that goes away, stops nothing. `--detach` starts
+  the run and returns at once.
+- One scenario runs at a time on an engine.
+- `vcam scenario status` shows the latest run, and `vcam scenario stop` ends it. Both take the ID of a run.
+- At the end of a run, on a stop, and when the engine stops, every stream a step acted on comes back: it starts again,
+  and its faulted copy gets the faults of its configuration back. The configuration never changes.
+- A step that fails on one stream still acts on the others, and the run goes on. The run says what failed.
+- A run follows the cameras it was checked against. When a camera is changed, stopped or started by hand during a run,
+  the steps still act on it, and the end of a `disconnect` starts it.
+
+A step starts when it is due, or a little later: the engine carries out one change at a time. A faulted copy takes up to
+half a second to follow. The run gives the times at which each step really started and ended.
+
+A run ends as:
+
+| Status | Meaning |
+| --- | --- |
+| `completed` | It reached its duration |
+| `stopped` | It was stopped |
+| `interrupted` | The engine stopped during the run |
+
+The engine keeps its last 20 runs in memory, until it exits.
+
 ## Control API
 
 `POST /api/v2/scenarios/check` with `{"text": "<the file>"}` changes nothing and returns:
@@ -111,4 +142,28 @@ with 2.
 run. `path` counts steps from 0; messages and the command count them from 1. A text that is not a scenario returns
 `422 validation_failed`, with its `errors`.
 
-In Python: `ControlClientV2.check_scenario(text)`.
+| Request | What it does |
+| --- | --- |
+| `POST /api/v2/runs` | Runs the scenario in `{"text": "<the file>"}` and returns the run, `201`. `409 scenario_refused` has the `problems`, `409 run_active` the `id` of the run in progress |
+| `GET /api/v2/runs` | The runs, the latest first, without their `steps` and `firings` |
+| `GET /api/v2/runs/{id}` | One run |
+| `POST /api/v2/runs/{id}/stop` | Ends a run. It answers when every stream is back, or after 20 s with a run that is still `running` |
+
+```json
+{
+  "id": "0f3c…", "scenario": "nightly-recovery", "status": "running", "duration": 7200.0,
+  "started_at": 1790000000.0, "finished_at": null, "elapsed": 312.5,
+  "steps": [{"action": "disconnect", "targets": ["gate/main"], "firings": [{"at": 300.0, "until": 330.0}]}],
+  "firings": [
+    {"step": 0, "at": 300.0, "until": 330.0, "started_at": 300.004, "ended_at": null, "error": null}
+  ]
+}
+```
+
+`firings` has every firing of every step, by time: `at` and `until` as planned, `started_at` and `ended_at` as they
+happened, all in seconds from the start of the run. Both stay `null` for a step that never fired. The run's own
+`started_at` and `finished_at` are clock times.
+
+The v2 event stream sends a `run` event when a step starts or ends (`phase`), and when the run ends (`status`).
+
+In Python: `ControlClientV2.check_scenario(text)`, `start_run(text)`, `runs()`, `run(id)` and `stop_run(id)`.

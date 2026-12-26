@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -23,6 +26,7 @@ from .control_cli import (
     console,
 )
 from .control_client import ControlClientError
+from .control_client_v2 import ControlClientV2
 from .scenario import show_time
 
 scenario_app = typer.Typer(
@@ -45,25 +49,172 @@ def scenario_check(
     Prints what each step acts on and when. Exits with 1 when the scenario
     could not run, with every reason.
     """
-    try:
-        text = file.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise _fail(f"cannot read {file}: {getattr(exc, 'strerror', None) or exc}") from exc
+    text = _read(file)
     v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
     with _handled():
         v2.require("scenarios")
-        try:
+        with _refusals():
             found = v2.check_scenario(text)
-        except ControlClientError as exc:
-            if exc.code != "validation_failed":
-                raise
-            raise _fail(_refusal(exc)) from exc
     if as_json:
         _emit(found)
     else:
         print_check(found)
     if not found.get("ok"):
         raise typer.Exit(1)
+
+
+@scenario_app.command("run")
+def scenario_run(
+    file: Annotated[Path, typer.Argument(help="The scenario file (YAML).")],
+    detach: Annotated[
+        bool, typer.Option("--detach", help="Start the run and return; the engine goes on.")
+    ] = False,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """Run a scenario on the engine, and follow it to its end.
+
+    The engine runs it: Ctrl-C stops following, not the run. Exits with 1 when
+    the scenario was refused, did not run to its end, or a step failed.
+    """
+    text = _read(file)
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
+    with _handled():
+        v2.require("scenario-runs")
+        with _refusals():
+            run = v2.start_run(text)
+        if not detach:
+            if not as_json:
+                console.print(f"run {run['id']} started; Ctrl-C stops following, not the run")
+            try:
+                run = _follow(v2, run, quiet=as_json)
+            except KeyboardInterrupt:
+                console.print(f"still running; end it with `vcam scenario stop {run['id']}`")
+                raise typer.Exit(130) from None
+    if as_json:
+        _emit(run)
+    elif detach:
+        console.print(f"run {run['id']} started")
+    else:
+        print_run(run)
+    if not detach and not _went_well(run):
+        raise typer.Exit(1)
+
+
+@scenario_app.command("status")
+def scenario_status(
+    run_id: Annotated[
+        str | None, typer.Argument(help="The run; the latest one if left out.")
+    ] = None,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """Show a run: every step as it was planned and as it fired."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
+    with _handled():
+        v2.require("scenario-runs")
+        run = v2.run(run_id or _latest(v2))
+    if as_json:
+        _emit(run)
+        return
+    for firing in _rows(run.get("firings")):
+        if firing["started_at"] is not None:
+            _print_firing(run, firing)
+    print_run(run)
+
+
+@scenario_app.command("stop")
+def scenario_stop(
+    run_id: Annotated[
+        str | None, typer.Argument(help="The run; the latest one if left out.")
+    ] = None,
+    config: ConfigOption = None,
+    endpoint: EndpointOption = None,
+    token_file: TokenFileOption = None,
+    ca_file: CaFileOption = None,
+    as_json: JsonOption = False,
+) -> None:
+    """End a run now; every stream it acted on comes back."""
+    v2 = connect(config, endpoint, token_file, ca_file).require_v2("scenarios")
+    with _handled():
+        v2.require("scenario-runs")
+        run = v2.stop_run(run_id or _latest(v2))
+    _emit(run) if as_json else print_run(run)
+
+
+def _read(file: Path) -> str:
+    try:
+        return file.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _fail(f"cannot read {file}: {getattr(exc, 'strerror', None) or exc}") from exc
+
+
+@contextmanager
+def _refusals() -> Iterator[None]:
+    """Print why a scenario is refused, one reason a line."""
+    try:
+        yield
+    except ControlClientError as exc:
+        if exc.code not in {"validation_failed", "scenario_refused"}:
+            raise
+        raise _fail(_refusal(exc)) from exc
+
+
+def _latest(v2: ControlClientV2) -> str:
+    runs = v2.runs()
+    if not runs:
+        raise _fail("no scenario ran since the engine started")
+    return str(runs[0]["id"])
+
+
+def _follow(v2: ControlClientV2, run: dict[str, Any], *, quiet: bool) -> dict[str, Any]:
+    """Print each step as it starts and ends, until the run is over."""
+    told: set[tuple[int, str]] = set()
+    while True:
+        news = [
+            (firing[phase], number, phase)
+            for number, firing in enumerate(_rows(run.get("firings")))
+            for phase in ("started_at", "ended_at")
+            if firing[phase] is not None and (number, phase) not in told
+        ]
+        for _, number, phase in sorted(news):
+            told.add((number, phase))
+            if not quiet:
+                _print_firing(run, run["firings"][number], ended=phase == "ended_at")
+        if run["finished_at"] is not None:
+            return run
+        time.sleep(1)
+        run = v2.run(run["id"])
+
+
+def _print_firing(run: dict[str, Any], firing: dict[str, Any], ended: bool = False) -> None:
+    step = run["steps"][firing["step"]]
+    at = show_time(firing["ended_at" if ended else "started_at"])
+    what = "end of " if ended else ""
+    error = f" [red]failed: {escape(firing['error'])}[/]" if firing["error"] else ""
+    streams = escape(", ".join(step["targets"]))
+    console.print(f"{at}  step {firing['step'] + 1}: {what}{step['action']} {streams}{error}")
+
+
+def _went_well(run: dict[str, Any]) -> bool:
+    return run["status"] == "completed" and not any(f["error"] for f in run["firings"])
+
+
+def print_run(run: dict[str, Any]) -> None:
+    firings = _rows(run.get("firings"))
+    fired = sum(firing["started_at"] is not None for firing in firings)
+    failed = sum(firing["error"] is not None for firing in firings)
+    console.print(
+        f"{escape(str(run['scenario']))} {run['status']} after {show_time(run['elapsed'])} of "
+        f"{show_time(run['duration'])}: {fired} of {len(firings)} steps fired"
+        + (f", {failed} failed" if failed else "")
+    )
 
 
 def print_check(found: dict[str, Any]) -> None:
@@ -94,8 +245,8 @@ def print_check(found: dict[str, Any]) -> None:
 def _refusal(exc: ControlClientError) -> str:
     """Every reason why the file is not a scenario, one a line."""
     lines = [str(exc)]
-    for error in _rows(exc.details.get("errors")):
-        where = _where(error, field=True)
+    for error in _rows(exc.details.get("errors") or exc.details.get("problems")):
+        where = _where(error, field=exc.code == "validation_failed")
         message = str(error["message"]).removeprefix("Value error, ")
         lines.append(f"  - {where}: {message}" if where else f"  - {message}")
     return "\n".join(lines)

@@ -52,8 +52,13 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Scenario files**: a timeline of faults across cameras (disconnect, restart,
   network faults, stall, reset). `vcam scenario check` and
   `POST /scenarios/check` say what each step would act on and when, and every
-  reason why the scenario could not run on the engine. Running one comes next.
+  reason why the scenario could not run on the engine.
   Capability `scenarios`; see `docs/scenarios.md`.
+- **Scenario runs**: `vcam scenario run`, `status` and `stop`, and `/runs` in the
+  v2 API. The engine plays the scenario, with or without its client, one at a
+  time, records when each step really started and ended, and brings every stream
+  back at the end, on a stop or when the engine stops. Capability
+  `scenario-runs`.
 
 ### Changed
 
