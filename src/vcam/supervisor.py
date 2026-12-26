@@ -89,6 +89,8 @@ REPLAY_PASSWORD_ENV = "VCAM_REPLAY_PASSWORD"
 COMMAND_QUEUE_SIZE = 32
 #: How long the capture servers get to apply new faults; the monitor loop waits for them.
 LINK_SECONDS = 2.0
+#: How long before a server that did not change which readers it takes is asked again.
+REFUSALS_RETRY_SECONDS = 5.0
 
 
 @dataclass
@@ -253,8 +255,8 @@ class Supervisor:
         self.link_faults: dict[str, LinkFault] = {}
         # Streams that turn new readers away for a while.
         self.refusals = Refusals()
-        self._refusals_late = False
-        """A server did not apply them: tried again."""
+        self._refusals_retry: float | None = None
+        """When to try again, once a server did not apply them."""
         # Picture effects that streams can get for a while, apart from it too.
         self.effects: dict[CameraKey, StreamEffects] = {}
         self._not_back: set[CameraKey] = set()
@@ -788,9 +790,7 @@ class Supervisor:
                 break
             now = time.monotonic()
             self._tick_sync_groups()
-            if self.refusals.expire(now) or self._refusals_late:
-                for error in self._apply_refusals():
-                    logger.warning("cannot change which readers are taken: %s", error)
+            self._end_refusals(now)
 
             for process in self._all_processes():
                 if isinstance(process, LivePublisher):
@@ -1129,14 +1129,35 @@ class Supervisor:
         return result
 
     def _refuse(self, command: RefuseCommand) -> StepResult:
-        """Turn new readers away, or take them again; nothing restarts."""
+        """Turn new readers away, or take them again; nothing restarts.
+
+        One that lasts a given time and fails somewhere is taken back
+        everywhere: whoever asked is told that it failed.
+        """
         result = StepResult(time.monotonic(), [])
-        self.refusals.update(command, result.began)
+        before, self.refusals = self.refusals, self.refusals.updated(command, result.began)
         if self.engine_state == "running":
             result.errors.extend(self._apply_refusals())
             if late := self._wait_for_links({name for _, name in command.doors}):
                 result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
+            if result.errors and command.seconds is not None:
+                self.refusals = before
+                self._apply_refusals()
         return result
+
+    def _end_refusals(self, now: float) -> None:
+        """End those that are over, and try again what a server did not apply."""
+        over = self.refusals.over(now)
+        if over:
+            self.refusals = self.refusals.left(now)
+        elif self._refusals_retry is None or now < self._refusals_retry:
+            return
+        first = self._refusals_retry is None
+        for error in self._apply_refusals():
+            level = logging.WARNING if first else logging.DEBUG
+            logger.log(level, "cannot change yet which readers are taken: %s", error)
+        # Until then, its programs are not those the capture server reports on.
+        self._wait_for_links({name for _, name in over})
 
     def _apply_refusals(self) -> list[str]:
         """Have every server do what ``refusals`` says; the monitor tries again what failed."""
@@ -1146,13 +1167,15 @@ class Supervisor:
                 host.refuse(self.refusals.at(port))
             except OSError as exc:
                 errors.append(f"capture server :{port}: {exc}")
+        running = {server.name for server in self.servers if server.running}
         for instance in self.instances:
-            if not instance.ingest:
+            # One that is down reads its users again as it starts.
+            if not instance.ingest and instance.label in running:
                 try:
                     self._set_users(instance)
                 except MediaMTXAPIError as exc:
                     errors.append(f"{instance.label}: {exc}")
-        self._refusals_late = bool(errors)
+        self._refusals_retry = time.monotonic() + REFUSALS_RETRY_SECONDS if errors else None
         return errors
 
     def _set_users(self, instance: ServerInstance) -> None:
@@ -1405,6 +1428,14 @@ class Supervisor:
             )
             self.places = places or {}
             self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
+            # A stream that is removed, or has a new path, takes new readers again.
+            self.refusals = self.refusals.among(
+                {camera_key(stack, c) for c in stack.enabled_cameras}
+                | {(r.port, r.name) for r in stack.enabled_replays}
+                | {(c.port, c.name) for c in stack.enabled_copies}
+            )
+            for port, host in self.capture_hosts.items():
+                host.refusing = self.refusals.at(port)
 
         if self.engine_state == "failed":
             update_holds()

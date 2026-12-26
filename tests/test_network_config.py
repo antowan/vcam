@@ -564,11 +564,12 @@ def test_the_supervisor_serves_copies_and_changes_them_in_place(
             assert report()["readers"] == 1
             assert refuse(None) == [] and answers() == [200, 200]
             assert refuse(Refusal.FAIL_AUTH, 0.5) == [] and answers() == [401, 401]
-            assert not runtime.refusals.expire(time.monotonic())
+            runtime._end_refusals(time.monotonic())
+            assert answers() == [401, 401]
             time.sleep(runtime.refusals.wait(time.monotonic(), 5) + 0.01)
-            assert runtime.refusals.expire(time.monotonic())
-            assert runtime._apply_refusals() == [] and runtime._wait_for_links({name}) == []
-            assert answers() == [200, 200] and report()["readers"] == 1
+            runtime._end_refusals(time.monotonic())
+            assert (report()["state"], report()["readers"]) == ("running", 1)
+            assert answers() == [200, 200]
             monkeypatch.setattr(host, "status", lambda name: None)
             monkeypatch.setattr("vcam.supervisor.LINK_SECONDS", 0.2)
             late = [f"the capture server did not apply it to {name}"]

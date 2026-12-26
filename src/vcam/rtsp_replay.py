@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import copy
 import errno
 import logging
 import secrets
@@ -333,6 +334,12 @@ class Program:
             if self.epoch_ns is not None
             else None
         )
+
+    def with_routes(self, routes: tuple[Route, ...]) -> Program:
+        """This playback at other routes; the capture is not walked again."""
+        program = copy.copy(self)
+        program.routes = routes
+        return program
 
     def _plan_loop_steps(self) -> list[tuple[int, int]]:
         """Per-packet sequence and timestamp increments for each extra loop.

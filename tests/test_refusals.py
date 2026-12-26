@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import time
+from pathlib import Path
 from typing import Any
 
 import pytest
 
+from vcam.commands import StepResult
 from vcam.control_models import CameraAction
 from vcam.control_v2 import V2Views
+from vcam.mediamtx import MediaMTXAPIError, MediaMTXClient
 from vcam.model_v2 import StackV2, to_v1
 from vcam.netfaults import Refusal
+from vcam.processes import ManagedProcess
 from vcam.refusals import READER_ACTIONS, Refusals, RefuseCommand, reader_command
+from vcam.supervisor import Supervisor
 
 A, B, C = (8554, "a"), (8554, "b"), (8600, "c")
 
@@ -43,22 +49,105 @@ def stack() -> StackV2:
 
 
 def test_what_one_sets_another_does_not_end() -> None:
-    refusals = Refusals()
-    refusals.update(RefuseCommand("run", (A, C), Refusal.FAIL_AUTH), 100)
-    refusals.update(RefuseCommand("action", (A, B), Refusal.FAIL_AUTH, seconds=30), 100)
-    refusals.update(RefuseCommand("action", (C,), Refusal.REFUSE, seconds=0.2), 100)
-    assert refusals.at(8554) == {"a": Refusal.FAIL_AUTH, "b": Refusal.FAIL_AUTH}
-    assert refusals.at(8600) == {"c": Refusal.REFUSE}
-    assert refusals.wait(100, 1) == pytest.approx(0.2) and refusals.wait(200, 1) == 0
-    assert not refusals.expire(100.1) and refusals.expire(100.2)
-    assert refusals.at(8600) == {"c": Refusal.FAIL_AUTH}, "that of the run is left"
-    refusals.update(RefuseCommand("action", (A, B, C), None, on=False), 101)
-    assert refusals.to_list() == [
+    found = (
+        Refusals()
+        .updated(RefuseCommand("run", (A, C), Refusal.FAIL_AUTH), 100)
+        .updated(RefuseCommand("action", (A, B), Refusal.FAIL_AUTH, seconds=30), 100)
+        .updated(RefuseCommand("action", (C,), Refusal.REFUSE, seconds=0.2), 100)
+    )
+    assert found.at(8554) == {"a": Refusal.FAIL_AUTH, "b": Refusal.FAIL_AUTH}
+    assert found.at(8600) == {"c": Refusal.REFUSE}
+    assert found.wait(100, 1) == pytest.approx(0.2) and found.wait(200, 1) == 0
+    assert (found.over(100.1), found.over(100.2)) == (set(), {C})
+    left = found.left(100.2)
+    assert left.at(8600) == {"c": Refusal.FAIL_AUTH}, "that of the run is left"
+    left = left.updated(RefuseCommand("action", (A, B, C), None, on=False), 101)
+    assert left.to_list() == [
         {"port": 8554, "name": "a", "refusing": "fail-auth"},
         {"port": 8600, "name": "c", "refusing": "fail-auth"},
     ]
-    refusals.update(RefuseCommand("run", (A, C), Refusal.FAIL_AUTH, on=False), 102)
-    assert refusals.to_list() == [] and refusals.wait(102, 1) == 1
+    assert left.among({C}).to_list() == left.to_list()[1:]
+    left = left.updated(RefuseCommand("run", (A, C), Refusal.FAIL_AUTH, on=False), 102)
+    assert left.to_list() == [] and left.wait(102, 1) == 1
+
+
+def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Supervisor, list[Any]]:
+    """A supervisor with one MediaMTX server, and the users it was given over its API."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "a.mp4").touch()
+    document = stack().model_copy(update={"cameras": stack().cameras[:1]})
+    runtime = Supervisor(to_v1(document), Path("unused"), work_dir=tmp_path / "work")
+    given: list[Any] = []
+    monkeypatch.setattr(MediaMTXClient, "set_users", lambda self, users: given.append(users))
+    monkeypatch.setattr(ManagedProcess, "running", property(lambda self: True))
+    runtime.prepare()
+    runtime.engine_state = "running"
+    return runtime, given
+
+
+def test_an_action_that_fails_leaves_nothing_behind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    runtime, given = served(tmp_path, monkeypatch)
+    door = (8554, "gate/sub")
+    away = MediaMTXAPIError("MediaMTX API unreachable")
+
+    def fail(self: MediaMTXClient, users: Any) -> None:
+        raise away
+
+    with monkeypatch.context() as patch:
+        patch.setattr(MediaMTXClient, "set_users", fail)
+        result = runtime._execute(RefuseCommand("action", (door,), Refusal.FAIL_AUTH, seconds=60))
+        assert isinstance(result, StepResult) and result.errors == [f"mediamtx:8554: {away}"]
+        assert runtime.refusals.to_list() == [] and given == []
+
+        # The end of one is not given up, nor asked for at each turn of the loop.
+        patch.undo()
+        monkeypatch.setattr(MediaMTXClient, "set_users", lambda self, users: given.append(users))
+        monkeypatch.setattr(ManagedProcess, "running", property(lambda self: True))
+        assert runtime._execute(
+            RefuseCommand("action", (door,), Refusal.FAIL_AUTH, seconds=60)
+        ) == StepResult(pytest.approx(time.monotonic(), abs=5), [])
+        assert len(given) == 1
+    end = time.monotonic() + 60
+    monkeypatch.setattr(MediaMTXClient, "set_users", fail)
+    runtime._end_refusals(end)
+    runtime._end_refusals(end - 59)
+    assert len([r for r in caplog.records if "cannot change yet" in r.message]) == 1
+    monkeypatch.setattr(MediaMTXClient, "set_users", lambda self, users: given.append(users))
+    runtime._end_refusals(end)
+    assert len(given) == 2 and given[1] != given[0]
+    runtime._end_refusals(end + 60)
+    assert len(given) == 2
+
+
+def test_a_server_that_is_down_learns_it_as_it_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runtime, given = served(tmp_path, monkeypatch)
+    monkeypatch.setattr(ManagedProcess, "running", property(lambda self: False))
+    command = RefuseCommand("run", ((8554, "gate/sub"),), Refusal.FAIL_AUTH)
+    result = runtime._execute(command)
+    assert isinstance(result, StepResult) and (result.errors, given) == ([], [])
+    (server,), (instance,) = runtime.servers, runtime.instances
+    assert server.before_start is not None and instance.users is not None
+    server.before_start()
+    paths = {p.get("path") for user in instance.users for p in user["permissions"]}
+    assert "gate/main" in paths and "gate/sub" not in paths
+
+
+def test_one_ends_with_its_door(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime, _ = served(tmp_path, monkeypatch)
+    runtime.engine_state = "stopped"
+    doors = ((8554, "gate/main"), (8554, "gate/sub"), (8600, "gate/main@network"))
+    runtime._execute(RefuseCommand("action", doors, Refusal.FAIL_AUTH, seconds=60))
+    runtime._apply(runtime.stack, full=False)
+    assert len(runtime.refusals.to_list()) == 3
+    document = stack()
+    document.cameras[0].streams[0].network = None
+    document.cameras[0].streams[1].path = "elsewhere"
+    runtime._apply(to_v1(document), full=False)
+    assert [item["name"] for item in runtime.refusals.to_list()] == ["gate/main"]
 
 
 @pytest.mark.parametrize(

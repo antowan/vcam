@@ -599,9 +599,10 @@ POST /api/v2/cameras/gate/actions
 ```
 
 `for` is in seconds, 1 to 604,800, and required. Without `stream`, the action is on every stream of the camera that can
-do it. It ends by itself, or with `{"action": "accept"}`. The operation succeeds once new readers are turned away. The
-configuration does not change; the action outlasts a restart of the camera or of its servers, not of the engine's
-process. `refusing` in a stream's state, and in its `network`, is `refuse`, `fail-auth` or `null`.
+do it. It ends by itself, or with `{"action": "accept"}`. The operation succeeds once new readers are turned away; one
+that fails changes nothing. The configuration does not change. The action outlasts a restart of the camera or of its
+servers, not of the engine's process, and ends when the stream is removed, disabled, or gets another path or port.
+`refusing` in a stream's state, and in its `network`, is `refuse`, `fail-auth` or `null`.
 
 In `vcam`: `vcam camera refuse gate --for 30s`, `vcam camera fail-auth gate --for 5m --stream main` and
 `vcam camera accept gate`. A [scenario](scenarios.md#new-readers-turned-away) has both as actions of its steps, which

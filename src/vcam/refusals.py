@@ -13,7 +13,7 @@ path, which disconnects those it has.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Container, Iterable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 
@@ -96,26 +96,39 @@ def reader_command(
     )
 
 
+Hold = tuple[str, CameraKey, Refusal]
+"""Who, at which door, and what a new reader gets there."""
+
+
 class Refusals:
-    """Who turns readers away at which door, and until when."""
+    """Who turns readers away at which door, and until when; a change makes a new one."""
 
-    def __init__(self) -> None:
-        self._held: dict[tuple[str, CameraKey, Refusal], float | None] = {}
+    def __init__(self, held: Mapping[Hold, float | None] | None = None) -> None:
+        self._held = dict(held or {})
 
-    def update(self, command: RefuseCommand, now: float) -> None:
+    def updated(self, command: RefuseCommand, now: float) -> Refusals:
+        held = dict(self._held)
         for door in command.doors:
             for refusal in Refusal if command.refusal is None else (command.refusal,):
-                self._held.pop((command.holder, door, refusal), None)
+                held.pop((command.holder, door, refusal), None)
             if command.on and command.refusal is not None:
                 until = None if command.seconds is None else now + command.seconds
-                self._held[command.holder, door, command.refusal] = until
+                held[command.holder, door, command.refusal] = until
+        return Refusals(held)
 
-    def expire(self, now: float) -> bool:
-        """Forget what is over at ``now``; whether anything was."""
-        over = [key for key, until in self._held.items() if until is not None and until <= now]
-        for key in over:
-            del self._held[key]
-        return bool(over)
+    def over(self, now: float) -> set[CameraKey]:
+        """The doors where one is over at ``now``."""
+        return {
+            door for (_, door, _), until in self._held.items() if until is not None and until <= now
+        }
+
+    def left(self, now: float) -> Refusals:
+        """Without those that are over at ``now``."""
+        return Refusals({k: until for k, until in self._held.items() if not until or until > now})
+
+    def among(self, doors: Container[CameraKey]) -> Refusals:
+        """Those of ``doors`` alone: one ends with its door."""
+        return Refusals({key: until for key, until in self._held.items() if key[1] in doors})
 
     def wait(self, now: float, longest: float) -> float:
         """How long until the next one is over, ``longest`` at most."""

@@ -316,14 +316,12 @@ class CaptureServer:
         name: str, spec: dict[str, Any], routes: tuple[Route, ...], old: Served | None
     ) -> Program:
         if isinstance(old, Program):
-            # Only who may read it, or where, changed: keep the timeline.
-            source, epoch_ns = old.source, old.epoch_ns
-        else:
-            source = _load(name, spec)
-            epoch = spec.get("epoch_ns")
-            # Outside a scene every program still plays one timeline for all
-            # of its readers, like a real camera: this one starts now.
-            epoch_ns = int(epoch) if epoch is not None else time.monotonic_ns()
+            return old.with_routes(routes)  # Only who may read it, or where, changed.
+        source = _load(name, spec)
+        epoch = spec.get("epoch_ns")
+        # Outside a scene every program still plays one timeline for all
+        # of its readers, like a real camera: this one starts now.
+        epoch_ns = int(epoch) if epoch is not None else time.monotonic_ns()
         loop_period = spec.get("loop_period")
         return Program(
             source,
