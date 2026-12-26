@@ -90,7 +90,8 @@ def test_the_measures_of_known_streams(tmp_path: Path) -> None:
 
     try:
         wait_until(lambda: measured("copy") and measured("hevc"), timeout=60)
-        time.sleep(8)
+        # ffmpeg 8.0 sends a file 5 % too fast for its first ten seconds.
+        time.sleep(20)
         copy, hevc = stream("copy"), stream("hevc")
         assert (copy["readers"], copy["connections"], copy["clients"]) == (0, [], [])
         found = copy["metrics"]
