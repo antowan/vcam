@@ -28,10 +28,12 @@ from .model_v2 import CameraV2, StackV2, StreamSpec
 from .netfaults import OutageMode
 from .picture import PictureEffect
 from .reconcile import CameraKey
+from .refusals import RefuseCommand, doors
 from .run_record import RunRecorder, RunRecordError, RunStore
 from .scenario import (
     NETWORK_ACTIONS,
     PICTURE_ACTIONS,
+    READER_ACTIONS,
     Action,
     Checked,
     PlannedStep,
@@ -45,7 +47,7 @@ from .scenario import (
 from .scenario_run import Begun, ScenarioRun, Undone
 from .sources import redact_text
 
-Command = StreamsCommand | LinkCommand | ReadyCommand | PictureCommand
+Command = StreamsCommand | LinkCommand | RefuseCommand | ReadyCommand | PictureCommand
 #: Makes the command of an action, and says which streams it had to leave out.
 MakeCommand = Callable[[], tuple[Command, list[str]]]
 
@@ -390,6 +392,27 @@ class ScenarioRuns:
             # Nothing holds a stream that is gone: there is nothing to give back.
             return StreamsCommand(action, streams, captures), [] if action == "start" else gone
 
+        held: set[CameraKey] = set()
+
+        def readers(action: str) -> tuple[RefuseCommand, list[str]]:
+            refusal, on = READER_ACTIONS[step.action], action == "stop"
+            stack = self.controller.v2_views()[0].stack
+            port = self.controller.target_stack.server.rtsp_port
+            found: list[CameraKey] = []
+            gone: list[str] = []
+            for target, camera, stream in _find(stack, planned.targets):
+                if camera is None or stream is None:
+                    gone.append(_gone(target))
+                else:
+                    found += doors(stack, camera, stream, refusal, port)
+            if on and not found:
+                raise _NotTaken("; ".join(gone) or "no reader of these streams can be refused")
+            if on:
+                held.update(found)
+            # A stream that has a new path since is given back at both.
+            command = RefuseCommand("run", tuple({*found, *held}), refusal, on)
+            return command, gone if on else []
+
         def picture(action: str) -> tuple[PictureCommand, list[str]]:
             on = action == "stop"
             streams, _, gone = self._streams(planned.targets)
@@ -405,6 +428,8 @@ class ScenarioRuns:
             command = fault
         elif step.action in PICTURE_ACTIONS:
             command = picture
+        elif step.action in READER_ACTIONS:
+            command = readers
         restart = step.action is Action.RESTART
         try:
             began, error = self._run(lambda: command("restart" if restart else "stop"))
@@ -481,19 +506,31 @@ def _action_document(operation: Operation, asked: Any, at: float) -> dict[str, A
     }
 
 
+def _find(
+    stack: StackV2, targets: Iterable[Target]
+) -> Iterator[tuple[Target, CameraV2 | None, StreamSpec | None]]:
+    """The camera and the stream of each target, None for one that is gone."""
+    cameras = {camera.id: camera for camera in stack.cameras}
+    for target in targets:
+        camera = cameras.get(target[0])
+        stream = next((s for s in camera.streams if s.name == target[1]), None) if camera else None
+        yield target, camera, stream
+
+
+def _gone(target: Target) -> str:
+    return f"{'/'.join(target)} is not in the configuration any more"
+
+
 def _publishers(
     stack: StackV2, targets: Iterable[Target], rtsp_port: int
 ) -> tuple[tuple[CameraKey, ...], tuple[CameraKey, ...], list[str]]:
     """``targets`` as the engine names them, its capture programs, and what is gone."""
-    cameras = {camera.id: camera for camera in stack.cameras}
     streams: list[CameraKey] = []
     captures: list[CameraKey] = []
     gone: list[str] = []
-    for camera_id, name in targets:
-        camera = cameras.get(camera_id)
-        stream = next((s for s in camera.streams if s.name == name), None) if camera else None
+    for target, camera, stream in _find(stack, targets):
         if camera is None or stream is None:
-            gone.append(f"{camera_id}/{name} is not in the configuration any more")
+            gone.append(_gone(target))
         elif camera.is_exact(stream):
             captures.append((stack.captures.port, f"{camera.id}/{stream.sensor}"))
         else:

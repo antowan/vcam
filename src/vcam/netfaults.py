@@ -43,6 +43,15 @@ class OutageMode(str, Enum):
     """Every reader's connection is reset, and new ones are refused."""
 
 
+class Refusal(str, Enum):
+    """What a new reader gets."""
+
+    REFUSE = "refuse"
+    """``503 Service Unavailable``."""
+    FAIL_AUTH = "fail-auth"
+    """``401 Unauthorized``, whatever its credentials."""
+
+
 class Outage(BaseModel):
     """A link that goes down for ``duration`` seconds every ``interval`` seconds."""
 
@@ -358,5 +367,6 @@ __all__ = [
     "NetworkFaults",
     "Outage",
     "OutageMode",
+    "Refusal",
     "outage_down",
 ]

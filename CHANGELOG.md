@@ -74,6 +74,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of the scenario. `rewinds` in the run and its check names the streams that
   start again.
 
+- **New readers turned away for a while**, those connected playing on: `refuse`
+  (503, on a faulted copy or a stream served as captured) and `fail-auth` (401,
+  on any stream). As steps of a scenario, as camera actions with a duration, and
+  with `vcam camera refuse`, `fail-auth` and `accept`. Capability
+  `reader-faults`; see "New readers turned away" in `docs/camera-model.md`.
+
 ### Changed
 
 - **New network faults start their own pattern**: when the faults of a stream

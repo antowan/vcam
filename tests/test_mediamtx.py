@@ -5,6 +5,7 @@ from __future__ import annotations
 import socket
 from pathlib import Path
 
+import pytest
 import yaml
 
 from vcam.mediamtx import (
@@ -170,6 +171,27 @@ def test_local_publishers_stay_anonymous_under_auth() -> None:
     ]
     assert len(publishers) == 1
     assert publishers[0]["ips"] == ["127.0.0.1", "::1"]
+
+
+@pytest.mark.parametrize("auth", [None, AuthSpec(username="reader", password="s3cr3t")])
+def test_nobody_may_read_a_closed_camera(auth: AuthSpec | None) -> None:
+    server = ServerSpec(auth=auth)
+    own = AuthSpec(username="ann", password="pw")
+    cameras = [
+        CameraSpec(name="shut", source="a.mp4"),
+        CameraSpec(name="own", source="a.mp4", auth=own),
+        CameraSpec(name="open", source="a.mp4"),
+    ]
+
+    def readable(closed: set[str]) -> set[str | None]:
+        users = build_auth_users(server, cameras, closed)
+        return {p.get("path") for u in users for p in u["permissions"] if p["action"] == "read"}
+
+    assert readable(set()) == {"shut", "own", "open"}
+    assert readable({"shut"}) == {"own", "open"}
+    assert readable({"shut", "own", "open"}) == set()
+    users = build_auth_users(server, cameras[:1], {"shut"})
+    assert any(p == {"action": "publish"} for u in users for p in u["permissions"])
 
 
 def test_api_is_restricted_to_loopback(stack: CameraStack) -> None:

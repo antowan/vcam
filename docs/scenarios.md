@@ -63,6 +63,8 @@ given twice in one step is refused: most often, the `-` of the next step is miss
 | `network` | Lost, late, reordered or duplicated packets, or a bandwidth cap: what `faults` says | The faulted copy |
 | `stall` | Nothing comes any more, and connections stay open | The faulted copy |
 | `reset` | Connections are reset, and new ones refused | The faulted copy |
+| `refuse` | New readers get `503 Service Unavailable`; those connected play on | The new readers of the faulted copy, or of a stream served as captured |
+| `fail-auth` | New readers get `401 Unauthorized`, whatever their password; those connected play on | The new readers of the stream, and of its faulted copy |
 | `black` | A black picture | The picture of the stream |
 | `noise` | A strong grain over the picture, the same on every frame | The picture of the stream |
 | `freeze` | The last picture, held | The picture of the stream |
@@ -71,6 +73,22 @@ given twice in one step is refused: most often, the `-` of the next step is miss
 `network`, `stall` and `reset` act on the stream's [faulted copy](network-faults.md), never on the stream itself. The
 stream needs one before the run, so that readers are already on it: `network: {}` in its configuration serves a copy
 with no fault.
+
+### New readers turned away
+
+`refuse` is a camera at its limit of connections, and `fail-auth` one whose password changed. Neither ends a connection:
+a device under test meets them when it connects again, so give it a reason to, such as a `disconnect` that ends while
+they last. They can act on a stream at the same time as any other action, but not both at once.
+
+- `refuse` needs the engine's own RTSP server, as `network` does: MediaMTX, which serves the other URLs, cannot refuse a
+  reader and keep the others. It acts on the faulted copy of a stream, or on the exact stream of a capture without one.
+- `fail-auth` acts on every URL of the stream. It works without credentials in the configuration too.
+- During a `stall` or a `reset`, new readers of the copy meet that instead.
+- The engine reads its streams back to measure them. When a stream that fails to authenticate also stops, its measures
+  come back only once `fail-auth` ends. A thumbnail or a preview of it can fail meanwhile.
+
+Without a scenario, for one camera: `vcam camera refuse gate --for 30s`, `vcam camera fail-auth gate --for 5m`, and
+`vcam camera accept gate` to end them early. See [Camera model](camera-model.md#new-readers-turned-away) for the API.
 
 ### Picture effects
 
@@ -119,11 +137,11 @@ with 2.
 | `camera_disabled` | The camera is disabled |
 | `no_target` | `all` or a scene has no enabled camera |
 | `not_running` | A stream is not running, or its faulted copy is not |
-| `no_network_copy` | A `network`, `stall` or `reset` step targets a stream without a faulted copy |
+| `no_network_copy` | A `network`, `stall`, `reset` or `refuse` step targets a stream without a faulted copy |
 | `fixed_picture` | A picture effect targets a stream on a clock, a capture served as it is, or a source with `realtime: false`; the message says which |
 | `published_together` | Another stream would stop too, because both come from one program (a main and a sub stream of one sensor, for example). Target both, or the camera |
 | `too_late` | A step starts or ends after the scenario does |
-| `overlap` | Two steps act on one stream at the same time, its picture included. A step may start as another ends. A stream and its faulted copy are apart |
+| `overlap` | Two steps act on one stream at the same time, its picture included. A step may start as another ends. A stream, its faulted copy and its new readers are apart |
 
 ## Run a scenario
 
@@ -142,8 +160,8 @@ command prints each step as it starts and ends, and exits with 1 when the run di
 - `vcam scenario status` shows the latest run, and `vcam scenario stop` ends it. Both take the ID of a run.
   `stop` exits with 1 when the engine is too busy to have brought every stream back within 20 s; it still does.
 - At the end of a run, on a stop, and when the engine stops, every stream a step acted on comes back: it starts again,
-  its faulted copy gets the faults of its configuration back, and its picture is served as before. The configuration
-  never changes.
+  its faulted copy gets the faults of its configuration back, its new readers are taken again, and its picture is
+  served as before. The configuration never changes.
 - A step that fails on one stream still acts on the others, and the run goes on. The run says what failed.
 - A camera can be changed, stopped or started by hand during a run: the steps still act on it, and the end of a
   `disconnect` starts it. Changing the path or the port of a stream while a step holds it brings it back at once, and

@@ -2028,6 +2028,7 @@ def inputs_describe(
 
 
 def register(app: typer.Typer) -> None:
+    from . import control_cli_readers  # noqa: F401 - adds commands to `vcam camera`
     from .control_cli_media import devices
     from .control_cli_scenarios import scenario_app
 

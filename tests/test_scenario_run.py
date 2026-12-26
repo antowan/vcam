@@ -37,13 +37,14 @@ from vcam.control_client_v2 import ControlClientV2
 from vcam.control_scenarios import ScenarioRuns, _publishers
 from vcam.control_v2 import V2Views
 from vcam.model_v2 import StackV2, to_v1
-from vcam.netfaults import OutageMode
+from vcam.netfaults import OutageMode, Refusal
 from vcam.picture import PictureEffect
+from vcam.refusals import RefuseCommand
 from vcam.scenario import PlannedStep, Step, check
 from vcam.scenario_run import Begun, ScenarioRun, Undone
 from vcam.supervisor import Supervisor
 
-Command = StreamsCommand | LinkCommand | ReadyCommand | PictureCommand
+Command = StreamsCommand | LinkCommand | RefuseCommand | ReadyCommand | PictureCommand
 
 # -- the run on its own ------------------------------------------------------------
 
@@ -402,6 +403,50 @@ def test_a_network_step_faults_the_copy_and_gives_its_own_faults_back(
     assert faulted is not None and faulted.faults is not None
     assert (faulted.faults.loss, faulted.down) == (5, None)
     assert links[1] == links[3] == links[5] == {copy: None}
+
+
+def test_a_step_turns_new_readers_away_and_takes_them_again(
+    commands: Commands, client: TestClient
+) -> None:
+    steps = [
+        {"at": 0, "targets": ["gate"], "action": "refuse", "for": 1},
+        {"at": 1, "targets": ["gate", "lobby/sub"], "action": "fail-auth", "for": 1},
+    ]
+    run = client.post("/api/v2/runs", json={"text": text(*steps, duration=2)}).json()
+    assert finished(client, run["id"])["status"] == "completed"
+    asked = [command for command in commands.asked if isinstance(command, RefuseCommand)]
+    copy = (8600, "gate/main@network")
+    assert len(asked) == len(commands.asked)
+    assert [(c.refusal, c.on, c.holder, set(c.doors)) for c in asked] == [
+        (Refusal.REFUSE, True, "run", {copy}),
+        (Refusal.REFUSE, False, "run", {copy}),
+        (Refusal.FAIL_AUTH, True, "run", {copy, GATE, SUB}),
+        (Refusal.FAIL_AUTH, False, "run", {copy, GATE, SUB}),
+    ]
+
+
+def test_a_camera_action_turns_new_readers_away(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine, "_require_engine", lambda doing: None)
+
+    def act(camera: str, **body: Any) -> dict[str, Any]:
+        found = client.post(f"/api/v2/cameras/{camera}/actions", json=body).json()
+        if "id" not in found:
+            return found["error"]
+        return client.get(f"/api/v2/operations/{found['id']}").json()
+
+    assert act("gate", action="fail-auth", **{"for": 30})["status"] == "succeeded"
+    (command,) = commands.asked
+    assert isinstance(command, RefuseCommand)
+    assert (command.holder, command.seconds) == ("action", 30)
+    commands.errors = ["the capture server is away"]
+    failed = act("gate", action="accept", stream="main")
+    assert (failed["status"], failed["error"]["message"]) == ("failed", commands.errors[0])
+    assert act("lobby", action="refuse", **{"for": 30})["code"] == "no_network_copy"
+    assert act("gate", action="refuse", stream="x", **{"for": 30})["code"] == "stream_not_found"
+    assert act("gate", action="refuse")["code"] == "invalid_request"
+    assert len(commands.asked) == 2
 
 
 FX = {"at": 0, "targets": ["lobby/sub", "gate"], "action": "black", "for": 1}

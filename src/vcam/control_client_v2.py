@@ -334,6 +334,44 @@ class ControlClientV2:
         path = f"cameras/{_id(camera_id)}/actions"
         return self._act(path, {"action": action}, wait, timeout, idempotency_key)
 
+    def turn_readers_away(
+        self,
+        camera_id: str,
+        how: Literal["refuse", "fail-auth"],
+        seconds: float,
+        *,
+        stream: str | None = None,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Turn new readers away for a while; those connected go on (``reader-faults``).
+
+        ``refuse`` answers 503, and only the engine's own RTSP server can: the
+        faulted copy of a stream, or an exact stream. ``fail-auth`` answers 401.
+        Without ``stream``, on every stream of the camera. The operation is done
+        once the readers are turned away, not once they are taken again.
+        """
+        self.require("reader-faults")
+        body = {"action": how, "for": seconds} | ({"stream": stream} if stream else {})
+        path = f"cameras/{_id(camera_id)}/actions"
+        return self._act(path, body, wait, timeout, idempotency_key)
+
+    def accept_readers(
+        self,
+        camera_id: str,
+        *,
+        stream: str | None = None,
+        wait: bool = True,
+        timeout: float = 120,
+        idempotency_key: str | None = None,
+    ) -> dict[str, Any]:
+        """End :meth:`turn_readers_away` before its time."""
+        self.require("reader-faults")
+        body = {"action": "accept"} | ({"stream": stream} if stream else {})
+        path = f"cameras/{_id(camera_id)}/actions"
+        return self._act(path, body, wait, timeout, idempotency_key)
+
     # -- scenes ---------------------------------------------------------------------
 
     def scenes(self) -> list[dict[str, Any]]:

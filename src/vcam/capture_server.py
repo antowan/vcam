@@ -56,7 +56,7 @@ from typing import Any
 
 from . import replay_source
 from .errors import VcamError
-from .netfaults import NetworkFaults, OutageMode
+from .netfaults import NetworkFaults, OutageMode, Refusal
 from .rtsp_relay import RelayFeed, RelayProgram, Upstream
 from .rtsp_replay import Program, ReplayServer, Route, Served
 
@@ -126,6 +126,7 @@ def _routes(spec: dict[str, Any]) -> tuple[Route, ...]:
             track=route.get("track"),
             faults=NetworkFaults.model_validate(route["network"]) if "network" in route else None,
             down=OutageMode(route["down"]) if route.get("down") else None,
+            refusing=Refusal(route["refusing"]) if route.get("refusing") else None,
         )
         for route in spec.get("routes", [])
     )
