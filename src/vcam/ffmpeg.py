@@ -148,6 +148,7 @@ def encoded_for(
             encoder=encoders.AUTO,
             bitrate=f"{bitrate // 1000}k" if bitrate else unknown,
         )
+        camera = camera.model_copy(update={"video": video})
     update: dict[str, object] = {}
     if noisy and video.bitrate is None:
         update["bitrate"] = _effective_bitrate(camera) or NOISE_BITRATE

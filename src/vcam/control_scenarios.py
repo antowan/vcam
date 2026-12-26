@@ -191,7 +191,8 @@ class ScenarioRuns:
             return Begun(error=str(exc))
         try:
             if error is None and (late := self._wait_ready(stopped)):
-                error = f"not publishing after {READY_SECONDS:g} s: {', '.join(late)}"
+                names = [f"{name} ({why})" if why else name for name, why in late.items()]
+                error = f"not publishing after {READY_SECONDS:g} s: {', '.join(names)}"
         except Exception as exc:  # whatever it is, the streams have to be given back
             logger.exception("scenario: cannot tell whether the streams are ready")
             error = redact_text(str(exc)) or type(exc).__name__
@@ -207,8 +208,8 @@ class ScenarioRuns:
             gone += missing
         return ReadyCommand(effects), gone
 
-    def _wait_ready(self, stopped: Callable[[], bool]) -> list[str]:
-        """Wait for the streams with picture effects to publish; those that do not."""
+    def _wait_ready(self, stopped: Callable[[], bool]) -> dict[str, str]:
+        """Wait for the streams with picture effects to publish; those that do not, and why."""
         deadline = time.monotonic() + READY_SECONDS
         while True:
             late = self.controller.supervisor.not_ready()
@@ -247,10 +248,8 @@ class ScenarioRuns:
             streams, _, gone = self._streams(planned.targets)
             if on and not streams:
                 raise _NotTaken("; ".join(gone))
-            if on and not self.controller.supervisor.effects.keys() >= set(streams):
-                # A new path or port since the run started: the others are not touched.
-                self._run(lambda: self._ready_command(found))
-            command = PictureCommand(streams, PICTURE_ACTIONS[step.action], on)
+            ready = self._ready_command(found)[0].effects if on else None
+            command = PictureCommand(streams, PICTURE_ACTIONS[step.action], on, ready)
             return command, gone if on else []
 
         command: Callable[[str], tuple[Command, list[str]]] = act

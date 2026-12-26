@@ -60,7 +60,7 @@ from .models import (
 )
 from .picture import PictureEffect, PictureSwitch, StreamEffects
 from .probe import MediaInfo, try_probe
-from .processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess
+from .processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess, Publisher
 from .reconcile import (
     CameraKey,
     MediaAdmission,
@@ -301,6 +301,8 @@ class Supervisor:
         self.link_faults: dict[str, LinkFault] = {}
         # Picture effects that streams can get for a while, apart from it too.
         self.effects: dict[CameraKey, StreamEffects] = {}
+        self._not_back: set[CameraKey] = set()
+        """Streams whose publisher did not start again as their effects changed."""
         # Epochs of scenes whose members are all replays, chosen on first use.
         self.scene_epochs: dict[str, int] = {}
         self._capture_periods: dict[tuple[Path, Path | None, tuple[int, ...]], float] = {}
@@ -674,13 +676,13 @@ class Supervisor:
 
     def _publisher(
         self, cameras: list[CameraSpec], info: MediaInfo | None, instance: ServerInstance
-    ) -> ManagedProcess:
+    ) -> Publisher:
         """One ffmpeg publishing ``cameras``: one camera, or every stream of a sensor."""
         outputs = [(camera, self.stack.publish_url(camera)) for camera in cameras]
         first = cameras[0]
         name = first.name if len(cameras) == 1 else f"sensor {first.sensor}"
         if first.is_device:
-            publisher: ManagedProcess = DevicePublisher(
+            publisher: Publisher = DevicePublisher(
                 first,
                 outputs[0][1],
                 devices=devices.configure(self.ffmpeg),
@@ -710,7 +712,6 @@ class Supervisor:
                 log_level=self.ffmpeg_log_level,
                 name=name,
             )
-        publisher.published = cameras
         publisher.picture = self._picture_switch(cameras)
         return publisher
 
@@ -894,11 +895,11 @@ class Supervisor:
                 wanted = set(host.programs) if names is None else names & set(host.programs)
                 host.wait_applied(wanted, timeout, self._stop)
 
-    def _publishers(self) -> list[tuple[ManagedProcess, list[CameraRuntime]]]:
+    def _publishers(self) -> list[tuple[Publisher, list[CameraRuntime]]]:
         """Each ffmpeg publisher once, with the runtimes it publishes (several for a sensor)."""
-        publishers: dict[int, tuple[ManagedProcess, list[CameraRuntime]]] = {}
+        publishers: dict[int, tuple[Publisher, list[CameraRuntime]]] = {}
         for runtime in self.runtimes:
-            if isinstance(runtime.process, ManagedProcess):
+            if isinstance(runtime.process, Publisher):
                 entry = publishers.setdefault(id(runtime.process), (runtime.process, []))
                 entry[1].append(runtime)
         return list(publishers.values())
@@ -1149,6 +1150,8 @@ class Supervisor:
         result = StepResult(time.monotonic(), [])
         before = {key: stream.ready for key, stream in self.effects.items()}
         changed = {key for key in {*before, *wanted} if before.get(key) != wanted.get(key)}
+        changed |= self._not_back
+        self._not_back = set()
         self.effects = {
             key: StreamEffects(ready) if key in changed else self.effects[key]
             for key, ready in wanted.items()
@@ -1157,7 +1160,7 @@ class Supervisor:
             keys = [camera_key(self.stack, runtime.camera) for runtime in runtimes]
             if changed.isdisjoint(keys):
                 continue
-            process.picture = self._picture_switch(process.published)
+            process.picture = self._picture_switch([camera for camera, _ in process.outputs])
             for runtime in runtimes:
                 runtime.refresh_mode()
             if process.held or process.suspended:
@@ -1165,25 +1168,27 @@ class Supervisor:
             try:
                 self._camera_action(keys[0], "restart")
             except (LookupError, OSError, VcamError) as exc:
+                self._not_back.update(keys)
                 result.errors.append(str(exc))
         return result
 
     def _switch_picture(self, command: PictureCommand) -> StepResult:
-        result = StepResult(time.monotonic(), [])
+        errors = self._make_ready(command.ready).errors if command.ready is not None else []
+        result = StepResult(time.monotonic(), errors)
         times = []
         for key in command.streams:
-            if key in self.effects and not command.on:
-                # A stream without a publisher now must not get it back with the next one.
-                self.effects[key].on.discard(command.effect)
             runtime = self.runtime_for(key)
             process = runtime.process if runtime is not None else None
             if (
-                not isinstance(process, ManagedProcess)
+                not isinstance(process, Publisher)
                 or (picture := process.picture) is None
                 or command.effect not in picture.ready_on(key[1])
             ):
                 if command.on:
                     result.errors.append(f"{key[1]!r} on port {key[0]} cannot get this effect now")
+                elif key in self.effects:
+                    # Its next publisher must not start with it.
+                    self.effects[key].on.discard(command.effect)
                 continue
             at = picture.switch(key[1], command.effect, command.on)
             if at is not None:
@@ -1192,15 +1197,15 @@ class Supervisor:
                 result.errors.append(f"{key[1]!r} on port {key[0]} is not publishing now")
         return dataclasses.replace(result, began=min(times, default=result.began))
 
-    def not_ready(self) -> list[str]:
-        """The streams with picture effects whose publisher is not back yet."""
-        return [
-            runtime.camera.name
+    def not_ready(self) -> dict[str, str]:
+        """The streams with picture effects whose publisher is not back yet, and what it said."""
+        return {
+            runtime.camera.name: process.said()
             for process, runtimes in self._publishers()
             if process.picture is not None and not (process.held or process.suspended)
             if not (process.running and process.picture.publishing)
             for runtime in runtimes
-        ]
+        }
 
     def _wait_for_links(self, names: set[str]) -> list[str]:
         """Give the capture servers a moment to serve copies as asked; those they do not."""

@@ -287,12 +287,15 @@ class Commands:
         self.asked: list[Command] = []
         self.fail: Callable[[Any], Exception | None] = lambda command: None
         self.errors: list[str] = []
+        self.ahead = 0.0
+        """How long after the command a picture changes."""
 
     def submit(self, command: Command) -> Future:
         self.asked.append(command)
         error = self.fail(command)
         if error is None:
-            command.future.set_result(StepResult(time.monotonic(), self.errors))
+            ahead = self.ahead if isinstance(command, PictureCommand) else 0
+            command.future.set_result(StepResult(time.monotonic() + ahead, self.errors))
         else:
             command.future.set_exception(error)
         return command.future
@@ -399,7 +402,7 @@ def test_a_run_makes_its_streams_ready_for_the_picture_effects(
     engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     late = ["gate/main"] * 3
-    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: [late.pop()] if late else [])
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {late.pop(): ""} if late else {})
     freeze = {"at": 1, "targets": ["gate"], "action": "freeze", "for": 1}
     body = {"text": text(FX, freeze, duration=2)}
     run = finished(client, client.post("/api/v2/runs", json=body).json()["id"])
@@ -422,10 +425,13 @@ def test_a_run_whose_streams_do_not_come_back_fails(
     engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(control_scenarios, "READY_SECONDS", 0.2)
-    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: ["gate/main"])
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {"gate/main": "No such filter"})
     run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
     run = finished(client, run_id)
-    assert (run["status"], run["error"]) == ("failed", "not publishing after 0.2 s: gate/main")
+    assert (run["status"], run["error"]) == (
+        "failed",
+        "not publishing after 0.2 s: gate/main (No such filter)",
+    )
     assert [type(command) for command in commands.asked] == [ReadyCommand, ReadyCommand]
 
     # A stop does not wait for them.
@@ -440,10 +446,31 @@ def test_a_run_whose_streams_do_not_come_back_fails(
     assert (run["status"], run["error"]) == ("failed", "the engine is shutting down")
 
 
+def test_an_engine_that_stops_ends_a_run_that_is_getting_ready(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {"gate/main": ""})
+    run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
+    until(lambda: bool(commands.asked))
+    monkeypatch.setattr(engine.supervisor, "engine_state", "stopping")
+    run = finished(client, run_id)
+    assert (run["status"], run["error"]) == ("interrupted", None)
+
+
+def test_a_picture_is_back_when_the_engine_says(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {})
+    monkeypatch.setattr(commands, "ahead", 0.8)
+    run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
+    [firing] = finished(client, run_id)["firings"]
+    assert 0.8 <= firing["started_at"] < 1.5 and 1.8 <= firing["ended_at"] < 2.5
+
+
 def test_the_streams_come_back_when_waiting_for_them_breaks(
     engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken() -> list[str]:
+    def broken() -> dict[str, str]:
         raise AttributeError("a bug")
 
     monkeypatch.setattr(engine.supervisor, "not_ready", broken)
@@ -465,22 +492,22 @@ def test_a_stream_with_a_new_path_is_made_ready_again(
         return keys, captures, gone
 
     monkeypatch.setattr(ScenarioRuns, "_streams", streams)
-    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: [])
-    monkeypatch.setattr(engine.supervisor, "effects", {SUB: None, GATE: None})
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {})
     steps = [FX, {**FX, "at": 2}]
     run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=3)}).json()["id"]
     until(lambda: len(commands.asked) == 3)
     renamed[0] = True
     assert [f["error"] for f in finished(client, run_id)["firings"]] == [None, None]
-    _, _, _, again, black, *_ = commands.asked
-    assert isinstance(again, ReadyCommand) and isinstance(black, PictureCommand)
-    assert again.effects.keys() == {SUB, moved} and black.streams == (SUB, moved)
+    first, off_, black, *_ = [c for c in commands.asked if isinstance(c, PictureCommand)]
+    assert first.ready is not None and first.ready.keys() == {SUB, GATE}
+    assert off_.ready is None
+    assert black.ready is not None and black.ready.keys() == {SUB, moved} == set(black.streams)
 
 
 def test_a_picture_step_whose_camera_is_gone_fails(
     engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: [])
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: {})
     known = ScenarioRuns._streams
     calls = iter([known, known])
 
@@ -687,12 +714,12 @@ def test_the_commands_run_follow_and_stop(
 
         with monkeypatch.context() as patch:
             patch.setattr(control_scenarios, "READY_SECONDS", 0)
-            patch.setattr(engine.supervisor, "not_ready", lambda: ["gate/main"])
+            patch.setattr(engine.supervisor, "not_ready", lambda: {"gate/main": "No such filter"})
             file.write_text(text(FX, duration=1), encoding="utf-8")
             unready = run("run", str(file))
             assert unready.exit_code == 1
             assert "nightly failed after" in unready.output
-            assert "not publishing after 0 s: gate/main" in unready.output
+            assert "not publishing after 0 s: gate/main (No such" in unready.output
         file.write_text(text(off("gate", 0, **{"for": 1}), duration=1), encoding="utf-8")
 
         # An engine that does not answer for a moment does not end the command.

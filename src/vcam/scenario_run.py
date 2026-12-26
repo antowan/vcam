@@ -145,6 +145,7 @@ class ScenarioRun:
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
                 "elapsed": round(self._now() if self._elapsed is None else self._elapsed, 3),
+                "restarts": self.checked.restarts,
                 "steps": [step.to_dict() for step in self.checked.steps],
                 "firings": [firing.to_dict() for firing in self.firings],
             }

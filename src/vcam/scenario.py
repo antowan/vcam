@@ -25,7 +25,7 @@ from pydantic import (
 )
 
 from .errors import ConfigError
-from .model_v2 import CameraV2, StackV2, StreamSpec
+from .model_v2 import MEDIA_PATHS_DOC, CameraV2, StackV2, StreamSpec
 from .models import CAMERA_NAME_RE
 from .netfaults import NetworkFaults
 from .picture import PictureEffect
@@ -431,8 +431,8 @@ class _Check:
                 continue
             if (status := self.status(camera, stream, copy)) != "running":
                 down.append(f"{label} ({status})")
-            if step.action in PICTURE_ACTIONS and not self._picture_changes(camera, stream):
-                fixed.append(label)
+            if step.action in PICTURE_ACTIONS and (why := self._fixed_picture(camera, stream)):
+                fixed.append(f"{label} ({why})")
             if copy or step.action in PICTURE_ACTIONS:
                 continue
             others = [
@@ -455,20 +455,21 @@ class _Check:
             )
             self._problem(index, "targets", "no_network_copy", message)
         if fixed:
-            message = (
-                f"the picture cannot change during a run: {', '.join(fixed)}; "
-                "it needs a stream that ffmpeg encodes as it plays, without a clock, "
-                "from a capture's re-encoded stream or a source read in real time"
-            )
+            message = f"the picture cannot change: {', '.join(fixed)} (see {MEDIA_PATHS_DOC})"
             self._problem(index, "targets", "fixed_picture", message)
         if down:
             what = "faulted copy not running" if copy else "not running"
             self._problem(index, "targets", "not_running", f"{what}: {', '.join(down)}")
 
-    def _picture_changes(self, camera: CameraV2, stream: StreamSpec) -> bool:
-        """Whether an effect can be switched at a given time of the stream."""
-        real_time = camera.sensor(stream.sensor).realtime
-        return real_time and self.stack.media_path(camera, stream) == "ffmpeg"
+    def _fixed_picture(self, camera: CameraV2, stream: StreamSpec) -> str | None:
+        """Why no effect can be switched while the stream plays, if that is so."""
+        path = self.stack.media_path(camera, stream)
+        if path == "clock":
+            return "on a clock"
+        if path == "capture":
+            return "served as captured: target a re-encoded stream"
+        # Its stream time runs ahead of the commands.
+        return None if camera.sensor(stream.sensor).realtime else "realtime: false"
 
     def _check_end(self, index: int, step: Step) -> None:
         """A step must fit in the scenario, each time it fires."""

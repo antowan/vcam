@@ -92,6 +92,9 @@ def scenario_run(
         if not detach:
             if not as_json:
                 console.print(f"run {run['id']} started; Ctrl-C stops following, not the run")
+                if restarts := run.get("restarts"):
+                    names = escape(", ".join(map(str, restarts)))
+                    console.print(f"getting ready, these streams start again first: {names}")
             try:
                 run = _follow(v2, run, quiet=as_json)
             except KeyboardInterrupt:

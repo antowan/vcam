@@ -118,13 +118,17 @@ class PictureSwitch:
         self._start_offset = start_offset
         self._lock = threading.Lock()
         self._stdin: IO[bytes] | None = None
+        self._published: float | None = None
+        """The stream time ffmpeg said last."""
         self._origin: float | None = None
         """The monotonic time of the stream's time 0; None until ffmpeg publishes."""
+        self._queued = 0.0
+        """The stream time of the last command."""
         self._free_at = 0.0
 
     @property
     def publishing(self) -> bool:
-        """Whether ffmpeg has published frames since its start."""
+        """Whether frames follow each other since ffmpeg started: its decoder may hold a few."""
         return self._origin is not None
 
     @property
@@ -146,7 +150,8 @@ class PictureSwitch:
             if self._stdin is not None:
                 with contextlib.suppress(OSError):
                     self._stdin.close()
-            self._stdin, self._origin, self._free_at = stdin, None, 0.0
+            self._stdin, self._published, self._origin = stdin, None, None
+            self._queued = self._free_at = 0.0
             if stdin is not None:
                 # A stuck ffmpeg must not hold the supervisor's thread.
                 os.set_blocking(stdin.fileno(), False)
@@ -167,13 +172,21 @@ class PictureSwitch:
         with self._lock:
             if stdin is not self._stdin:
                 return  # The last lines of an ffmpeg that was replaced.
-            started = self._origin is None
+            last, self._published = self._published, published
+            if last is None or published <= last:
+                return  # Its first frame, or a source that stalls: that says no time.
             # The filters also see the head of the file, which the output skips.
-            self._origin = time.monotonic() - published - self._start_offset
-            if started:
+            reached = published + self._start_offset
+            origin = time.monotonic() - reached
+            if self._origin is None:
+                self._origin = origin
                 for output, stream in self._streams.items():
-                    for effect in stream.on:
+                    for effect in tuple(stream.on):
                         self._send(output, _ON[effect])
+            elif origin < self._origin or reached >= self._queued:
+                # A stream that is late now would get the end of an effect before
+                # its start: that waits until it has reached the last command.
+                self._origin = origin
 
     def switch(self, name: str, effect: PictureEffect, on: bool) -> float | None:
         """Turn an effect on or off; the monotonic time at which it changes.
@@ -194,6 +207,7 @@ class PictureSwitch:
             return None
         self._free_at = max(time.monotonic(), self._free_at) + COMMAND_SECONDS * len(commands)
         at = self._free_at + LEAD_SECONDS
+        self._queued = at - self._origin
         lines = "".join(
             f"C{command.format(n=output, t=f'{at - self._origin:.3f}')}\n" for command in commands
         )

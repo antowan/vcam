@@ -105,12 +105,14 @@ class ReadyCommand:
 class PictureCommand:
     """Turn an effect that is ready on some streams on or off; a :class:`StepResult`.
 
-    Nothing restarts, and no reader loses its stream.
+    Nothing restarts, and no reader loses its stream, unless ``ready``, which is
+    that of a :class:`ReadyCommand`, has changed: a stream can have a new path.
     """
 
     streams: tuple[CameraKey, ...]
     effect: PictureEffect
     on: bool
+    ready: dict[CameraKey, frozenset[PictureEffect]] | None = None
     future: Future = field(default_factory=Future)
 
 

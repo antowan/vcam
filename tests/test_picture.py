@@ -29,7 +29,7 @@ from vcam.models import (
 from vcam.picture import PictureEffect, PictureSwitch, StreamEffects, effect_filters
 from vcam.probe import MediaInfo
 from vcam.processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess
-from vcam.supervisor import Supervisor
+from vcam.supervisor import Supervisor, SupervisorError
 
 BLACK, NOISE, FREEZE, DEGRADE = (PictureEffect(n) for n in ("black", "noise", "freeze", "degrade"))
 URL = "rtsp://127.0.0.1:8554/"
@@ -174,6 +174,12 @@ def switch(*effects: PictureEffect, start_offset: float = 0.0) -> PictureSwitch:
     return PictureSwitch(["gate/main", "gate/sub"], streams, start_offset)
 
 
+def publish(take: Callable[[str], bool], *times: float) -> None:
+    """ffmpeg says how far the stream is."""
+    for seconds in times:
+        take(f"out_time_us={seconds * 1e6:.0f}")
+
+
 def test_a_switch_takes_the_progress_and_leaves_the_rest() -> None:
     take = switch(BLACK).attach(None)
     for line in (
@@ -198,8 +204,9 @@ def test_an_effect_changes_at_one_stream_time(pipe: Pipe) -> None:
     take = picture.attach(pipe.stdin)
     assert picture.ready == {1: {FREEZE, BLACK}}
     assert picture.ready_on("gate/main") == frozenset()
-    assert not picture.publishing
-    take("out_time_us=2000000")
+    publish(take, 1.96, 1.96)
+    assert not picture.publishing, "one frame, and the decoder holds the next ones"
+    publish(take, 2)
     assert picture.publishing
     now = time.monotonic()
     at = picture.switch("gate/sub", FREEZE, True)
@@ -221,23 +228,84 @@ def test_an_effect_changes_at_one_stream_time(pipe: Pipe) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("effect", "on", "off"),
+    [
+        (BLACK, ["drawbox@black1 enable 1"], ["drawbox@black1 enable 0"]),
+        (NOISE, ["noise@noise1 enable 1"], ["noise@noise1 enable 0"]),
+        (DEGRADE, ["pixelize@degrade1 enable 1"], ["pixelize@degrade1 enable 0"]),
+        (
+            FREEZE,
+            ["limiter@input1 max 0", "lagfun@freeze1 decay 1"],
+            ["limiter@input1 max 65535", "lagfun@freeze1 decay 0"],
+        ),
+    ],
+)
+def test_each_effect_has_its_commands(
+    pipe: Pipe, effect: PictureEffect, on: list[str], off: list[str]
+) -> None:
+    picture = switch(effect)
+    publish(picture.attach(pipe.stdin), 1, 2)
+    for turn, commands in ((True, on), (False, off)):
+        picture.switch("gate/sub", effect, turn)
+        assert [f"{name} {value}" for name, _, value in pipe.lines()] == commands
+        # Each goes to a filter of the graph.
+        graph = ",".join(effect_filters({effect}, 1))
+        assert all(command.split()[0] + "=" in graph for command in commands)
+
+
+def test_an_effect_keeps_its_length_when_the_source_stalls(
+    pipe: Pipe, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("vcam.picture.time.monotonic", lambda: clock[0])
+    picture = switch(BLACK)
+    take = picture.attach(pipe.stdin)
+
+    def change(on: bool) -> float:
+        picture.switch("gate/sub", BLACK, on)
+        [(_, at, _)] = pipe.lines()
+        return at
+
+    publish(take, 4.9, 5)
+    for _ in range(10):  # ffmpeg goes on saying where it is
+        clock[0] += 0.1
+        publish(take, 5)
+    start = change(True)
+    clock[0] += 2
+    publish(take, 5)
+    assert change(False) == pytest.approx(start + 2)
+
+    # It goes on where it was, 3 s late: what is queued keeps its length.
+    clock[0] += 0.1
+    publish(take, 5.1)
+    assert change(True) == pytest.approx(start + 2.3, abs=0.21)
+    # Once all that is over, the lateness is known.
+    clock[0] += 6
+    publish(take, 11.1)
+    assert change(False) == pytest.approx(11.1 + 0.9)
+    # Or it catches up at once, as a live source does.
+    publish(take, 14.2)
+    assert change(True) == pytest.approx(14.2 + 1.1)
+
+
 def test_an_ffmpeg_that_comes_back_gets_the_effects_that_are_on(pipe: Pipe) -> None:
     picture = switch(NOISE, BLACK)
     assert picture.switch("gate/sub", NOISE, True) is None, "nothing runs yet"
     old = picture.attach(pipe.stdin)
     assert pipe.lines() == [], "it does not publish yet"
-    old("out_time_us=40000")
+    publish(old, 0.04, 0.14)
     assert [(name, value) for name, _, value in pipe.lines()] == [("noise@noise1", "enable 1")]
-    old("out_time_us=140000")
+    publish(old, 0.24)
     assert pipe.lines() == [], "once is enough"
 
     new = Pipe()
     take = picture.attach(new.stdin)
     assert pipe.stdin.closed
-    old("out_time_us=9000000")  # what the reader of the old one still had
+    publish(old, 9, 10)  # what the reader of the old one still had
     assert not picture.publishing
     assert picture.switch("gate/sub", NOISE, False) is None
-    take("out_time_us=40000")
+    publish(take, 0.04, 0.14)
     assert new.lines() == [], "it was turned off meanwhile"
     new.close()
     assert picture.switch("gate/sub", BLACK, True) is None, "ffmpeg went away"
@@ -245,7 +313,7 @@ def test_an_ffmpeg_that_comes_back_gets_the_effects_that_are_on(pipe: Pipe) -> N
 
 def test_a_stuck_ffmpeg_does_not_hold_the_engine(pipe: Pipe) -> None:
     picture = switch(BLACK)
-    picture.attach(pipe.stdin)("out_time_us=1000000")
+    publish(picture.attach(pipe.stdin), 1, 2)
     began = time.monotonic()
     for _ in range(4000):  # far more than a pipe holds
         picture.switch("gate/sub", BLACK, True)
@@ -259,6 +327,7 @@ def test_a_stuck_ffmpeg_does_not_hold_the_engine(pipe: Pipe) -> None:
 FAKE = """
 import sys
 print("out_time_us=1000000", flush=True)
+print("out_time_us=1100000", flush=True)
 print("a warning", flush=True)
 for line in sys.stdin:
     print("got " + line.strip(), flush=True)
@@ -294,7 +363,7 @@ def test_a_process_without_effects_has_no_input() -> None:
     process = ManagedProcess("gate", [sys.executable, "-c", FAKE], "publisher")
     assert process.start()
     until(lambda: not process.running)
-    assert list(process.tail) == ["out_time_us=1000000", "a warning"]
+    assert list(process.tail) == ["out_time_us=1000000", "out_time_us=1100000", "a warning"]
     process.stop()
 
 
@@ -369,7 +438,7 @@ def test_only_the_publishers_that_change_start_again(
     assert restarted == ["gate/main", "live/main", "desk/main"]
     assert modes(supervisor) == before
     assert "-nostdin" in gate.process._command()
-    assert supervisor.not_ready() == []
+    assert supervisor.not_ready() == {}
 
 
 def test_live_and_device_publishers_have_the_effects_in_their_command(
@@ -399,9 +468,13 @@ def test_a_stopped_stream_takes_its_effects_as_it_starts(
     ready(supervisor, gate_main={BLACK}, live_main={BLACK})
     assert restarted == []
     assert gate.picture is not None and live.picture is not None
-    assert supervisor.not_ready() == [], "nobody waits for what was stopped on purpose"
+    assert supervisor.not_ready() == {}, "nobody waits for what was stopped on purpose"
     gate.held = False
-    assert supervisor.not_ready() == ["gate/main"]
+    gate.tail.extend(
+        ["a", "[AVFilterGraph] No such filter: 'pixelize'", "Error", "Conversion failed"]
+    )
+    said = "[AVFilterGraph] No such filter: 'pixelize'; Error; Conversion failed"
+    assert supervisor.not_ready() == {"gate/main": said}
 
 
 def test_an_effect_reaches_the_streams_it_can(
@@ -414,8 +487,8 @@ def test_an_effect_reaches_the_streams_it_can(
     assert isinstance(lobby, ManagedProcess) and isinstance(live, ManagedProcess)
     assert lobby.picture is not None
     pipe = Pipe()
-    lobby.picture.attach(pipe.stdin)("out_time_us=1000000")
-    assert supervisor.not_ready() == ["gate/main", "live/main"]
+    publish(lobby.picture.attach(pipe.stdin), 1, 2)
+    assert supervisor.not_ready() == {"gate/main": "", "live/main": ""}
     names = ("lobby/sub", "gate/main", "live/main", "nowhere/main")
     streams = tuple((8554, name) for name in names)
     now = time.monotonic()
@@ -490,3 +563,72 @@ def test_a_file_publisher_starts_with_the_effects_of_the_moment(video_file: Path
     assert file.start()
     file.stop()
     assert "drawbox@black0" in " ".join(file.command)
+
+
+def test_streams_that_do_not_start_again_are_tried_again(
+    engine: tuple[Supervisor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    supervisor, restarted = engine
+    ready(supervisor, gate_main={BLACK}, live_main={BLACK})
+    restarted.clear()
+    works, act = [False], supervisor._camera_action
+
+    def fails(key: tuple[int, str], action: str) -> None:
+        act(key, action)
+        if key[1] == "gate/main" and not works[0]:
+            raise SupervisorError("gate/main failed to start")
+
+    monkeypatch.setattr(supervisor, "_camera_action", fails)
+    for _ in range(2):
+        assert ready(supervisor).errors == ["gate/main failed to start"]
+    works[0] = True
+    assert ready(supervisor).errors == ready(supervisor).errors == []
+    assert restarted == ["gate/main", "live/main", "gate/main", "gate/main"]
+
+
+def test_an_effect_makes_a_stream_with_a_new_path_ready(
+    engine: tuple[Supervisor, list[str]],
+) -> None:
+    supervisor, restarted = engine
+    ready(supervisor, gate_main={BLACK}, live_main={BLACK})
+    restarted.clear()
+    gate, live, lobby = ((8554, name) for name in ("gate/main", "live/main", "lobby/main"))
+    black = frozenset({BLACK})
+    supervisor._execute(PictureCommand((gate,), BLACK, True, {gate: black, live: black}))
+    assert restarted == []
+    supervisor._execute(PictureCommand((lobby,), BLACK, True, {lobby: black, live: black}))
+    assert restarted == ["lobby/main", "gate/main"], "the others are not touched"
+    assert supervisor.effects[lobby].on == {BLACK}
+
+
+def test_a_switch_knows_the_part_of_the_file_that_is_skipped(
+    engine: tuple[Supervisor, list[str]], video_file: Path
+) -> None:
+    supervisor, _ = engine
+    ready(supervisor, gate_main={BLACK})
+    late = supervisor._picture_switch([camera(video_file, "gate/main", start_offset=7)])
+    assert late is not None and late._start_offset == 7
+
+
+def test_the_noise_of_a_device_gets_the_bitrate_it_needs(
+    engine: tuple[Supervisor, list[str]],
+) -> None:
+    supervisor, _ = engine
+    desk = supervisor.runtimes[4].process
+    assert isinstance(desk, DevicePublisher)
+    desk.opened = Opened(
+        Device(id="test-pattern", name="Test", locator="testsrc2"),
+        SensorFormat(resolution="640x480", fps=30),
+        ["-f", "lavfi", "-i", "testsrc2"],
+    )
+    for effect, bitrate in ((BLACK, "800k"), (NOISE, "4M")):
+        ready(supervisor, desk_main={effect})
+        command = desk._command()
+        assert command[command.index("-b:v") + 1] == bitrate
+
+
+def test_settings_that_a_copy_ignores_stay_ignored(video_file: Path) -> None:
+    gate = camera(video_file, video={"gop": 600, "bitrate": "1M"})
+    info = MediaInfo(path=video_file, codec="h264", fps=25.0)
+    video = encoded_for(gate, info, {NOISE}).video
+    assert (video.gop, video.bitrate) == (50, "4M")

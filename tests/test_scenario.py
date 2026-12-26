@@ -421,12 +421,16 @@ scenes: [{id: yard, cameras: [left, right]}]
 """
     found = checked(step(targets=["site", "left"], action="black"), stack=stack)
     assert codes(found) == [("steps.0.targets", "fixed_picture")]
-    assert "during a run: site/exact, left/main;" in found["problems"][0]["message"]
+    assert found["problems"][0]["message"] == (
+        "the picture cannot change: site/exact (served as captured: target a re-encoded stream), "
+        "left/main (on a clock) (see Media paths in docs/camera-model.md)"
+    )
     # Read faster than it plays, a file has no time to switch at.
     alone = stack.replace("cameras: [left, right]", "cameras: [left]")
     fast = alone.replace("source: right.mp4", "source: right.mp4, realtime: false")
     found = checked(step(targets=["right"], action="freeze"), stack=fast)
     assert codes(found) == [("steps.0.targets", "fixed_picture")]
+    assert "right/main (realtime: false)" in found["problems"][0]["message"]
     # Alone in its scene, a camera is on no clock.
     assert checked(step(targets=["site/small", "left"], action="black"), stack=alone)["ok"]
 

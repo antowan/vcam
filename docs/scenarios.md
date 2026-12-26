@@ -92,8 +92,11 @@ their rate, with their sound. The faulted copy of the stream shows them too.
   soon as it publishes, and one whose source is down as it comes back, with an `error` in the run. A `disconnect` that
   starts as an effect ends cuts its last second.
 - A stream has one effect at a time. When one starts as another ends, a few clean frames come between them.
-- They need a stream that ffmpeg encodes as it plays. A camera on a clock, a capture served as it is and a source read
-  faster than real time (`realtime: false`) are refused (`fixed_picture`); a capture's re-encoded stream is accepted.
+- When a source stalls, stream time stops with it: an effect that is due meanwhile comes with the next frames.
+- They need a stream that ffmpeg publishes in real time. A camera on a clock, a capture served as it is and a source with
+  `realtime: false` are refused (`fixed_picture`); a capture's re-encoded stream is accepted.
+- They need these filters in ffmpeg: `format`, `noise`, `pixelize`, `limiter`, `lagfun` and `drawbox`. The usual builds
+  have them (`ffmpeg -filters` lists them). Without one, the run ends as `failed` and says which.
 
 To give a camera such a fault for good, use a [simulation mode](simulation-modes.md).
 
@@ -115,7 +118,7 @@ with 2.
 | `no_target` | `all` or a scene has no enabled camera |
 | `not_running` | A stream is not running, or its faulted copy is not |
 | `no_network_copy` | A `network`, `stall` or `reset` step targets a stream without a faulted copy |
-| `fixed_picture` | A picture effect targets a stream on a clock, a capture served as it is, or a source with `realtime: false` |
+| `fixed_picture` | A picture effect targets a stream on a clock, a capture served as it is, or a source with `realtime: false`; the message says which |
 | `published_together` | Another stream would stop too, because both come from one program (a main and a sub stream of one sensor, for example). Target both, or the camera |
 | `too_late` | A step starts or ends after the scenario does |
 | `overlap` | Two steps act on one stream at the same time, its picture included. A step may start as another ends. A stream and its faulted copy are apart |
@@ -139,14 +142,16 @@ command prints each step as it starts and ends, and exits with 1 when the run di
   never changes.
 - A step that fails on one stream still acts on the others, and the run goes on. The run says what failed.
 - A camera can be changed, stopped or started by hand during a run: the steps still act on it, and the end of a
-  `disconnect` starts it. Changing the path or the port of a stream while a step holds it brings it back at once. A step
-  whose camera was removed or disabled fails, and the run says so.
+  `disconnect` starts it. Changing the path or the port of a stream while a step holds it brings it back at once, and has
+  the stream start again once more at its next picture effect. A step whose camera was removed or disabled fails, and
+  the run says so.
 
 A step starts when it is due, or a little later: the engine carries out one change at a time. A faulted copy takes up to
 half a second to follow. The run gives the time at which the engine began each step, and the time at which it had undone
 it.
 
-A run is `preparing`, when it has picture effects, then `running`. It ends as:
+A run is `preparing` until its streams are ready for its picture effects, or for a moment without any, then `running`.
+It is over once `finished_at` is set, as:
 
 | Status | Meaning |
 | --- | --- |
@@ -186,12 +191,12 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 | `POST /api/v2/runs` | Runs the scenario in `{"text": "<the file>"}` and returns the run, `201`. `409 scenario_refused` has the `problems`, `409 run_active` the `id` of the run in progress |
 | `GET /api/v2/runs` | The runs, the latest first, without their `steps` and `firings` |
 | `GET /api/v2/runs/{id}` | One run |
-| `POST /api/v2/runs/{id}/stop` | Ends a run. It answers when every stream is back, or after 20 s with a run that is still `running` |
+| `POST /api/v2/runs/{id}/stop` | Ends a run. It answers when every stream is back, or after 20 s with a run whose `finished_at` is still `null` |
 
 ```json
 {
   "id": "0f3c…", "scenario": "nightly-recovery", "status": "running", "error": null, "duration": 7200.0,
-  "started_at": 1790000000.0, "finished_at": null, "elapsed": 312.5,
+  "started_at": 1790000000.0, "finished_at": null, "elapsed": 312.5, "restarts": [],
   "steps": [{"action": "disconnect", "targets": ["gate/main"], "firings": [{"at": 300.0, "until": 330.0}]}],
   "firings": [
     {"step": 0, "at": 300.0, "until": 330.0, "started_at": 300.004, "ended_at": null,
@@ -200,7 +205,7 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 }
 ```
 
-`firings` has every firing of every step, by time: `at` and `until` as planned, `started_at` and `ended_at` as they
+`restarts` is that of the check. `firings` has every firing of every step, by time: `at` and `until` as planned, `started_at` and `ended_at` as they
 happened, all in seconds from the start of the run. Both stay `null` for a step that never fired. `error` is what failed
 as the step fired, `end_error` what failed as its streams came back; either can concern some of its streams only. The
 run's own `started_at` and `finished_at` are clock times; until the run is `running`, `started_at` is when it was asked
