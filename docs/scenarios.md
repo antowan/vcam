@@ -93,8 +93,8 @@ their rate, with their sound. The faulted copy of the stream shows them too.
   starts as an effect ends cuts its last second.
 - A stream has one effect at a time. When one starts as another ends, a few clean frames come between them.
 - When a source stalls, stream time stops with it: an effect that is due meanwhile comes with the next frames.
-- They need a stream that ffmpeg publishes in real time. A camera on a clock, a capture served as it is and a source with
-  `realtime: false` are refused (`fixed_picture`); a capture's re-encoded stream is accepted.
+- They need a stream that ffmpeg publishes in real time. A camera on a clock, a capture served as it is and a source
+  with `realtime: false` are refused (`fixed_picture`); a capture's re-encoded stream is accepted.
 - They need these filters in ffmpeg: `format`, `noise`, `pixelize`, `limiter`, `lagfun` and `drawbox`. The usual builds
   have them (`ffmpeg -filters` lists them). Without one, the run ends as `failed` and says which.
 
@@ -142,9 +142,9 @@ command prints each step as it starts and ends, and exits with 1 when the run di
   never changes.
 - A step that fails on one stream still acts on the others, and the run goes on. The run says what failed.
 - A camera can be changed, stopped or started by hand during a run: the steps still act on it, and the end of a
-  `disconnect` starts it. Changing the path or the port of a stream while a step holds it brings it back at once, and has
-  the stream start again once more at its next picture effect. A step whose camera was removed or disabled fails, and
-  the run says so.
+  `disconnect` starts it. Changing the path or the port of a stream while a step holds it brings it back at once, and
+  has the stream start again once more at its next picture effect. A step whose camera was removed or disabled fails,
+  and the run says so.
 
 A step starts when it is due, or a little later: the engine carries out one change at a time. A faulted copy takes up to
 half a second to follow. The run gives the time at which the engine began each step, and the time at which it had undone
@@ -205,11 +205,12 @@ counts steps from 0; messages and the command count them from 1. A text that is 
 }
 ```
 
-`restarts` is that of the check. `firings` has every firing of every step, by time: `at` and `until` as planned, `started_at` and `ended_at` as they
-happened, all in seconds from the start of the run. Both stay `null` for a step that never fired. `error` is what failed
-as the step fired, `end_error` what failed as its streams came back; either can concern some of its streams only. The
-run's own `started_at` and `finished_at` are clock times; until the run is `running`, `started_at` is when it was asked
-for and `elapsed` is 0. The run's own `error` is what kept its streams from being ready, or from coming back at the end.
+`restarts` is that of the check. `firings` has every firing of every step, by time: `at` and `until` as planned,
+`started_at` and `ended_at` as they happened, all in seconds from the start of the run. Both stay `null` for a step
+that never fired. `error` is what failed as the step fired, `end_error` what failed as its streams came back; either
+can concern some of its streams only. The run's own `started_at` and `finished_at` are clock times; until the run is
+`running`, `started_at` is when it was asked for and `elapsed` is 0. The run's own `error` is what kept its streams
+from being ready, or from coming back at the end.
 
 The v2 event stream sends a `run` event with the fields of a firing, its `action` and its `targets`, when a step
 `started`, `ended` or `failed` to fire (`phase`), and one without `phase` when the run ends.
