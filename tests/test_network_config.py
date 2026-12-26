@@ -14,7 +14,14 @@ from pydantic import ValidationError
 
 from captures import rtp_series, write_udp_capture
 from test_rtsp_replay import RtspClient
-from vcam.capture_host import CaptureHost, LinkFault, NetworkCopy, copy_route, relay_program
+from vcam.capture_host import (
+    CaptureHost,
+    LinkFault,
+    NetworkCopy,
+    copy_route,
+    relay_program,
+    served_copies,
+)
 from vcam.capture_server import spec_hash, write_json
 from vcam.config import ConfigError, parse_stack_text
 from vcam.control_v2 import CAPABILITIES, V2Views, camera_document, impact
@@ -141,12 +148,14 @@ def test_a_stream_of_mediamtx_is_copied_by_a_relay_with_its_readers_credentials(
     (copy,) = target.network_copies
     assert copy.name == "gate/main@network"
     assert (copy.port, copy.path) == (8600, "gate/main")
-    assert copy.upstream == "rtsp://127.0.0.1:8555/gate/main"
+    assert (copy.upstream, copy.upstream_port) == ("gate/main", 8555)
     assert copy.program is None
     assert copy.faults.rate == 2_000_000
     assert copy.udp_ports == "8700-8799"
     assert target.copy_url(copy) == "rtsp://u:p@127.0.0.1:8600/gate/main"
-    relay = relay_program(copy, copy_route(copy, target.copy_auth(copy)), target.copy_auth(copy))
+    auth_spec = target.copy_auth(copy)
+    route = copy_route(copy, auth_spec)
+    relay = relay_program(copy, route, target.copy_upstream(copy), auth_spec)
     assert relay == {
         "name": "gate/main@network",
         "relay": {"url": "rtsp://127.0.0.1:8555/gate/main", "username": "u", "password": "p"},
@@ -581,8 +590,47 @@ def test_vcam_list_shows_each_copy(capsys: pytest.CaptureFixture[str]) -> None:
 
 
 def test_a_relay_reads_where_mediamtx_listens() -> None:
-    doc = stack(file_camera({}), server={"host": "192.168.1.10"})
-    assert to_v1(doc).network_copies[0].upstream == "rtsp://192.168.1.10:8554/gate/main"
+    target = to_v1(stack(file_camera({}), server={"host": "192.168.1.10"}))
+    (copy,) = target.network_copies
+    assert target.copy_upstream(copy) == "rtsp://192.168.1.10:8554/gate/main"
+
+    # `vcam run --host --port` change the stack once the document is read.
+    target.server.host, target.server.rtsp_port = "::1", 9554
+    served = served_copies(target)[8600]["gate/main@network"]
+    assert served.relay is not None
+    assert served.relay["relay"]["url"] == "rtsp://[::1]:9554/gate/main"
+
+    own_port = to_v1(stack(file_camera({}, port=8555)))
+    own_port.server.rtsp_port = 9554
+    url = own_port.copy_upstream(own_port.network_copies[0])
+    assert url == "rtsp://127.0.0.1:8555/gate/main"
+
+
+def test_the_views_show_the_port_served_not_the_one_of_the_file() -> None:
+    doc = stack(file_camera({}), {**file_camera(None, port=8555), "id": "yard"})
+    served = to_v1(doc).model_copy(deep=True)  # as `vcam run --port` does
+    served.server.rtsp_port = 9554
+    live = {"state": "running", "mode": "copy", "generation": 1}
+    snapshot = {
+        "engine": "running",
+        "cameras": [
+            {"port": 9554, "name": "gate/main", **live},
+            {"port": 8555, "name": "yard/main", **live},
+        ],
+        "streams": {(9554, "gate/main"): {"fps": 25}},
+    }
+    views = V2Views(doc, served, snapshot, host="cams.local")
+    gate, yard = views.cameras()
+    assert (gate["port"], gate["streams"][0]["port"]) == (9554, 9554)
+    (state,) = gate["state"]["streams"]
+    assert (state["status"], state["url"]) == ("running", "rtsp://cams.local:9554/gate/main")
+    assert state["metrics"] == {"fps": 25}
+    assert yard["state"]["streams"][0]["url"] == "rtsp://cams.local:8555/yard/main"
+    assert yard["state"]["status"] == "running"
+    urls = {link["url"] for link in views.urls(False) if link["kind"] == "camera"}
+    assert urls == {"rtsp://cams.local:9554/gate/main", "rtsp://cams.local:8555/yard/main"}
+    assert set(views.stream_targets()) == {(9554, "gate/main"), (8555, "yard/main")}
+    assert views.local_url(doc.cameras[0], doc.cameras[0].streams[0]).endswith(":9554/gate/main")
 
 
 def test_a_new_camera_port_or_credentials_updates_its_copy() -> None:

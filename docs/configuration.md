@@ -64,6 +64,9 @@ experiments:
 uv run vcam run -c cameras.yaml --mode transcode --resolution 640x360 --fps 10
 ```
 
+`--port` and `--host` say where the engine serves the streams. They hold for this run only: the control API shows them,
+and never writes them to the file.
+
 Other per-camera knobs: `--loop/--no-loop`, `--realtime/--no-realtime` (drop `-re` pacing
 to push as fast as possible), `--start-offset` (seek into the file so feeds are de-synced),
 `--transport tcp|udp`, `--audio/--no-audio`, and `--encoder` for hardware encoders

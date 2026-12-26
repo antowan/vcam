@@ -16,6 +16,7 @@ from vcam.config_store import ConfigDocument, ConfigStore
 from vcam.control import Controller
 from vcam.control_v2 import camera_document, impact, merge_patch, replace_node
 from vcam.model_v2 import StackV2, to_v1
+from vcam.models import CameraStack
 from vcam.probe import MediaInfo
 from vcam.reconcile import AdmissionFailed, plan_changes, preflight
 from vcam.supervisor import ClockCommand, Supervisor
@@ -60,14 +61,24 @@ ENABLED = (
 )
 
 
-def _owner(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str) -> Controller:
+def _owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, port: int | None = None
+) -> Controller:
+    """An engine on ``text``; ``port`` is the one of ``vcam run --port``."""
+
+    def effective(declared: CameraStack) -> CameraStack:
+        served = declared.model_copy(deep=True)
+        if port is not None:
+            served.server.rtsp_port = port
+        return served
+
     monkeypatch.setenv("VCAM_STATE_DIR", str(tmp_path / "state"))
     config = tmp_path / "cameras.yaml"
     document = ConfigStore(config).commit(text, expected_revision=None)
-    stack = parse_stack_text(text, config, allow_empty=True)
+    stack = effective(parse_stack_text(text, config, allow_empty=True))
     runtime = Supervisor(stack, None, work_dir=tmp_path / "runtime", allow_empty=True)
     controller = Controller(
-        runtime, config, effective=lambda s: s, spec=stack.control, revision=document.revision
+        runtime, config, effective=effective, spec=stack.control, revision=document.revision
     )
     controller.tick(runtime)
     return controller
@@ -125,6 +136,37 @@ def test_status_advertises_writes_and_config_is_v2(tmp_path, monkeypatch) -> Non
         assert "secret" not in config.text
         assert client.get("schema/config").json()["title"] == "StackV2"
         assert client.get("ready").status_code == 200
+
+
+def test_the_port_of_the_command_line_never_reaches_the_file(tmp_path, monkeypatch) -> None:
+    owner = _owner(tmp_path, monkeypatch, DISABLED, port=9554)
+    with _client(owner) as client:
+        gate = client.get("cameras/gate").json()["camera"]
+        assert gate["port"] == 9554
+        for sensor in gate["sensors"]:
+            del sensor["source"]
+        before = owner.config_path.read_text()
+        _applied(owner, client, client.put("cameras/gate", json=gate))
+        assert owner.config_path.read_text() == before
+
+        yard = {
+            "id": "yard",
+            "enabled": False,
+            "port": 9554,
+            "sensors": [{"id": "cam", "source": "yard.mp4"}],
+            "streams": [{"name": "main", "sensor": "cam", "path": "door"}],
+        }
+        for port in (9554, 8554):  # where it is served, and in the file by itself
+            taken = client.post("cameras", json={**yard, "port": port})
+            assert taken.status_code == 409, taken.json()
+            details = {"port": port, "path": "door", "camera": "door"}
+            assert taken.json()["error"]["details"] == details
+        yard["streams"][0]["path"] = "yard/main"
+        _applied(owner, client, client.post("cameras", json=yard))
+        assert "port: 9554" not in owner.config_path.read_text()
+        # The file's own port is another one now, so it is kept.
+        _applied(owner, client, client.patch("cameras/yard", json={"port": 8554}))
+        assert "port: 8554" in owner.config_path.read_text()
 
 
 def test_camera_crud_keeps_comments_and_stored_sources(tmp_path, monkeypatch) -> None:

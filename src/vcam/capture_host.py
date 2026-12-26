@@ -74,10 +74,9 @@ def copy_route(
 
 
 def relay_program(
-    copy: NetworkCopySpec, route: dict[str, Any], upstream_auth: AuthSpec | None
+    copy: NetworkCopySpec, route: dict[str, Any], url: str, upstream_auth: AuthSpec | None
 ) -> dict[str, Any]:
-    """The relay program that serves ``copy`` of a MediaMTX stream at ``route``."""
-    assert copy.upstream is not None
+    """The relay program that serves ``copy`` of the MediaMTX stream at ``url``, at ``route``."""
     credentials = (
         {"username": upstream_auth.username, "password": upstream_auth.password}
         if upstream_auth
@@ -85,7 +84,7 @@ def relay_program(
     )
     return {
         "name": copy.name,
-        "relay": {"url": copy.upstream, **credentials},
+        "relay": {"url": url, **credentials},
         "routes": [route],
     }
 
@@ -107,7 +106,9 @@ def served_copies(
         entry = (
             NetworkCopy(route=route, program=copy.program)
             if copy.program is not None
-            else NetworkCopy(route=route, relay=relay_program(copy, route, auth))
+            else NetworkCopy(
+                route=route, relay=relay_program(copy, route, stack.copy_upstream(copy), auth)
+            )
         )
         wanted.setdefault(copy.port, {})[copy.name] = entry
     return wanted

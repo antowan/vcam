@@ -2034,21 +2034,26 @@ class Controller:
         taken |= {r.id for r in current.replays}
         if camera.id in taken and camera.id != replacing:
             raise ControlError(409, "id_in_use", f"id {camera.id!r} is already in use")
-        used = {
-            (current.effective_port(other), other.stream_path(stream)): other.id
-            for other in current.cameras
-            if other.id != replacing
-            for stream in other.streams
-        }
-        for stream in camera.streams:
-            key = (current.effective_port(camera), camera.stream_path(stream))
-            if key in used:
-                raise ControlError(
-                    409,
-                    "path_in_use",
-                    f"port {key[0]} path {key[1]!r} is used by camera {used[key]!r}",
-                    {"port": key[0], "path": key[1], "camera": used[key]},
-                )
+        # A path is free where the engine serves it, and in the file by itself:
+        # the command line may have set another port than the file's.
+        for default in dict.fromkeys(
+            (self.target_stack.server.rtsp_port, current.server.rtsp_port)
+        ):
+            used = {
+                (other.port or default, other.stream_path(stream)): other.id
+                for other in current.cameras
+                if other.id != replacing
+                for stream in other.streams
+            }
+            for stream in camera.streams:
+                key = (camera.port or default, camera.stream_path(stream))
+                if key in used:
+                    raise ControlError(
+                        409,
+                        "path_in_use",
+                        f"port {key[0]} path {key[1]!r} is used by camera {used[key]!r}",
+                        {"port": key[0], "path": key[1], "camera": used[key]},
+                    )
 
     def create_camera_v2(self, body: dict[str, Any], **options: Any) -> dict[str, Any]:
         camera_id = body.get("id")
@@ -2056,7 +2061,7 @@ class Controller:
             raise _invalid([{"path": "id", "code": "missing", "message": "a camera needs an id"}])
 
         def edit(data: CommentedMap, current: StackV2) -> None:
-            values = camera_document(body, camera_id, None, current.server.rtsp_port)
+            values = camera_document(body, camera_id, None, self.target_stack.server.rtsp_port)
             self._check_camera(values, current, None)
             _section(data, "cameras").append(CommentedMap(values))
 
@@ -2078,7 +2083,7 @@ class Controller:
         def edit(data: CommentedMap, current: StackV2) -> None:
             nodes = _section(data, "cameras")
             node = nodes[_index(nodes, camera_id, "camera")]
-            values = build(plain(node), current.server.rtsp_port)
+            values = build(plain(node), self.target_stack.server.rtsp_port)
             self._check_camera(values, current, camera_id)
             replace_node(node, values)
 

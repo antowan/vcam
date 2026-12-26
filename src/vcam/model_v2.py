@@ -1314,20 +1314,14 @@ def network_copies(stack: StackV2, camera: CameraV2) -> list[NetworkCopySpec]:
     """The faulted copy of each of ``camera``'s streams with a ``network`` block.
 
     An exact stream's copy is a route of the capture program that plays it;
-    any other stream's is a relay of its MediaMTX path, read where MediaMTX
-    listens (loopback when it listens on every interface) with the
+    any other stream's is a relay of its MediaMTX path, read with the
     credentials its readers need.
     """
-    host = stack.server.host
-    host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    if ":" in host:
-        host = f"[{host}]"
     copies: list[NetworkCopySpec] = []
     for stream in camera.streams:
         if stream.network is None:
             continue
         exact = camera.is_exact(stream)
-        path = camera.stream_path(stream)
         copies.append(
             NetworkCopySpec(
                 name=f"{camera.id}/{stream.name}@network",
@@ -1339,7 +1333,8 @@ def network_copies(stack: StackV2, camera: CameraV2) -> list[NetworkCopySpec]:
                 host=stack.captures.host,
                 udp_ports=stack.captures.udp_ports,
                 program=f"{camera.id}/{stream.sensor}" if exact else None,
-                upstream=None if exact else f"rtsp://{host}:{stack.effective_port(camera)}/{path}",
+                upstream=None if exact else camera.stream_path(stream),
+                upstream_port=None if exact else camera.port,
             )
         )
     return copies
