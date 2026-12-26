@@ -80,16 +80,20 @@ their rate, with their sound. The faulted copy of the stream shows them too.
   in the scenario is encoded for the time of the run, even one that passes its source through otherwise. `vcam scenario
   check` names the streams that start again, those of the same sensor included. The run is `preparing` until all of them
   publish, and its time starts after that. When one does not publish within 30 s, the run ends as `failed`.
-- A stream that passes its source through keeps its codec, size, frame rate and, when the file gives it, its bitrate. It
-  gets a keyframe every 2 s and the hardware encoder when one works. With `noise`, its bitrate is at least 4 Mbit/s: any
-  lower, and the encoder smooths the noise away. A stream with settings of its own (`video`) keeps them.
+- A stream that passes its source through keeps its codec, size and frame times. It keeps its bitrate when the source
+  gives it, and otherwise gets one that follows its height: 4 Mbit/s at 1080p, 2 Mbit/s at 720p, 800 kbit/s below. It
+  gets a keyframe every 2 s and the hardware encoder when one works. With `noise`, its bitrate is at least 4 Mbit/s:
+  any lower, and the encoder smooths the noise away. A stream with settings of its own (`video`) keeps them.
+- A file with a rotation tag, such as a phone video, keeps the orientation it is served with, unless another stream of
+  its sensor is encoded already: it is then turned as that one is.
 - Encoding takes processor time: name the streams that need an effect rather than `all`.
-- An effect starts and ends about a second after its step is due, on one frame, and lasts as long as `for` says. The run
-  gives the time of that frame. On a stream that a `disconnect` or a `restart` has just given back, it waits up to 5 s
-  for the stream to publish.
+- An effect starts and ends about a second after its step is due, on one frame, and lasts as long as `for` says. The
+  run gives the time of that frame. A stream that a `disconnect` or a `restart` has just given back gets the effect as
+  soon as it publishes, and one whose source is down as it comes back, with an `error` in the run. A `disconnect` that
+  starts as an effect ends cuts its last second.
 - A stream has one effect at a time. When one starts as another ends, a few clean frames come between them.
-- They need a stream that the engine publishes with ffmpeg. A camera on a clock, and a capture served as it is, are
-  refused (`fixed_picture`); a capture's re-encoded stream is accepted.
+- They need a stream that ffmpeg encodes as it plays. A camera on a clock, a capture served as it is and a source read
+  faster than real time (`realtime: false`) are refused (`fixed_picture`); a capture's re-encoded stream is accepted.
 
 To give a camera such a fault for good, use a [simulation mode](simulation-modes.md).
 
@@ -111,7 +115,7 @@ with 2.
 | `no_target` | `all` or a scene has no enabled camera |
 | `not_running` | A stream is not running, or its faulted copy is not |
 | `no_network_copy` | A `network`, `stall` or `reset` step targets a stream without a faulted copy |
-| `fixed_picture` | A picture effect targets a stream on a clock, or a capture served as it is |
+| `fixed_picture` | A picture effect targets a stream on a clock, a capture served as it is, or a source with `realtime: false` |
 | `published_together` | Another stream would stop too, because both come from one program (a main and a sub stream of one sensor, for example). Target both, or the camera |
 | `too_late` | A step starts or ends after the scenario does |
 | `overlap` | Two steps act on one stream at the same time, its picture included. A step may start as another ends. A stream and its faulted copy are apart |

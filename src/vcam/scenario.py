@@ -431,7 +431,7 @@ class _Check:
                 continue
             if (status := self.status(camera, stream, copy)) != "running":
                 down.append(f"{label} ({status})")
-            if step.action in PICTURE_ACTIONS and self.stack.media_path(camera, stream) != "ffmpeg":
+            if step.action in PICTURE_ACTIONS and not self._picture_changes(camera, stream):
                 fixed.append(label)
             if copy or step.action in PICTURE_ACTIONS:
                 continue
@@ -457,12 +457,18 @@ class _Check:
         if fixed:
             message = (
                 f"the picture cannot change during a run: {', '.join(fixed)}; "
-                "a stream on a clock and a capture served as it is are not encoded as they play"
+                "it needs a stream that ffmpeg encodes as it plays, without a clock, "
+                "from a capture's re-encoded stream or a source read in real time"
             )
             self._problem(index, "targets", "fixed_picture", message)
         if down:
             what = "faulted copy not running" if copy else "not running"
             self._problem(index, "targets", "not_running", f"{what}: {', '.join(down)}")
+
+    def _picture_changes(self, camera: CameraV2, stream: StreamSpec) -> bool:
+        """Whether an effect can be switched at a given time of the stream."""
+        real_time = camera.sensor(stream.sensor).realtime
+        return real_time and self.stack.media_path(camera, stream) == "ffmpeg"
 
     def _check_end(self, index: int, step: Step) -> None:
         """A step must fit in the scenario, each time it fires."""

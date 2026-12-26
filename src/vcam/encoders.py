@@ -174,6 +174,15 @@ def _format_number(value: float) -> str:
     return f"{value:.3f}".rstrip("0").rstrip(".")
 
 
+def default_bitrate(height: int) -> str:
+    """4M at 1080p, 2M at 720p, 800k below."""
+    if height >= 1080:
+        return "4M"
+    if height >= 720:
+        return "2M"
+    return "800k"
+
+
 def encoder_args(encoder: str, *, preset: str, bitrate: str | None, gop: int | None) -> list[str]:
     """``-c:v`` and the rate and keyframe options for ``encoder``.
 

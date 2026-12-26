@@ -9,7 +9,7 @@ import logging
 import queue
 import threading
 import time
-from collections.abc import Callable, Container, Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from pydantic import ValidationError
@@ -62,8 +62,6 @@ POLL_SECONDS = 0.1
 STOP_SECONDS = 20.0
 #: How long the streams get to publish again once they are ready for picture effects.
 READY_SECONDS = 30.0
-#: How long a picture effect waits for a stream that is only coming back.
-RETURN_SECONDS = 5.0
 
 
 def _parse(text: str) -> Scenario:
@@ -142,7 +140,7 @@ class ScenarioRuns:
                 scenario,
                 found,
                 functools.partial(self._prepare, found),
-                self._begin,
+                functools.partial(self._begin, found),
                 self._serving,
                 functools.partial(self.controller.events_v2.publish, "run"),
             )
@@ -187,31 +185,33 @@ class ScenarioRuns:
         if not found.effects:
             return Begun()
 
-        def ready() -> tuple[ReadyCommand, list[str]]:
-            effects: dict[CameraKey, frozenset[PictureEffect]] = {}
-            gone: list[str] = []
-            for target, wanted in found.effects.items():
-                streams, _, missing = self._streams([target])
-                effects |= dict.fromkeys(streams, wanted)
-                gone += missing
-            return ReadyCommand(effects), gone
-
         try:
-            began, error = self._run(ready)
+            began, error = self._run(lambda: self._ready_command(found))
         except _NotTaken as exc:
             return Begun(error=str(exc))
-        if error is None and (late := self._wait_ready(READY_SECONDS, stopped)):
-            error = f"not publishing after {READY_SECONDS:g} s: {', '.join(late)}"
+        try:
+            if error is None and (late := self._wait_ready(stopped)):
+                error = f"not publishing after {READY_SECONDS:g} s: {', '.join(late)}"
+        except Exception as exc:  # whatever it is, the streams have to be given back
+            logger.exception("scenario: cannot tell whether the streams are ready")
+            error = redact_text(str(exc)) or type(exc).__name__
         return Begun(lambda: self._undo(lambda: (ReadyCommand({}), [])), error, began)
 
-    def _wait_ready(
-        self, timeout: float, stopped: Callable[[], bool], among: Container[str] | None = None
-    ) -> list[str]:
+    def _ready_command(self, found: Checked) -> tuple[ReadyCommand, list[str]]:
+        """What makes the streams ready for the picture effects of the run."""
+        effects: dict[CameraKey, frozenset[PictureEffect]] = {}
+        gone: list[str] = []
+        for target, wanted in found.effects.items():
+            streams, _, missing = self._streams([target])
+            effects |= dict.fromkeys(streams, wanted)
+            gone += missing
+        return ReadyCommand(effects), gone
+
+    def _wait_ready(self, stopped: Callable[[], bool]) -> list[str]:
         """Wait for the streams with picture effects to publish; those that do not."""
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + READY_SECONDS
         while True:
-            names = self.controller.supervisor.not_ready()
-            late = [name for name in names if among is None or name in among]
+            late = self.controller.supervisor.not_ready()
             over = time.monotonic() >= deadline or stopped() or not self._serving()
             if not late or over:
                 return late
@@ -228,7 +228,7 @@ class ScenarioRuns:
             self.controller.target_stack.server.rtsp_port,
         )
 
-    def _begin(self, step: Step, planned: PlannedStep) -> Begun:
+    def _begin(self, found: Checked, step: Step, planned: PlannedStep) -> Begun:
         def fault(action: str) -> tuple[LinkCommand, list[str]]:
             down = {Action.STALL: OutageMode.STALL, Action.RESET: OutageMode.RESET}
             link = LinkFault(faults=step.faults, down=down.get(step.action))
@@ -247,10 +247,9 @@ class ScenarioRuns:
             streams, _, gone = self._streams(planned.targets)
             if on and not streams:
                 raise _NotTaken("; ".join(gone))
-            if on:
-                # A stream that a step has just given back takes a moment to publish.
-                names = {name for _, name in streams}
-                self._wait_ready(RETURN_SECONDS, lambda: False, names)
+            if on and not self.controller.supervisor.effects.keys() >= set(streams):
+                # A new path or port since the run started: the others are not touched.
+                self._run(lambda: self._ready_command(found))
             command = PictureCommand(streams, PICTURE_ACTIONS[step.action], on)
             return command, gone if on else []
 

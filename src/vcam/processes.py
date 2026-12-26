@@ -107,7 +107,13 @@ class ManagedProcess:
 
     @property
     def running(self) -> bool:
-        return self.process is not None and self.process.poll() is None
+        process = self.process  # Read once: another thread may ask as this one sees it exit.
+        return process is not None and process.poll() is None
+
+    @property
+    def returning(self) -> bool:
+        """Whether it was started and nothing has gone wrong since."""
+        return self.running
 
     @property
     def pid(self) -> int | None:
@@ -299,6 +305,11 @@ class LivePublisher(ManagedProcess):
             self._source_error = str(exc)
         finally:
             self._source_done.set()
+
+    @property
+    def returning(self) -> bool:
+        looking = self._source_thread is not None and not self.source_failures
+        return self.running or looking
 
     def tick(self, now: float) -> None:
         if self.held:

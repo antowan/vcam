@@ -201,10 +201,19 @@ def test_an_effect_says_when_it_really_ended(fake: Fake) -> None:
         begun.undo = lambda: Undone(at=time.monotonic() + 0.9)
         return begun
 
+    given_back: list[float] = []
+
+    def give_back() -> Undone:
+        given_back.append(time.monotonic() - run._origin)
+        return Undone()
+
+    fake.prepared = Begun(give_back)
     fake.begin = ahead  # type: ignore[method-assign]
     run = fake.run(off("gate", 0, **{"for": 1}), duration=1)
     assert run.wait(5)
-    assert 1.9 <= run.to_dict()["firings"][0]["ended_at"] < 2.5
+    ended = run.to_dict()["firings"][0]["ended_at"]
+    assert 1.9 <= ended < 2.5
+    assert given_back[0] >= ended - 0.01, "its ffmpeg stops once the picture is back"
 
 
 def test_a_run_ends_when_the_engine_stops(fake: Fake) -> None:
@@ -431,23 +440,41 @@ def test_a_run_whose_streams_do_not_come_back_fails(
     assert (run["status"], run["error"]) == ("failed", "the engine is shutting down")
 
 
-def test_an_effect_waits_for_a_stream_that_is_coming_back(
+def test_the_streams_come_back_when_waiting_for_them_breaks(
     engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    back = [0.0]
+    def broken() -> list[str]:
+        raise AttributeError("a bug")
 
-    def not_ready() -> list[str]:
-        started = any(isinstance(c, StreamsCommand) and c.action == "start" for c in commands.asked)
-        if started and not back[0]:
-            back[0] = time.monotonic() + 0.5
-        return ["gate/main"] if started and time.monotonic() < back[0] else []
+    monkeypatch.setattr(engine.supervisor, "not_ready", broken)
+    run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
+    run = finished(client, run_id)
+    assert (run["status"], run["error"]) == ("failed", "a bug")
+    assert [getattr(command, "effects", None) for command in commands.asked][1:] == [{}]
 
-    monkeypatch.setattr(engine.supervisor, "not_ready", not_ready)
-    steps = [off("gate", 0, **{"for": 1}), {**FX, "at": 1, "targets": ["gate"]}]
+
+def test_a_stream_with_a_new_path_is_made_ready_again(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    known, moved = ScenarioRuns._streams, (8554, "gate/renamed")
+    renamed = [False]
+
+    def streams(self: ScenarioRuns, targets: Any) -> Any:
+        found, captures, gone = known(self, targets)
+        keys = tuple(moved if renamed[0] and key == GATE else key for key in found)
+        return keys, captures, gone
+
+    monkeypatch.setattr(ScenarioRuns, "_streams", streams)
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: [])
+    monkeypatch.setattr(engine.supervisor, "effects", {SUB: None, GATE: None})
+    steps = [FX, {**FX, "at": 2}]
     run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=3)}).json()["id"]
-    [_, black] = finished(client, run_id)["firings"]
-    assert black["error"] is None
-    assert 1.5 <= black["started_at"] < 2.5
+    until(lambda: len(commands.asked) == 3)
+    renamed[0] = True
+    assert [f["error"] for f in finished(client, run_id)["firings"]] == [None, None]
+    _, _, _, again, black, *_ = commands.asked
+    assert isinstance(again, ReadyCommand) and isinstance(black, PictureCommand)
+    assert again.effects.keys() == {SUB, moved} and black.streams == (SUB, moved)
 
 
 def test_a_picture_step_whose_camera_is_gone_fails(
@@ -501,7 +528,7 @@ def test_a_step_is_undone_however_busy_the_engine_is(
 
     monkeypatch.setattr(engine.supervisor, "submit", submit)
     steps = [off("gate", 0, **{"for": 1})]
-    run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=2)}).json()["id"]
+    run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=3)}).json()["id"]
     [firing] = finished(client, run_id)["firings"]
     assert (busy, firing["error"]) == (0, None)
     assert [c.action for c in commands.asked if isinstance(c, StreamsCommand)] == ["stop", "start"]

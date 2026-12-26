@@ -1172,17 +1172,23 @@ class Supervisor:
         result = StepResult(time.monotonic(), [])
         times = []
         for key in command.streams:
+            if key in self.effects and not command.on:
+                # A stream without a publisher now must not get it back with the next one.
+                self.effects[key].on.discard(command.effect)
             runtime = self.runtime_for(key)
             process = runtime.process if runtime is not None else None
-            picture = process.picture if isinstance(process, ManagedProcess) else None
-            if picture is None or command.effect not in picture.ready_on(key[1]):
+            if (
+                not isinstance(process, ManagedProcess)
+                or (picture := process.picture) is None
+                or command.effect not in picture.ready_on(key[1])
+            ):
                 if command.on:
                     result.errors.append(f"{key[1]!r} on port {key[0]} cannot get this effect now")
                 continue
             at = picture.switch(key[1], command.effect, command.on)
             if at is not None:
                 times.append(at)
-            elif command.on:
+            elif command.on and not process.returning:
                 result.errors.append(f"{key[1]!r} on port {key[0]} is not publishing now")
         return dataclasses.replace(result, began=min(times, default=result.began))
 

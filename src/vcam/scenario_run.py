@@ -110,6 +110,8 @@ class ScenarioRun:
             key=lambda firing: (firing.at, firing.step),
         )
         self._origin = time.monotonic()
+        self._back_at = 0.0
+        """When the last step undone is really over, on the monotonic clock."""
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._play, name="vcam-scenario", daemon=True)
@@ -163,6 +165,9 @@ class ScenarioRun:
             for firing in self.firings:
                 self._end(firing)
             if prepared.undo is not None:
+                # A picture comes back a moment after it is told to: let it.
+                while (left := self._back_at - time.monotonic()) > 0 and self._serving():
+                    time.sleep(min(left, LOOK_SECONDS))
                 self.error = self._undo(prepared.undo).error or self.error
         finally:
             with self._lock:
@@ -232,6 +237,8 @@ class ScenarioRun:
         if firing.undo is None:
             return
         undone = self._undo(firing.undo)
+        if undone.at is not None:
+            self._back_at = max(self._back_at, undone.at)
         at = self._now() if undone.at is None else undone.at - self._origin
         with self._lock:
             firing.undo, firing.ended_at = None, round(at, 3)

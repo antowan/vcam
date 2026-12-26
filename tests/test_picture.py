@@ -6,6 +6,7 @@ import io
 import os
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -74,7 +75,10 @@ def test_a_copy_is_encoded_as_its_source_is(video_file: Path) -> None:
     # At a low bitrate, the encoder would smooth the noise away.
     assert encoded_for(gate, info, {NOISE}).video.bitrate == "4000k"
     unknown = encoded_for(gate, None, {FREEZE}).video
-    assert (unknown.codec, unknown.bitrate, unknown.gop) == (VideoCodec.H264, None, 50)
+    # Left to itself, a hardware encoder sends several times what a camera does.
+    assert (unknown.codec, unknown.bitrate, unknown.gop) == (VideoCodec.H264, "2M", 50)
+    live = MediaInfo(path="rtsp://10.0.0.1/a", codec="h264", height=1080)
+    assert encoded_for(gate, live, {FREEZE}).video.bitrate == "4M"
     assert encoded_for(gate, None, {NOISE}).video.bitrate == "4M"
 
 
@@ -110,6 +114,27 @@ def test_only_the_streams_of_a_sensor_that_need_it_are_encoded(
     graph = both[both.index("-filter_complex") + 1]
     assert "drawbox@black0" in graph and "drawbox@black1" in graph
     assert "copy" not in both
+
+
+def test_a_copy_keeps_the_times_and_the_orientation_of_its_frames(
+    video_file: Path, h264_info: MediaInfo
+) -> None:
+    main = camera(video_file, "lobby/main", sensor="lobby")
+    twin = camera(video_file, "lobby/twin", sensor="lobby")
+    small = {"mode": "transcode", "video": {"resolution": "640x360"}}
+    sub = camera(video_file, "lobby/sub", sensor="lobby", **small)
+
+    def kept(*cameras: CameraSpec, effects: dict[int, set[PictureEffect]]) -> tuple[bool, int]:
+        outputs = [(item, URL + item.name) for item in cameras]
+        command = build_sensor_command(outputs, info=h264_info, effects=effects)
+        return "-noautorotate" in command[: command.index("-i")], command.count("-fps_mode")
+
+    assert kept(main, effects={0: {BLACK}}) == (True, 1)
+    assert kept(main, twin, effects={0: {BLACK}}) == (True, 1)
+    assert kept(main, effects={}) == kept(main, twin, effects={}) == (False, 0)
+    # What is encoded outside a run too stays as it is then.
+    assert kept(sub, effects={0: {BLACK}}) == (False, 0)
+    assert kept(main, sub, effects={0: {BLACK}, 1: {BLACK}}) == (False, 1)
 
 
 # -- the switch ------------------------------------------------------------------------
@@ -384,7 +409,7 @@ def test_an_effect_reaches_the_streams_it_can(
 ) -> None:
     supervisor, _ = engine
     ready(supervisor, lobby_sub={BLACK}, gate_main={BLACK}, live_main={FREEZE})
-    monkeypatch.setattr(ManagedProcess, "running", property(lambda self: True))
+    monkeypatch.setattr(ManagedProcess, "running", property(lambda self: self.name != "gate/main"))
     lobby, live = supervisor.runtimes[1].process, supervisor.runtimes[3].process
     assert isinstance(lobby, ManagedProcess) and isinstance(live, ManagedProcess)
     assert lobby.picture is not None
@@ -407,6 +432,41 @@ def test_an_effect_reaches_the_streams_it_can(
     assert isinstance(off, StepResult) and off.errors == []
     assert [value for _, _, value in pipe.lines()] == ["enable 0"]
     pipe.close()
+
+
+def test_a_stream_that_is_coming_back_gets_the_effect_as_it_does(
+    engine: tuple[Supervisor, list[str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    supervisor, _ = engine
+    ready(supervisor, gate_main={BLACK}, live_main={BLACK})
+    live = supervisor.runtimes[3].process
+    assert isinstance(live, LivePublisher)
+    streams = ((8554, "gate/main"), (8554, "live/main"))
+
+    def errors() -> list[str]:
+        result = supervisor._execute(PictureCommand(streams, BLACK, True))
+        assert isinstance(result, StepResult)
+        return result.errors
+
+    monkeypatch.setattr(ManagedProcess, "running", property(lambda self: self is not live))
+    live._source_thread = threading.Thread()
+    assert errors() == [], "its source is looked at for the first time"
+    assert supervisor.effects[streams[1]].on == {BLACK}
+    live.source_failures = 1
+    assert errors() == ["'live/main' on port 8554 is not publishing now"]
+
+
+def test_an_effect_ends_on_a_stream_without_a_publisher(
+    engine: tuple[Supervisor, list[str]],
+) -> None:
+    supervisor, _ = engine
+    ready(supervisor, gate_main={BLACK})
+    gate = supervisor.runtimes[2]
+    stream = ((8554, "gate/main"),)
+    supervisor._execute(PictureCommand(stream, BLACK, True))
+    supervisor.runtimes.remove(gate)  # its camera is disabled by hand
+    supervisor._execute(PictureCommand(stream, BLACK, False))
+    assert supervisor.effects[stream[0]].on == set(), "or it would be black once enabled again"
 
 
 def test_a_publisher_built_during_a_run_has_the_effects(

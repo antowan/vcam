@@ -13,7 +13,7 @@ from .models import (
     VideoCodec,
     VideoSettings,
 )
-from .picture import SWITCH_OPTIONS, PictureEffect, effect_filters
+from .picture import DEFAULT_HEIGHT, SWITCH_OPTIONS, PictureEffect, effect_filters
 from .probe import MediaInfo
 from .sources import live_input_options
 
@@ -129,21 +129,24 @@ def encoded_for(
 
     A stream that passes its source through keeps the codec, the size and the
     rate of the source, and its bitrate when it is known. Keyframes come often,
-    for the readers that connect again once the publisher has.
+    for the readers that connect again once the publisher has. It keeps the
+    times and the orientation of its frames too, see :func:`_passes_through`.
     """
     if not effects:
         return camera
     noisy = PictureEffect.NOISE in effects
+    height = info.height if info is not None else None
     video = camera.video
     if effective_mode(camera, info) is StreamMode.COPY:
         source = (info.codec or "").lower() if info is not None else ""
         bitrate = info.bitrate if info is not None else None
         if bitrate and noisy:
             bitrate = max(bitrate, NOISE_BITS)  # Any lower, and the encoder smooths the noise.
+        unknown = None if noisy else encoders.default_bitrate(height or DEFAULT_HEIGHT)
         video = VideoSettings(
             codec=VideoCodec.H265 if source in ("hevc", "h265") else VideoCodec.H264,
             encoder=encoders.AUTO,
-            bitrate=f"{bitrate // 1000}k" if bitrate else None,
+            bitrate=f"{bitrate // 1000}k" if bitrate else unknown,
         )
     update: dict[str, object] = {}
     if noisy and video.bitrate is None:
@@ -153,6 +156,11 @@ def encoded_for(
         update["gop"] = max(1, round(rate * EFFECTS_KEYFRAME_SECONDS))
     video = video.model_copy(update=update)
     return camera.model_copy(update={"mode": StreamMode.TRANSCODE, "video": video})
+
+
+def _passes_through(camera: CameraSpec, info: MediaInfo | None) -> bool:
+    """Whether the stream has the frames of its source, as they are stored, outside a run."""
+    return effective_mode(camera, info) is StreamMode.COPY
 
 
 def _global_options(ffmpeg: str, log_level: str, *, switched: bool) -> list[str]:
@@ -177,10 +185,12 @@ def build_publish_command(
     needs them, as only its backend knows how to open it. ``effects`` are
     ready to be switched on by a :class:`~vcam.picture.PictureSwitch`.
     """
+    as_stored = bool(effects) and _passes_through(camera, info)
     camera = encoded_for(camera, info, effects)
     mode = effective_mode(camera, info)
 
     cmd = _global_options(ffmpeg, log_level, switched=bool(effects))
+    cmd += ["-noautorotate"] if as_stored else []
     cmd += _input_options(camera, input_args)
     cmd += _seek_options(camera)
 
@@ -197,7 +207,7 @@ def build_publish_command(
         cmd += _encoder_options(camera)
 
     cmd += _audio_options(camera)
-    cmd += _output_options(camera, target_url)
+    cmd += _output_options(camera, target_url, as_stored=as_stored)
     return cmd
 
 
@@ -233,11 +243,16 @@ def build_sensor_command(
             effects=effects.get(0, ()),
         )
     sensor = outputs[0][0]
+    copied = {index for index, (camera, _) in enumerate(outputs) if _passes_through(camera, info)}
+    as_stored = copied & effects.keys()
     outputs = [
         (encoded_for(camera, info, effects.get(index, ())), url)
         for index, (camera, url) in enumerate(outputs)
     ]
     cmd = _global_options(ffmpeg, log_level, switched=bool(effects))
+    if as_stored and len(copied) == len(outputs):
+        # The others share the decoded picture, which is turned for them.
+        cmd += ["-noautorotate"]
     cmd += _input_options(sensor, input_args)
 
     encoded = [
@@ -277,7 +292,7 @@ def build_sensor_command(
         if camera.audio:
             cmd += ["-map", "0:a:0?"]
         cmd += _audio_options(camera)
-        cmd += _output_options(camera, url)
+        cmd += _output_options(camera, url, as_stored=index in as_stored)
     return cmd
 
 
@@ -328,11 +343,12 @@ def _audio_options(camera: CameraSpec) -> list[str]:
     return ["-c:a", "aac", "-b:a", "128k", "-ar", "44100"] if camera.audio else ["-an"]
 
 
-def _output_options(camera: CameraSpec, target_url: str) -> list[str]:
+def _output_options(camera: CameraSpec, target_url: str, *, as_stored: bool) -> list[str]:
     # avfoundation gives no frame rate, so ffmpeg guesses one far too high,
     # and the constant rate it uses for RTSP stamps every frame almost alike
-    # (#149). A device's frames keep the times they were captured at.
-    timing = ["-fps_mode", "passthrough"] if camera.is_device else []
+    # (#149). A device's frames keep the times they were captured at, and those
+    # of a stream that passes its source through outside a run keep theirs.
+    timing = ["-fps_mode", "passthrough"] if camera.is_device or as_stored else []
     return [*timing, "-f", "rtsp", "-rtsp_transport", camera.transport.value, target_url]
 
 
