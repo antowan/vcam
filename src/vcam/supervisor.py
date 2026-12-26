@@ -89,8 +89,10 @@ REPLAY_PASSWORD_ENV = "VCAM_REPLAY_PASSWORD"
 COMMAND_QUEUE_SIZE = 32
 #: How long the capture servers get to apply new faults; the monitor loop waits for them.
 LINK_SECONDS = 2.0
-#: How long before a server that did not change which readers it takes is asked again.
-REFUSALS_RETRY_SECONDS = 5.0
+#: How long before a server that did not change which readers it takes is asked again:
+#: twice as long each time, up to a maximum.
+REFUSALS_RETRY_BASE = 0.5
+REFUSALS_RETRY_MAX = 10.0
 
 
 @dataclass
@@ -256,7 +258,9 @@ class Supervisor:
         # Streams that turn new readers away for a while.
         self.refusals = Refusals()
         self._refusals_retry: float | None = None
-        """When to try again, once a server did not apply them."""
+        """When to apply them again: a server did not, or a change ended some."""
+        self._refusals_failed = 0
+        """How many times in a row a server did not."""
         # Picture effects that streams can get for a while, apart from it too.
         self.effects: dict[CameraKey, StreamEffects] = {}
         self._not_back: set[CameraKey] = set()
@@ -1131,13 +1135,16 @@ class Supervisor:
     def _refuse(self, command: RefuseCommand) -> StepResult:
         """Turn new readers away, or take them again; nothing restarts.
 
-        One that lasts a given time and fails somewhere is taken back
-        everywhere: whoever asked is told that it failed.
+        One that lasts a given time and fails at a door is taken back at all of
+        them: whoever asked is told that it failed.
         """
         result = StepResult(time.monotonic(), [])
         before, self.refusals = self.refusals, self.refusals.updated(command, result.began)
         if self.engine_state == "running":
-            result.errors.extend(self._apply_refusals())
+            failed = self._apply_refusals()
+            ports = {port for port, _ in command.doors}
+            # What another server still has to do is not a failure of this command.
+            result.errors.extend(error for port, error in failed.items() if port in ports)
             if late := self._wait_for_links({name for _, name in command.doors}):
                 result.errors.append(f"the capture server did not apply it to {', '.join(late)}")
             if result.errors and command.seconds is not None:
@@ -1152,21 +1159,24 @@ class Supervisor:
             self.refusals = self.refusals.left(now)
         elif self._refusals_retry is None or now < self._refusals_retry:
             return
-        first = self._refusals_retry is None
-        for error in self._apply_refusals():
-            level = logging.WARNING if first else logging.DEBUG
+        level = logging.DEBUG if self._refusals_failed else logging.WARNING
+        for error in self._apply_refusals().values():
             logger.log(level, "cannot change yet which readers are taken: %s", error)
         # Until then, its programs are not those the capture server reports on.
         self._wait_for_links({name for _, name in over})
 
-    def _apply_refusals(self) -> list[str]:
-        """Have every server do what ``refusals`` says; the monitor tries again what failed."""
-        errors = []
+    def _apply_refusals(self) -> dict[int, str]:
+        """Have every server do what ``refusals`` says; what failed, by port.
+
+        The monitor tries again, less and less often: a server that hangs holds
+        this thread each time.
+        """
+        errors: dict[int, str] = {}
         for port, host in self.capture_hosts.items():
             try:
                 host.refuse(self.refusals.at(port))
             except OSError as exc:
-                errors.append(f"capture server :{port}: {exc}")
+                errors[port] = f"capture server :{port}: {exc}"
         running = {server.name for server in self.servers if server.running}
         for instance in self.instances:
             # One that is down reads its users again as it starts.
@@ -1174,8 +1184,12 @@ class Supervisor:
                 try:
                     self._set_users(instance)
                 except MediaMTXAPIError as exc:
-                    errors.append(f"{instance.label}: {exc}")
-        self._refusals_retry = time.monotonic() + REFUSALS_RETRY_SECONDS if errors else None
+                    errors[instance.rtsp_port] = f"{instance.label}: {exc}"
+        self._refusals_retry = None
+        if errors:
+            delay = REFUSALS_RETRY_BASE * 2 ** min(self._refusals_failed, 9)
+            self._refusals_retry = time.monotonic() + min(delay, REFUSALS_RETRY_MAX)
+        self._refusals_failed = self._refusals_failed + 1 if errors else 0
         return errors
 
     def _set_users(self, instance: ServerInstance) -> None:
@@ -1184,6 +1198,8 @@ class Supervisor:
         cameras = [c for key, c in enabled_by_key(self.stack).items() if key[0] == port]
         users = build_auth_users(self.stack.server, cameras, self.refusals.at(port))
         if users != instance.users:
+            # Unknown if it fails: an answer that is lost does not say.
+            instance.users = None
             MediaMTXClient(instance.api_url).set_users(users)
             instance.users = users
 
@@ -1429,13 +1445,12 @@ class Supervisor:
             self.places = places or {}
             self.held_groups &= {c.sync_group for c in stack.enabled_cameras if c.sync_group}
             # A stream that is removed, or has a new path, takes new readers again.
-            self.refusals = self.refusals.among(
-                {camera_key(stack, c) for c in stack.enabled_cameras}
-                | {(r.port, r.name) for r in stack.enabled_replays}
-                | {(c.port, c.name) for c in stack.enabled_copies}
-            )
-            for port, host in self.capture_hosts.items():
-                host.refusing = self.refusals.at(port)
+            before = _served_paths(self.stack)
+            paths = _served_paths(stack)
+            left = self.refusals.among({door for door in paths if before.get(door) == paths[door]})
+            if left.to_list() != self.refusals.to_list():
+                self._refusals_retry = time.monotonic()
+            self.refusals = left
 
         if self.engine_state == "failed":
             update_holds()
@@ -2007,6 +2022,15 @@ class Supervisor:
             os.replace(tmp, self.health_file)
         except OSError as exc:
             logger.error("could not write health file: %s", exc)
+
+
+def _served_paths(stack: CameraStack) -> dict[CameraKey, str]:
+    """The path of every door of ``stack`` (see :mod:`vcam.refusals`), by its port and name."""
+    return (
+        {camera_key(stack, c): c.path_suffix() for c in stack.enabled_cameras}
+        | {(r.port, r.name): r.path for r in stack.enabled_replays if r.path is not None}
+        | {(c.port, c.name): c.path for c in stack.enabled_copies}
+    )
 
 
 def _wait_for_port(

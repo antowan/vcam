@@ -89,36 +89,40 @@ def test_an_action_that_fails_leaves_nothing_behind(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     runtime, given = served(tmp_path, monkeypatch)
-    door = (8554, "gate/sub")
-    away = MediaMTXAPIError("MediaMTX API unreachable")
+    (instance,) = runtime.instances
+    before, answers = instance.users, [False]
 
-    def fail(self: MediaMTXClient, users: Any) -> None:
-        raise away
+    def set_users(self: MediaMTXClient, users: Any) -> None:
+        given.append(users)  # It has them, whether its answer comes or not.
+        if not (answers.pop(0) if answers else True):
+            raise MediaMTXAPIError("timed out")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(MediaMTXClient, "set_users", fail)
-        result = runtime._execute(RefuseCommand("action", (door,), Refusal.FAIL_AUTH, seconds=60))
-        assert isinstance(result, StepResult) and result.errors == [f"mediamtx:8554: {away}"]
-        assert runtime.refusals.to_list() == [] and given == []
+    def act(*doors: tuple[int, str]) -> list[str]:
+        result = runtime._execute(RefuseCommand("action", doors, Refusal.FAIL_AUTH, seconds=60))
+        assert isinstance(result, StepResult)
+        return result.errors
 
-        # The end of one is not given up, nor asked for at each turn of the loop.
-        patch.undo()
-        monkeypatch.setattr(MediaMTXClient, "set_users", lambda self, users: given.append(users))
-        monkeypatch.setattr(ManagedProcess, "running", property(lambda self: True))
-        assert runtime._execute(
-            RefuseCommand("action", (door,), Refusal.FAIL_AUTH, seconds=60)
-        ) == StepResult(pytest.approx(time.monotonic(), abs=5), [])
-        assert len(given) == 1
+    monkeypatch.setattr(MediaMTXClient, "set_users", set_users)
+    sub = (8554, "gate/sub")
+    assert act(sub) == ["mediamtx:8554: timed out"]
+    assert runtime.refusals.to_list() == [] and runtime._refusals_retry is None
+    assert len(given) == 2 and given[1] == instance.users == before != given[0]
+
+    assert act(sub) == [] and given[-1] == given[0]
+    # The end of one is not given up, nor asked for at each turn of the loop.
     end = time.monotonic() + 60
-    monkeypatch.setattr(MediaMTXClient, "set_users", fail)
+    answers[:] = [False, False, False]
     runtime._end_refusals(end)
-    runtime._end_refusals(end - 59)
+    assert len(given) == 4
+    # What that server still has to do is not a failure of an action elsewhere.
+    assert act((9000, "shot/sub")) == [] and len(given) == 5
+    runtime._end_refusals(time.monotonic())
+    assert len(given) == 5
+    runtime._end_refusals(time.monotonic() + 10)
+    assert len(given) == 6 and instance.users is None
+    runtime._end_refusals(time.monotonic() + 10)
+    assert given[-1] == instance.users == before and runtime._refusals_retry is None
     assert len([r for r in caplog.records if "cannot change yet" in r.message]) == 1
-    monkeypatch.setattr(MediaMTXClient, "set_users", lambda self, users: given.append(users))
-    runtime._end_refusals(end)
-    assert len(given) == 2 and given[1] != given[0]
-    runtime._end_refusals(end + 60)
-    assert len(given) == 2
 
 
 def test_a_server_that_is_down_learns_it_as_it_starts(
@@ -138,16 +142,25 @@ def test_a_server_that_is_down_learns_it_as_it_starts(
 
 def test_one_ends_with_its_door(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     runtime, _ = served(tmp_path, monkeypatch)
-    runtime.engine_state = "stopped"
-    doors = ((8554, "gate/main"), (8554, "gate/sub"), (8600, "gate/main@network"))
-    runtime._execute(RefuseCommand("action", doors, Refusal.FAIL_AUTH, seconds=60))
-    runtime._apply(runtime.stack, full=False)
-    assert len(runtime.refusals.to_list()) == 3
+    runtime.engine_state, runtime.stack = "stopped", to_v1(stack())
+    exact, copy = (8600, "shot/cam"), (8600, "gate/main@network")
+
+    def left(document: StackV2) -> set[object]:
+        doors = ((8554, "gate/main"), (8554, "gate/sub"), exact, copy)
+        runtime._execute(RefuseCommand("action", doors, Refusal.FAIL_AUTH, seconds=60))
+        runtime._apply(to_v1(document), full=False)
+        return {item["name"] for item in runtime.refusals.to_list()}
+
+    everywhere = {"gate/main", "gate/sub", "shot/cam", "gate/main@network"}
+    assert left(stack()) == everywhere and runtime._refusals_retry is None
     document = stack()
-    document.cameras[0].streams[0].network = None
-    document.cameras[0].streams[1].path = "elsewhere"
-    runtime._apply(to_v1(document), full=False)
-    assert [item["name"] for item in runtime.refusals.to_list()] == ["gate/main"]
+    gate, shot = document.cameras
+    gate.streams[1].path, shot.streams[0].path = "away", "elsewhere"
+    assert left(document) == {"gate/main", "gate/main@network"}
+    assert runtime._refusals_retry is not None
+    gate.streams[0].network = None
+    del shot.streams[0]
+    assert left(document) == {"gate/main"}
 
 
 @pytest.mark.parametrize(
