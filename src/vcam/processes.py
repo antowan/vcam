@@ -21,6 +21,7 @@ from .devices import DeviceError, Devices, Opened, stream_video
 from .errors import ProbeError
 from .ffmpeg import build_sensor_command
 from .models import CameraSpec
+from .picture import PictureSwitch
 from .probe import MediaInfo, probe
 from .sources import display_source, redact_text
 
@@ -93,6 +94,10 @@ class ManagedProcess:
     """Runs before every spawn (including monitor restarts), while the child is down."""
     tail: deque[str] = field(default_factory=lambda: deque(maxlen=TAIL_LINES), repr=False)
     """The child's last lines of output, credentials redacted."""
+    picture: PictureSwitch | None = field(default=None, repr=False)
+    """Switches the picture effects ready in ``command``, if there are any."""
+    published: list[CameraSpec] = field(default_factory=list, repr=False)
+    """The streams a publisher sends, in the order of its outputs."""
     _reader: threading.Thread | None = field(default=None, repr=False)
 
     @property
@@ -106,10 +111,10 @@ class ManagedProcess:
     def start(self) -> bool:
         if self.running:
             return True  # already up (e.g. the monitor restarted it first)
-        logger.debug("%s: %s", self.name, " ".join(display_source(arg) for arg in self.command))
         try:
             if self.before_start is not None:
                 self.before_start()
+            logger.debug("%s: %s", self.name, " ".join(display_source(arg) for arg in self.command))
             # Children stay in vcam's process group so that, if vcam itself is
             # killed, a service manager (launchd, systemd) reaps them with it
             # instead of leaving orphans holding the RTSP/API ports.
@@ -117,7 +122,7 @@ class ManagedProcess:
                 self.command,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL if self.picture is None else subprocess.PIPE,
                 env={**os.environ, **self.env} if self.env else None,
             )
         except OSError as exc:
@@ -129,17 +134,25 @@ class ManagedProcess:
 
         self.started_at = time.monotonic()
         self.tail.clear()
-        self._reader = threading.Thread(target=self._pump_output, args=(self.process,), daemon=True)
+        taken = self.picture.attach(self.process.stdin) if self.picture is not None else None
+        self._reader = threading.Thread(
+            target=self._pump_output, args=(self.process, taken), daemon=True
+        )
         self._reader.start()
         logger.info("%s: started (pid %s)", self.name, self.process.pid)
         return True
 
-    def _pump_output(self, process: subprocess.Popen) -> None:
+    def _pump_output(
+        self, process: subprocess.Popen, taken: Callable[[str], bool] | None = None
+    ) -> None:
+        """Log what the child says, but for the lines that ``taken`` takes."""
         stream = process.stdout
         if stream is None:
             return
         for raw in stream:
             line = raw.decode("utf-8", errors="replace").rstrip()
+            if taken is not None and taken(line):
+                continue
             for arg in self.command:
                 if display_source(arg) != arg:
                     line = line.replace(arg, display_source(arg))
@@ -180,6 +193,9 @@ class ManagedProcess:
                 self.process.wait()
             except OSError:
                 pass
+        if self.process.stdin is not None:
+            with contextlib.suppress(OSError):
+                self.process.stdin.close()
         self.process = None
 
 
@@ -298,7 +314,11 @@ class LivePublisher(ManagedProcess):
 
     def _command(self) -> list[str]:
         return build_sensor_command(
-            self.outputs, info=self.info, ffmpeg=self.ffmpeg, log_level=self.log_level
+            self.outputs,
+            info=self.info,
+            ffmpeg=self.ffmpeg,
+            log_level=self.log_level,
+            effects=self.picture.ready if self.picture is not None else None,
         )
 
     def _wait_for_source(self, now: float, error: str) -> None:
@@ -402,6 +422,7 @@ class DevicePublisher(LivePublisher):
             ffmpeg=self.ffmpeg,
             log_level=self.log_level,
             input_args=self.opened.input_args,
+            effects=self.picture.ready if self.picture is not None else None,
         )
 
     def tick(self, now: float) -> None:

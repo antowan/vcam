@@ -26,17 +26,30 @@ UNDO_TRIES = 3
 
 
 @dataclass
+class Undone:
+    """What became of undoing a step."""
+
+    error: str | None = None
+    at: float | None = None
+    """When the streams were back, on the monotonic clock, if it is not now."""
+
+
+Undo = Callable[[], Undone]
+
+
+@dataclass
 class Begun:
     """What a step did: how to undo it, if there is something to undo, and what failed."""
 
-    undo: Callable[[], str | None] | None = None
-    """Gives back what failed, or None."""
+    undo: Undo | None = None
     error: str | None = None
     at: float | None = None
     """When the engine began to act, on the monotonic clock; None if it never did."""
 
 
 Begin = Callable[[Step, PlannedStep], Begun]
+#: Makes the streams ready for a run; it gives up once what it is given says so.
+Prepare = Callable[[Callable[[], bool]], Begun]
 
 
 @dataclass
@@ -50,7 +63,7 @@ class Firing:
     ended_at: float | None = None
     error: str | None = None
     end_error: str | None = None
-    undo: Callable[[], str | None] | None = field(default=None, repr=False)
+    undo: Undo | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -71,18 +84,23 @@ class ScenarioRun:
         self,
         scenario: Scenario,
         checked: Checked,
+        prepare: Prepare,
         begin: Begin,
         serving: Callable[[], bool],
         notify: Callable[[dict[str, Any]], None],
     ) -> None:
         self.id = uuid.uuid4().hex
         self.scenario, self.checked = scenario, checked
-        self._begin, self._serving, self._notify = begin, serving, notify
-        self.status = "running"
-        """``running``, then ``completed``, ``stopped`` or ``interrupted`` (the engine stopped)."""
+        self._prepare, self._begin = prepare, begin
+        self._serving, self._notify = serving, notify
+        self.status = "preparing"
+        """``preparing`` and ``running``, then ``completed``, ``stopped``, ``interrupted``
+        (the engine stopped) or ``failed`` (the streams could not be made ready)."""
+        self.error: str | None = None
+        """What failed as the streams were made ready, or given back at the end."""
         self.started_at = time.time()
         self.finished_at: float | None = None
-        self._elapsed: float | None = None
+        self._elapsed: float | None = 0.0
         self.firings = sorted(
             (
                 Firing(index, start, end)
@@ -99,7 +117,6 @@ class ScenarioRun:
     # -- what the API calls ---------------------------------------------------
 
     def start(self) -> None:
-        self._origin, self.started_at = time.monotonic(), time.time()
         self._thread.start()
 
     def stop(self) -> None:
@@ -121,6 +138,7 @@ class ScenarioRun:
                 "id": self.id,
                 "scenario": self.scenario.scenario,
                 "status": self.status,
+                "error": self.error,
                 "duration": self.scenario.duration,
                 "started_at": self.started_at,
                 "finished_at": self.finished_at,
@@ -135,20 +153,36 @@ class ScenarioRun:
         return time.monotonic() - self._origin
 
     def _play(self) -> None:
-        status = "interrupted"
+        status, prepared = "interrupted", Begun()
         try:
-            status = self._steps()
+            prepared = self._prepare(self._stop.is_set)
+            status = self._steps() if self._ready(prepared) else "failed"
         except Exception:  # the streams must come back whatever went wrong
             logger.exception("scenario %s: the run failed", self.scenario.scenario)
         try:
             for firing in self.firings:
                 self._end(firing)
+            if prepared.undo is not None:
+                self.error = self._undo(prepared.undo).error or self.error
         finally:
             with self._lock:
-                self._elapsed = self._now()
+                if self._elapsed is None:
+                    self._elapsed = self._now()
                 self.status, self.finished_at = status, time.time()
-        logger.info("scenario %s: %s", self.scenario.scenario, status)
+        log = logger.warning if self.error else logger.info
+        why = f": {self.error}" if self.error else ""
+        log("scenario %s: %s%s", self.scenario.scenario, status, why)
         self._notify({"id": self.id, "scenario": self.scenario.scenario, "status": status})
+
+    def _ready(self, prepared: Begun) -> bool:
+        """Start the time of the run, unless the streams are not ready for it."""
+        if prepared.error is not None and not self._stop.is_set() and self._serving():
+            self.error = prepared.error
+            return False
+        with self._lock:
+            self._origin, self.started_at = time.monotonic(), time.time()
+            self.status, self._elapsed = "running", None
+        return True
 
     def _steps(self) -> str:
         """Fire each step in time; how the run ended."""
@@ -197,23 +231,28 @@ class ScenarioRun:
     def _end(self, firing: Firing) -> None:
         if firing.undo is None:
             return
-        error = None
+        undone = self._undo(firing.undo)
+        at = self._now() if undone.at is None else undone.at - self._origin
+        with self._lock:
+            firing.undo, firing.ended_at = None, round(at, 3)
+            firing.end_error = undone.error
+        self._tell(firing, "ended")
+
+    def _undo(self, undo: Undo) -> Undone:
+        undone = Undone()
         for attempt in range(UNDO_TRIES):
             if attempt:
                 time.sleep(LOOK_SECONDS)
             try:
-                error = firing.undo()
+                undone = undo()
             except Exception as exc:  # the other streams must come back too
                 logger.exception("scenario %s: cannot undo a step", self.scenario.scenario)
-                error = str(exc) or type(exc).__name__
+                undone = Undone(str(exc) or type(exc).__name__)
             if not self._serving():
-                error = None  # Nothing is served, and the next start serves every stream.
-            if error is None:
+                return Undone()  # Nothing is served, and the next start serves every stream.
+            if undone.error is None:
                 break
-        with self._lock:
-            firing.undo, firing.ended_at = None, round(self._now(), 3)
-            firing.end_error = error
-        self._tell(firing, "ended")
+        return undone
 
     def _tell(self, firing: Firing, phase: str) -> None:
         step = self.checked.steps[firing.step]

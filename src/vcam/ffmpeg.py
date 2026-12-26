@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 from . import encoders
 from .models import (
@@ -10,8 +10,10 @@ from .models import (
     CameraSpec,
     SimulationMode,
     StreamMode,
+    VideoCodec,
     VideoSettings,
 )
+from .picture import SWITCH_OPTIONS, PictureEffect, effect_filters
 from .probe import MediaInfo
 from .sources import live_input_options
 
@@ -21,12 +23,14 @@ DEGRADED_BITRATE = "150k"
 DEGRADED_GOP = 300
 #: Noise is worst-case for an encoder — uncapped it pushes tens of Mbit/s per
 #: camera. Cap it at a plausible camera bitrate unless the camera sets its own.
-NOISE_BITRATE = "4M"
+NOISE_BITS = 4_000_000
+NOISE_BITRATE = f"{NOISE_BITS // 1_000_000}M"
 #: Frame rate a `frozen` camera holds its picture at.
 FREEZE_FPS = 1
-#: Output rate used to refill the frames `stutter` drops, when neither the
-#: camera nor the probe says otherwise.
-DEFAULT_STUTTER_FPS = 25.0
+#: Frame rate taken when neither the camera nor the probe says one.
+DEFAULT_FPS = 25.0
+#: Time between keyframes of a stream encoded for its picture effects, unless it sets its own.
+EFFECTS_KEYFRAME_SECONDS = 2
 
 
 def resolve_mode(camera: CameraSpec, info: MediaInfo | None) -> StreamMode:
@@ -60,7 +64,7 @@ def _stutter_filters(camera: CameraSpec, info: MediaInfo | None) -> list[str]:
     sim = camera.simulation
     period = sim.interval + sim.duration
     rate = camera.video.fps or (info.fps if info is not None and info.fps else None)
-    rate = rate or DEFAULT_STUTTER_FPS
+    rate = rate or DEFAULT_FPS
     # Single quotes keep the expression's commas from splitting the graph.
     return [
         f"select='lt(mod(t,{_format_number(period)}),{_format_number(sim.interval)})'",
@@ -118,6 +122,45 @@ def effective_mode(camera: CameraSpec, info: MediaInfo | None) -> StreamMode:
     return mode
 
 
+def encoded_for(
+    camera: CameraSpec, info: MediaInfo | None, effects: Collection[PictureEffect]
+) -> CameraSpec:
+    """``camera`` as it is published when ``effects`` can be switched on: always encoded.
+
+    A stream that passes its source through keeps the codec, the size and the
+    rate of the source, and its bitrate when it is known. Keyframes come often,
+    for the readers that connect again once the publisher has.
+    """
+    if not effects:
+        return camera
+    noisy = PictureEffect.NOISE in effects
+    video = camera.video
+    if effective_mode(camera, info) is StreamMode.COPY:
+        source = (info.codec or "").lower() if info is not None else ""
+        bitrate = info.bitrate if info is not None else None
+        if bitrate and noisy:
+            bitrate = max(bitrate, NOISE_BITS)  # Any lower, and the encoder smooths the noise.
+        video = VideoSettings(
+            codec=VideoCodec.H265 if source in ("hevc", "h265") else VideoCodec.H264,
+            encoder=encoders.AUTO,
+            bitrate=f"{bitrate // 1000}k" if bitrate else None,
+        )
+    update: dict[str, object] = {}
+    if noisy and video.bitrate is None:
+        update["bitrate"] = _effective_bitrate(camera) or NOISE_BITRATE
+    if video.gop is None and _effective_gop(camera) is None:
+        rate = video.fps or (info.fps if info is not None else None) or DEFAULT_FPS
+        update["gop"] = max(1, round(rate * EFFECTS_KEYFRAME_SECONDS))
+    video = video.model_copy(update=update)
+    return camera.model_copy(update={"mode": StreamMode.TRANSCODE, "video": video})
+
+
+def _global_options(ffmpeg: str, log_level: str, *, switched: bool) -> list[str]:
+    """What comes before the input; ``switched`` for one whose effects are turned on and off."""
+    interaction = SWITCH_OPTIONS if switched else ["-nostdin"]
+    return [ffmpeg, "-hide_banner", *interaction, "-loglevel", log_level]
+
+
 def build_publish_command(
     camera: CameraSpec,
     target_url: str,
@@ -126,15 +169,18 @@ def build_publish_command(
     ffmpeg: str = "ffmpeg",
     log_level: str = "warning",
     input_args: Sequence[str] | None = None,
+    effects: Collection[PictureEffect] = (),
 ) -> list[str]:
     """Return the full ffmpeg argv publishing *camera* to *target_url*.
 
     ``input_args`` replace the options that open the source; a device source
-    needs them, as only its backend knows how to open it.
+    needs them, as only its backend knows how to open it. ``effects`` are
+    ready to be switched on by a :class:`~vcam.picture.PictureSwitch`.
     """
+    camera = encoded_for(camera, info, effects)
     mode = effective_mode(camera, info)
 
-    cmd: list[str] = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", log_level]
+    cmd = _global_options(ffmpeg, log_level, switched=bool(effects))
     cmd += _input_options(camera, input_args)
     cmd += _seek_options(camera)
 
@@ -142,9 +188,12 @@ def build_publish_command(
     if mode is StreamMode.COPY:
         cmd += ["-c:v", "copy"]
     else:
-        filters = _build_filters(camera, info)
+        filters = [
+            *_build_filters(camera, info),
+            *effect_filters(effects, 0, _height(camera, info)),
+        ]
         if filters:
-            cmd += ["-vf", filters]
+            cmd += ["-vf", ",".join(filters)]
         cmd += _encoder_options(camera)
 
     cmd += _audio_options(camera)
@@ -159,6 +208,7 @@ def build_sensor_command(
     ffmpeg: str = "ffmpeg",
     log_level: str = "warning",
     input_args: Sequence[str] | None = None,
+    effects: Mapping[int, Collection[PictureEffect]] | None = None,
 ) -> list[str]:
     """Return one ffmpeg argv publishing every stream of a sensor.
 
@@ -166,16 +216,28 @@ def build_sensor_command(
     see :data:`~vcam.models.SENSOR_FIELDS`) with its publish URL. The source
     is opened once: copy streams pass its packets through, and transcoded
     streams share one decode and the sensor's simulation filters, then split
-    to their own scale, rate and encoder. One stream falls back to
-    :func:`build_publish_command`.
+    to their own scale, rate and encoder. ``effects`` gives the picture
+    effects of a stream, by its number in ``outputs``. One stream falls back
+    to :func:`build_publish_command`.
     """
+    effects = {index: ready for index, ready in (effects or {}).items() if ready}
     if len(outputs) == 1:
         camera, url = outputs[0]
         return build_publish_command(
-            camera, url, info=info, ffmpeg=ffmpeg, log_level=log_level, input_args=input_args
+            camera,
+            url,
+            info=info,
+            ffmpeg=ffmpeg,
+            log_level=log_level,
+            input_args=input_args,
+            effects=effects.get(0, ()),
         )
     sensor = outputs[0][0]
-    cmd: list[str] = [ffmpeg, "-hide_banner", "-nostdin", "-loglevel", log_level]
+    outputs = [
+        (encoded_for(camera, info, effects.get(index, ())), url)
+        for index, (camera, url) in enumerate(outputs)
+    ]
+    cmd = _global_options(ffmpeg, log_level, switched=bool(effects))
     cmd += _input_options(sensor, input_args)
 
     encoded = [
@@ -187,7 +249,13 @@ def build_sensor_command(
         # The simulation belongs to the sensor: apply it once, before the split.
         # A stutter refills at the source rate; each stream then sets its own.
         shared = simulation_filters(sensor.model_copy(update={"video": VideoSettings()}), info)
-        own = {index: _stream_filters(outputs[index][0]) for index in encoded}
+        own = {
+            index: [
+                *_stream_filters(outputs[index][0]),
+                *effect_filters(effects.get(index, ()), index, _height(outputs[index][0], info)),
+            ]
+            for index in encoded
+        }
         if len(encoded) == 1:
             (index,) = encoded
             chains = ["[0:v]" + ",".join([*shared, *own[index]] or ["null"]) + f"[v{index}]"]
@@ -280,15 +348,19 @@ def _stream_filters(camera: CameraSpec) -> list[str]:
     return filters
 
 
-def _build_filters(camera: CameraSpec, info: MediaInfo | None = None) -> str:
+def _height(camera: CameraSpec, info: MediaInfo | None) -> int | None:
+    size = camera.video.scale_size()
+    return size[1] if size is not None else info.height if info is not None else None
+
+
+def _build_filters(camera: CameraSpec, info: MediaInfo | None = None) -> list[str]:
     filters: list[str] = []
     size = camera.video.scale_size()
     if size is not None:
         filters.append(f"scale={size[0]}:{size[1]}")
     if camera.video.fps is not None:
         filters.append(f"fps={_format_number(camera.video.fps)}")
-    filters.extend(simulation_filters(camera, info))
-    return ",".join(filters)
+    return [*filters, *simulation_filters(camera, info)]
 
 
 def _effective_bitrate(camera: CameraSpec) -> str | None:

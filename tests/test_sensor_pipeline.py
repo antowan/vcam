@@ -9,6 +9,7 @@ import yaml
 from pydantic import ValidationError
 
 from test_synchronized import _fake_engine
+from vcam.commands import ClockCommand
 from vcam.config import parse_stack_text
 from vcam.config_store import ConfigDocument
 from vcam.control_v2 import impact
@@ -25,7 +26,7 @@ from vcam.models import (
 )
 from vcam.probe import MediaInfo
 from vcam.reconcile import plan_changes
-from vcam.supervisor import ClockCommand, LivePublisher, ManagedProcess, Supervisor
+from vcam.supervisor import LivePublisher, ManagedProcess, Supervisor
 
 URL = "rtsp://127.0.0.1:8554/"
 

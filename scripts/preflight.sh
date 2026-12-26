@@ -54,7 +54,7 @@ ports_free() {
     return "$busy"
 }
 
-LIVE_TESTS='relayed_copy or known_streams or control_cli_adds_camera or control_requires_confirmation or inline_control_process or api_v2_writes or shared_sensor or in_one_engine or assets_probe or shared_timeline or scene_replay or sync_transcode or encoder_auto or device_camera'
+LIVE_TESTS='relayed_copy or known_streams or control_cli_adds_camera or control_requires_confirmation or inline_control_process or api_v2_writes or shared_sensor or in_one_engine or assets_probe or shared_timeline or scene_replay or sync_transcode or encoder_auto or device_camera or picture_effects'
 
 step() {
     case "$1" in
@@ -73,7 +73,7 @@ step() {
                 return 1
             fi
             ports_free && run vcam install-server \
-                && VCAM_LIVE_TESTS=1 run pytest -q tests/test_live_integration.py tests/test_live_relay.py tests/test_live_streams.py tests/test_control_contract.py -k "$LIVE_TESTS"
+                && VCAM_LIVE_TESTS=1 run pytest -q tests/test_live_integration.py tests/test_live_relay.py tests/test_live_streams.py tests/test_live_picture.py tests/test_control_contract.py -k "$LIVE_TESTS"
             ;;
         docker)
             command -v docker >/dev/null || { echo "error: docker is not installed" >&2; return 1; }

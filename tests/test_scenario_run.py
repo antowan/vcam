@@ -23,17 +23,27 @@ from test_scenario import STACK, engine, running, scenario  # noqa: F401 - engin
 from vcam import control_cli_scenarios, control_scenarios, scenario_run
 from vcam.capture_host import LinkFault
 from vcam.cli import app
+from vcam.commands import (
+    LinkCommand,
+    PictureCommand,
+    ReadyCommand,
+    StepResult,
+    StreamsCommand,
+)
 from vcam.control import Controller
 from vcam.control_api import ControlServer, create_app
 from vcam.control_client import ControlClientError
 from vcam.control_client_v2 import ControlClientV2
-from vcam.control_scenarios import _publishers
+from vcam.control_scenarios import ScenarioRuns, _publishers
 from vcam.control_v2 import V2Views
 from vcam.model_v2 import StackV2, to_v1
 from vcam.netfaults import OutageMode
+from vcam.picture import PictureEffect
 from vcam.scenario import PlannedStep, Step, check
-from vcam.scenario_run import Begun, ScenarioRun
-from vcam.supervisor import LinkCommand, StepResult, StreamsCommand, Supervisor
+from vcam.scenario_run import Begun, ScenarioRun, Undone
+from vcam.supervisor import Supervisor
+
+Command = StreamsCommand | LinkCommand | ReadyCommand | PictureCommand
 
 # -- the run on its own ------------------------------------------------------------
 
@@ -44,16 +54,20 @@ class Fake:
     def __init__(self) -> None:
         self.done: list[str] = []
         self.serving = True
+        self.prepared = Begun()
         self.undo_errors: list[str | None] = []
         self.events: list[dict[str, Any]] = []
+
+    def prepare(self, stopped: Callable[[], bool]) -> Begun:
+        return self.prepared
 
     def begin(self, step: Step, planned: PlannedStep) -> Begun:
         name = f"{planned.action.value} {planned.target_names[0]}"
         self.done.append(name)
 
-        def undo() -> str | None:
+        def undo() -> Undone:
             self.done.append(f"end {name}")
-            return self.undo_errors.pop(0) if self.undo_errors else None
+            return Undone(self.undo_errors.pop(0) if self.undo_errors else None)
 
         return Begun(None if step.action == "restart" else undo, at=time.monotonic())
 
@@ -61,7 +75,9 @@ class Fake:
         found = scenario(*steps, duration=duration)
         checked = check(found, StackV2.model_validate(yaml.safe_load(STACK)), running)
         assert not checked.problems
-        run = ScenarioRun(found, checked, self.begin, lambda: self.serving, self.events.append)
+        run = ScenarioRun(
+            found, checked, self.prepare, self.begin, lambda: self.serving, self.events.append
+        )
         run.start()
         return run
 
@@ -122,6 +138,73 @@ def test_a_stopped_run_undoes_what_is_on_and_fires_nothing_more(fake: Fake) -> N
     assert run.status == "stopped"
     assert first["ended_at"] < 5
     assert second["started_at"] is second["ended_at"] is None
+
+
+def test_the_time_of_a_run_starts_once_the_streams_are_ready(fake: Fake) -> None:
+    ready = threading.Event()
+
+    def give_back() -> Undone:
+        fake.done.append("given back")
+        return Undone(fake.undo_errors.pop(0) if fake.undo_errors else None)
+
+    def prepare(stopped: Callable[[], bool]) -> Begun:
+        assert ready.wait(5)
+        return Begun(give_back)
+
+    fake.prepare = prepare  # type: ignore[method-assign]
+    run = fake.run(off("gate", 0, **{"for": 1}), duration=1)
+    time.sleep(0.3)
+    said = run.to_dict()
+    assert (said["status"], said["elapsed"], said["finished_at"]) == ("preparing", 0, None)
+    asked = said["started_at"]
+    ready.set()
+    assert run.wait(5)
+    said = run.to_dict()
+    assert (said["status"], said["error"]) == ("completed", None)
+    assert said["started_at"] >= asked + 0.3
+    assert said["firings"][0]["started_at"] < 0.3
+    assert fake.done == ["disconnect gate/main", "end disconnect gate/main", "given back"]
+
+    fake.undo_errors = [None, "busy", "busy", "gone"]
+    run = fake.run(off("gate", 0, **{"for": 1}), duration=1)
+    assert run.wait(5)
+    assert (run.status, run.error) == ("completed", "gone")
+
+
+def test_a_run_whose_streams_are_not_ready_fires_nothing(fake: Fake) -> None:
+    given_back: list[bool] = []
+
+    def give_back() -> Undone:
+        given_back.append(True)
+        return Undone()
+
+    fake.prepared = Begun(give_back, "gate/main does not publish")
+    run = fake.run(off("gate", 0), duration=1)
+    assert run.wait(5)
+    said = run.to_dict()
+    assert (said["status"], said["error"]) == ("failed", "gate/main does not publish")
+    assert said["firings"][0]["started_at"] is None and said["elapsed"] == 0
+    assert (fake.done, given_back) == ([], [True])
+
+    # Unless that is because it was stopped, or the engine was.
+    fake.serving = False
+    run = fake.run(off("gate", 0), duration=1)
+    assert run.wait(5)
+    assert (run.status, run.error, fake.done) == ("interrupted", None, [])
+
+
+def test_an_effect_says_when_it_really_ended(fake: Fake) -> None:
+    begin = fake.begin
+
+    def ahead(step: Step, planned: PlannedStep) -> Begun:
+        begun = begin(step, planned)
+        begun.undo = lambda: Undone(at=time.monotonic() + 0.9)
+        return begun
+
+    fake.begin = ahead  # type: ignore[method-assign]
+    run = fake.run(off("gate", 0, **{"for": 1}), duration=1)
+    assert run.wait(5)
+    assert 1.9 <= run.to_dict()["firings"][0]["ended_at"] < 2.5
 
 
 def test_a_run_ends_when_the_engine_stops(fake: Fake) -> None:
@@ -192,11 +275,11 @@ class Commands:
     """What the engine is asked, answered at once; ``fail`` says which it refuses."""
 
     def __init__(self) -> None:
-        self.asked: list[StreamsCommand | LinkCommand] = []
+        self.asked: list[Command] = []
         self.fail: Callable[[Any], Exception | None] = lambda command: None
         self.errors: list[str] = []
 
-    def submit(self, command: StreamsCommand | LinkCommand) -> Future:
+    def submit(self, command: Command) -> Future:
         self.asked.append(command)
         error = self.fail(command)
         if error is None:
@@ -297,6 +380,91 @@ def test_a_network_step_faults_the_copy_and_gives_its_own_faults_back(
     assert faulted is not None and faulted.faults is not None
     assert (faulted.faults.loss, faulted.down) == (5, None)
     assert links[1] == links[3] == links[5] == {copy: None}
+
+
+FX = {"at": 0, "targets": ["lobby/sub", "gate"], "action": "black", "for": 1}
+SUB, GATE = (8554, "lobby/sub"), (8554, "gate/main")
+
+
+def test_a_run_makes_its_streams_ready_for_the_picture_effects(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    late = ["gate/main"] * 3
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: [late.pop()] if late else [])
+    freeze = {"at": 1, "targets": ["gate"], "action": "freeze", "for": 1}
+    body = {"text": text(FX, freeze, duration=2)}
+    run = finished(client, client.post("/api/v2/runs", json=body).json()["id"])
+    assert (run["status"], run["error"], late) == ("completed", None, [])
+    assert [firing["error"] for firing in run["firings"]] == [None, None]
+    first, *switched, last = commands.asked
+    black, frozen = PictureEffect.BLACK, PictureEffect.FREEZE
+    assert isinstance(first, ReadyCommand) and isinstance(last, ReadyCommand)
+    assert first.effects == {SUB: frozenset({black}), GATE: frozenset({black, frozen})}
+    assert last.effects == {}
+    assert [(c.streams, c.effect, c.on) for c in switched if isinstance(c, PictureCommand)] == [
+        ((SUB, GATE), black, True),
+        ((SUB, GATE), black, False),
+        ((GATE,), frozen, True),
+        ((GATE,), frozen, False),
+    ]
+
+
+def test_a_run_whose_streams_do_not_come_back_fails(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(control_scenarios, "READY_SECONDS", 0.2)
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: ["gate/main"])
+    run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
+    run = finished(client, run_id)
+    assert (run["status"], run["error"]) == ("failed", "not publishing after 0.2 s: gate/main")
+    assert [type(command) for command in commands.asked] == [ReadyCommand, ReadyCommand]
+
+    # A stop does not wait for them.
+    monkeypatch.setattr(control_scenarios, "READY_SECONDS", 60)
+    run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
+    until(lambda: len(commands.asked) == 3)
+    assert client.post(f"/api/v2/runs/{run_id}/stop").json()["status"] == "stopped"
+
+    commands.fail = lambda command: concurrent.futures.CancelledError()
+    run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
+    run = finished(client, run_id)
+    assert (run["status"], run["error"]) == ("failed", "the engine is shutting down")
+
+
+def test_an_effect_waits_for_a_stream_that_is_coming_back(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    back = [0.0]
+
+    def not_ready() -> list[str]:
+        started = any(isinstance(c, StreamsCommand) and c.action == "start" for c in commands.asked)
+        if started and not back[0]:
+            back[0] = time.monotonic() + 0.5
+        return ["gate/main"] if started and time.monotonic() < back[0] else []
+
+    monkeypatch.setattr(engine.supervisor, "not_ready", not_ready)
+    steps = [off("gate", 0, **{"for": 1}), {**FX, "at": 1, "targets": ["gate"]}]
+    run_id = client.post("/api/v2/runs", json={"text": text(*steps, duration=3)}).json()["id"]
+    [_, black] = finished(client, run_id)["firings"]
+    assert black["error"] is None
+    assert 1.5 <= black["started_at"] < 2.5
+
+
+def test_a_picture_step_whose_camera_is_gone_fails(
+    engine: Controller, commands: Commands, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(engine.supervisor, "not_ready", lambda: [])
+    known = ScenarioRuns._streams
+    calls = iter([known, known])
+
+    def streams(self: ScenarioRuns, targets: Any) -> Any:
+        found = next(calls, None)
+        return found(self, targets) if found else ((), (), ["gate/main is gone"])
+
+    monkeypatch.setattr(ScenarioRuns, "_streams", streams)
+    run_id = client.post("/api/v2/runs", json={"text": text(FX, duration=1)}).json()["id"]
+    [firing] = finished(client, run_id)["firings"]
+    assert (firing["error"], firing["started_at"]) == ("gate/main is gone", None)
 
 
 def finished(client: TestClient, run_id: str) -> dict[str, Any]:
@@ -421,19 +589,19 @@ def test_a_step_names_streams_as_the_engine_does_now() -> None:
     before = StackV2.model_validate(yaml.safe_load(STACK.replace("scenes:", CAPTURE + "scenes:")))
     planned = check(scenario(off("dome", 0), off("gate", 0)), before, running).steps
     served = to_v1(before)
-    streams, captures, gone = _publishers(before, planned[0], served.server.rtsp_port)
+    streams, captures, gone = _publishers(before, planned[0].targets, served.server.rtsp_port)
     assert streams == ((8554, "dome/small"),)
     assert captures == tuple((r.port, r.name) for r in served.replays) != ()
     assert gone == []
 
     # The port of the command line, then a path and a port changed during the run.
-    assert _publishers(before, planned[1], 9554)[0] == ((9554, "gate/main"),)
+    assert _publishers(before, planned[1].targets, 9554)[0] == ((9554, "gate/main"),)
     after = yaml.safe_load(STACK)
     after["cameras"][0]["port"] = 8700
     after["cameras"][0]["streams"][0]["path"] = "gate/renamed"
     changed = StackV2.model_validate(after)
-    assert _publishers(changed, planned[1], 9554)[0] == ((8700, "gate/renamed"),)
-    assert _publishers(changed, planned[0], 9554) == (
+    assert _publishers(changed, planned[1].targets, 9554)[0] == ((8700, "gate/renamed"),)
+    assert _publishers(changed, planned[0].targets, 9554) == (
         (),
         (),
         [f"dome/{name} is not in the configuration any more" for name in ("exact", "small")],
@@ -489,6 +657,16 @@ def test_the_commands_run_follow_and_stop(
         assert failed.exit_code == 1
         assert "failed: gone" in failed.output
         commands.errors = []
+
+        with monkeypatch.context() as patch:
+            patch.setattr(control_scenarios, "READY_SECONDS", 0)
+            patch.setattr(engine.supervisor, "not_ready", lambda: ["gate/main"])
+            file.write_text(text(FX, duration=1), encoding="utf-8")
+            unready = run("run", str(file))
+            assert unready.exit_code == 1
+            assert "nightly failed after" in unready.output
+            assert "not publishing after 0 s: gate/main" in unready.output
+        file.write_text(text(off("gate", 0, **{"for": 1}), duration=1), encoding="utf-8")
 
         # An engine that does not answer for a moment does not end the command.
         look, refused_once = ControlClientV2.run, iter([True])

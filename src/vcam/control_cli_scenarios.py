@@ -243,7 +243,9 @@ def _failed(firing: dict[str, Any]) -> bool:
 
 
 def _went_well(run: dict[str, Any]) -> bool:
-    return run["status"] == "completed" and not any(map(_failed, run["firings"]))
+    return (
+        run["status"] == "completed" and not run["error"] and not any(map(_failed, run["firings"]))
+    )
 
 
 def print_run(run: dict[str, Any]) -> None:
@@ -254,6 +256,7 @@ def print_run(run: dict[str, Any]) -> None:
         f"{escape(str(run['scenario']))} {run['status']} after {show_time(run['elapsed'])} of "
         f"{show_time(run['duration'])}: {fired} of {len(firings)} steps fired"
         + (f", {failed} failed" if failed else "")
+        + (f"; [red]{escape(run['error'])}[/]" if run["error"] else "")
     )
 
 
@@ -276,6 +279,11 @@ def print_check(found: dict[str, Any]) -> None:
     problems = _rows(found.get("problems"))
     if not problems:
         console.print(f"{name} ({duration}) can run on this engine")
+        if restarts := found.get("restarts"):
+            console.print(
+                "To get ready for the picture effects, these streams start again as the run "
+                "starts, and once more as it ends: " + escape(", ".join(map(str, restarts)))
+            )
         return
     console.print(f"{name} ({duration}) cannot run on this engine:")
     for problem in problems:
