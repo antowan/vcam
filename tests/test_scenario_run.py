@@ -30,7 +30,6 @@ from vcam.control_client_v2 import ControlClientV2
 from vcam.control_scenarios import _publishers
 from vcam.control_v2 import V2Views
 from vcam.model_v2 import StackV2, to_v1
-from vcam.models import CameraStack
 from vcam.netfaults import OutageMode
 from vcam.scenario import PlannedStep, Step, check
 from vcam.scenario_run import Begun, ScenarioRun
@@ -443,7 +442,9 @@ def test_a_step_names_streams_as_the_engine_does_now() -> None:
 
 def test_an_engine_that_stopped_forgets_what_a_step_held(tmp_path: Path) -> None:
     """Or the next start would leave the stream stopped, or its copy stalled."""
-    runtime = Supervisor(CameraStack(), None, work_dir=tmp_path, allow_empty=True)
+    stack = to_v1(StackV2.model_validate(yaml.safe_load(STACK)))
+    runtime = Supervisor(stack, None, work_dir=tmp_path)
+    assert [copy.name for copy in stack.enabled_copies] == ["gate/main@network"]
     stream, capture, copy = (8554, "gate/main"), (8600, "dome/cam"), "gate/main@network"
     runtime.held_keys = {stream, capture}
     runtime.link_faults = {copy: LinkFault(down=OutageMode.STALL)}
