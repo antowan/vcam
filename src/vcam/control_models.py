@@ -91,6 +91,14 @@ class ScenarioRequest(RequestBody):
     text: str
 
 
+class NoteRequest(RequestBody):
+    """What a tester saw during a run."""
+
+    text: str = Field(min_length=1, max_length=2000)
+    at: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    """Seconds from the start of the run; now if left out."""
+
+
 class ApplyRequest(Confirmation):
     plan_id: str = Field(min_length=1, max_length=64)
 

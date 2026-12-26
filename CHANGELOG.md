@@ -63,6 +63,11 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   change the picture of a stream while it plays. Its readers stay connected and
   lose no frame. The streams concerned are encoded for the time of the run: they
   start again as it starts, and once more as it ends.
+- **The record of a run**: its steps as they happened, the measures of every
+  stream and reader once a second, what was changed by hand, your notes, the
+  configuration and the version of vcam, on disk until you delete it.
+  `vcam scenario list`, `note`, `record` and `delete`; `/runs/{id}/record`,
+  `/samples` and `/notes` in the v2 API. Capability `run-records`.
 
 ### Changed
 

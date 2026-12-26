@@ -145,6 +145,16 @@ def state_dir() -> Path:
     return base.absolute() / "control"
 
 
+def runs_dir(controller: Controller) -> Path:
+    """Where the runs of a configuration are kept, whatever engine played them."""
+    if controller.config_path is not None:
+        key = config_key(controller.config_path)
+    else:
+        # An inline stack has no file to go by: the stack itself names it.
+        key = f"inline-{controller.expected_revision}"
+    return state_dir().parent / "runs" / key
+
+
 def config_key(config_path: Path) -> str:
     return hashlib.sha256(str(config_path.expanduser().resolve()).encode()).hexdigest()
 
@@ -335,13 +345,14 @@ class Operation:
     future: Future | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
+        future = self.future  # once: it goes as the operation ends
         return {
             "id": self.id,
             "kind": self.kind,
             "instance_id": self.instance_id,
             "status": (
                 "running"
-                if self.status == "queued" and self.future and self.future.running()
+                if self.status == "queued" and future and future.running()
                 else self.status
             ),
             "created_at": self.created_at,
@@ -695,6 +706,10 @@ class Controller:
         self._session_readers = SessionPoll()
         self._streams = StreamMonitor() if spec.stream_metrics else None
         self.samples = SampleHistory()
+        self.on_operation: Callable[[Operation, Any], None] | None = None
+        """Told of every change a client asks for, with what it asked."""
+        self.on_samples: Callable[[list[dict[str, Any]]], None] | None = None
+        """Given each new sample of every stream, on the monitor thread."""
         self._feeds: dict[str, dict[str, Any]] = {}
         self._states: dict[str, str] = {}
         self._engine_state = supervisor.engine_state
@@ -947,7 +962,11 @@ class Controller:
             views = V2Views(self._declared_v2(), self.target_stack, snapshot)
             if self._streams is not None:
                 self._streams.follow(views.stream_targets())
+            known = self.samples.latest()[0]
             self.samples.take(views.stream_states(), snapshot["updated_at"], time.monotonic())
+            number, rows = self.samples.latest()
+            if number != known and self.on_samples is not None:
+                self.on_samples(rows)
         except Exception:
             logger.debug("could not measure the streams", exc_info=True)
 
@@ -1323,6 +1342,8 @@ class Controller:
                 self._finish(operation, error=exc)
 
         future.add_done_callback(done)
+        if self.on_operation is not None:
+            self.on_operation(operation, payload)
         return operation.to_dict()
 
     def _finish(

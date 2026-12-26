@@ -256,6 +256,18 @@ class ControlClient:
             raise ControlClientError("oversized control response", code="invalid_response")
         return bytes(body)
 
+    def read_lines(self, path: str) -> Iterator[Any]:
+        """``GET`` a response that has a JSON value on each line, however long it is."""
+        request = Request(self._url(path), None, {"Accept": "application/x-ndjson"}, method="GET")
+        try:
+            with self._open(request, self.timeout) as response:
+                for line in response:
+                    yield json.loads(line)
+        except (HTTPException, OSError) as exc:
+            raise ControlClientError("interrupted control response", code="unavailable") from exc
+        except ValueError as exc:
+            raise ControlClientError("invalid control response", code="invalid_response") from exc
+
     def wait(self, operation_id: str, *, timeout: float = 60) -> dict[str, Any]:
         """Wait for a definitive result; expiry does not cancel the operation."""
         deadline = time.monotonic() + timeout
