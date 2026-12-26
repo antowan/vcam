@@ -164,7 +164,12 @@ class V2Views:
     # -- helpers ------------------------------------------------------------------
 
     def port(self, camera: CameraV2) -> int:
+        """Where ``camera`` is served; the server's port may come from the command line."""
         return camera.port or self.target.server.rtsp_port
+
+    def stream_port(self, camera: CameraV2, stream: StreamSpec) -> int:
+        """Where ``stream`` is served: exact streams on the capture port."""
+        return self.stack.captures.port if camera.is_exact(stream) else self.port(camera)
 
     def url(self, port: int, path: str, *, exact: bool = False) -> str:
         return f"rtsp://{self.capture_host if exact else self.host}:{port}/{path}"
@@ -186,7 +191,7 @@ class V2Views:
         Loopback when it listens on every interface, never the caller's host, on
         the camera port or, for an exact stream, the capture port.
         """
-        port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
+        port, path = self.stream_port(camera, stream), camera.stream_path(stream)
         # The capture server always listens on loopback as well.
         host = "127.0.0.1" if camera.is_exact(stream) else self.target.display_host()
         if ":" in host:
@@ -205,7 +210,7 @@ class V2Views:
             auth = self._reader_auth(camera)
             for stream in camera.streams:
                 state = self._stream_state(camera, stream)
-                key = (self.stack.stream_port(camera, stream), camera.stream_path(stream))
+                key = (self.stream_port(camera, stream), camera.stream_path(stream))
                 targets[key] = Target(
                     self._local_url(camera, stream, None),
                     auth.username if auth is not None else None,
@@ -260,13 +265,13 @@ class V2Views:
     def stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
         state = self._stream_state(camera, stream)
         state["metrics"] = self.metrics.get(
-            (self.stack.stream_port(camera, stream), camera.stream_path(stream))
+            (self.stream_port(camera, stream), camera.stream_path(stream))
         )
         state["network"] = self.network_state(camera, stream)
         return state
 
     def _stream_state(self, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
-        port, path = self.stack.stream_port(camera, stream), camera.stream_path(stream)
+        port, path = self.stream_port(camera, stream), camera.stream_path(stream)
         if camera.is_exact(stream):
             return self._exact_state(camera, stream, port, path)
         live = self.live.get((port, path))
@@ -339,7 +344,7 @@ class V2Views:
             "scene": scene.id if scene is not None else None,
             "clock": self.stack.clock_of(camera),
             "sensors": [_sensor(self.stack, s) for s in camera.sensors],
-            "streams": [_stream(self.stack, camera, s) for s in camera.streams],
+            "streams": [_stream(camera, s, self.stream_port(camera, s)) for s in camera.streams],
             "state": {
                 "status": camera_status(camera.enabled, [s["status"] for s in streams]),
                 "streams": streams,
@@ -480,7 +485,7 @@ class V2Views:
                         "stream": stream.name,
                         "kind": "camera",
                         "url": self.url(
-                            self.stack.stream_port(camera, stream),
+                            self.stream_port(camera, stream),
                             camera.stream_path(stream),
                             exact=camera.is_exact(stream),
                         ),
@@ -659,12 +664,12 @@ def device_warnings(stack: StackV2) -> list[dict[str, Any]]:
     return warnings
 
 
-def _stream(stack: StackV2, camera: CameraV2, stream: StreamSpec) -> dict[str, Any]:
+def _stream(camera: CameraV2, stream: StreamSpec, port: int) -> dict[str, Any]:
     return {
         "name": stream.name,
         "sensor": stream.sensor,
         "path": camera.stream_path(stream),
-        "port": stack.stream_port(camera, stream),
+        "port": port,
         "exact": camera.is_exact(stream),
         "source": display_source(stream.source) if stream.source is not None else None,
         "mode": stream.mode.value,
@@ -1124,7 +1129,11 @@ def network_effects(before: StackV2, after: StackV2) -> list[dict[str, Any]]:
 
     def copies(stack: StackV2) -> dict[tuple[str, str], Any]:
         return {
-            (camera.id, stream.name): copy.model_dump(mode="json")
+            (camera.id, stream.name): (
+                copy.model_dump(mode="json"),
+                # Of a relay, which reads its stream there.
+                (stack.server.host, stack.effective_port(camera)) if copy.upstream else None,
+            )
             for camera in stack.cameras
             if camera.enabled
             for stream, copy in _copies_by_stream(stack, camera)

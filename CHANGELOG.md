@@ -71,6 +71,11 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **`vcam run --port` and `--host` with a version 2 file.** The v2 API showed
+  the port of the file, with streams that stayed `starting` although they
+  played; thumbnails, measures and scenarios of these streams failed. A
+  faulted copy read its stream at the address of the file, and never played. A
+  camera sent back as it was read got the command line's port in the file.
 - **MediaMTX killed in the middle of an answer to the engine no longer stops
   the engine**: the engine restarts it, as after any other crash.
 - **A reader that vanishes leaves the engine's own RTSP port.** One over UDP

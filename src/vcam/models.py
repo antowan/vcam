@@ -503,8 +503,8 @@ class NetworkCopySpec(BaseModel):
 
     A copy of a capture camera's exact stream is one more route of the
     capture program that plays it (``program``); a copy of any other stream
-    is a relay program that reads the stream from MediaMTX on loopback
-    (``upstream``). Either way its readers get their packets through their
+    is a relay program that reads the stream (``upstream``) from MediaMTX, at
+    :meth:`CameraStack.copy_upstream`. Either way its readers get their packets through their
     own fault stage (``faults``), and the stream itself is left untouched.
     """
 
@@ -524,7 +524,10 @@ class NetworkCopySpec(BaseModel):
         default=None, description="The capture program that serves the copy in-process"
     )
     upstream: str | None = Field(
-        default=None, description="The stream's loopback URL, which a relay program reads"
+        default=None, description="The path of the stream, which a relay program reads"
+    )
+    upstream_port: int | None = Field(
+        default=None, gt=0, le=65535, description="Its camera's port, when not the server's"
     )
 
     @model_validator(mode="after")
@@ -846,6 +849,17 @@ class CameraStack(BaseModel):
         if with_credentials and auth is not None:
             credentials = f"{quote(auth.username, safe='')}:{quote(auth.password, safe='')}@"
         return f"rtsp://{credentials}{display_host}:{copy.port}/{copy.path}"
+
+    def copy_upstream(self, copy: NetworkCopySpec) -> str:
+        """Where a relayed ``copy`` reads its stream: on the address its server listens on.
+
+        Worked out from the stack served, whose host and port may come from the
+        command line. Loopback when the server listens on every interface.
+        """
+        host = self.display_host()
+        if ":" in host:
+            host = f"[{host}]"
+        return f"rtsp://{host}:{copy.upstream_port or self.server.rtsp_port}/{copy.upstream}"
 
     def effective_port(self, camera: CameraSpec) -> int:
         """RTSP port actually used by a camera (its override or the server's default)."""
