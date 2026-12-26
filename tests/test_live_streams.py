@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import random
@@ -73,14 +74,17 @@ def test_the_measures_of_known_streams(tmp_path: Path) -> None:
             stdout=log, stderr=subprocess.STDOUT, cwd=tmp_path,
         )  # fmt: skip
 
-    def stream(camera: str) -> dict[str, Any]:
+    def get(path: str) -> dict[str, Any]:
         token = next((state / "control").glob("*.token")).read_text().strip()
         request = urllib.request.Request(
-            f"http://127.0.0.1:{control}/api/v2/cameras/{camera}",
+            f"http://127.0.0.1:{control}/api/v2/cameras/{path}",
             headers={"Authorization": f"Bearer {token}"},
         )
         with urllib.request.urlopen(request, timeout=10) as reply:
-            return json.load(reply)["camera"]["state"]["streams"][0]
+            return json.load(reply)
+
+    def stream(camera: str) -> dict[str, Any]:
+        return get(camera)["camera"]["state"]["streams"][0]
 
     def measured(camera: str) -> bool:
         try:
@@ -108,6 +112,14 @@ def test_the_measures_of_known_streams(tmp_path: Path) -> None:
         assert found["fps"] == pytest.approx(10, abs=0.6)
         assert found["keyframe_interval"] == pytest.approx(2, abs=0.01)
 
+        # A reader comes for a few seconds, and leaves.
+        subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-rtsp_transport", "tcp", "-i", copy["url"],
+             "-t", "5", "-c", "copy", "-f", "null", "-"],
+            check=True, timeout=60,
+        )  # fmt: skip
+        wait_until(lambda: stream("copy")["readers"] == 0, timeout=15)
+
         # Its publisher dies: unknown, then measured again, the counts going on.
         before = copy["metrics"]
         publishers = subprocess.check_output(
@@ -120,6 +132,24 @@ def test_the_measures_of_known_streams(tmp_path: Path) -> None:
         assert after["frames"] > before["frames"]
         assert after["since"] == before["since"]
         assert after["timestamp_jumps"] == {"back": 0, "ahead": 0}
+
+        # The samples kept all of it, second after second.
+        history = get("copy/streams/main/samples")
+        samples = history["samples"]
+        times = samples["time"]
+        steps = [later - sooner for sooner, later in itertools.pairwise(times)]
+        assert sum(steps) / len(steps) == pytest.approx(1, abs=0.15)
+        assert "running" in samples["status"] and len(set(samples["status"])) > 1
+        assert samples["fps"][-1] is not None and None in samples["fps"]
+        frames = [count for count in samples["frames"] if count is not None]
+        assert frames == sorted(frames)
+        assert max(samples["restarts"]) >= 1
+        (reader,) = history["connections"]
+        assert reader["transport"] == "tcp" and not reader["network"]
+        sent = reader["samples"]["packets"]
+        assert len(sent) >= 3 and sent == sorted(sent) and sent[-1] > sent[0]
+        assert times[-1] > reader["samples"]["time"][-1]
+        assert get(f"copy/streams/main/samples?since={times[-1]}")["connections"] == []
     finally:
         engine.send_signal(signal.SIGINT)
         engine.wait(timeout=30)

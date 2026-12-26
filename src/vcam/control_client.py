@@ -23,7 +23,8 @@ from urllib.request import (
 from .errors import VcamError
 
 MAX_RESPONSE = 16 * 1024 * 1024
-MAX_EVENT = 64 * 1024
+# A stream's sample holds every one of its readers.
+MAX_EVENT = 1024 * 1024
 # A change can probe media before the engine answers (ffprobe allows 20 s per
 # file), so a write gets longer than a read before the client gives up on it.
 WRITE_TIMEOUT = 60.0
@@ -287,12 +288,14 @@ class ControlClient:
             details={"operation_id": operation_id},
         )
 
-    def events(self, last_event_id: str | None = None) -> Iterator[ControlEvent]:
+    def events(
+        self, last_event_id: str | None = None, path: str = "events"
+    ) -> Iterator[ControlEvent]:
         """Read one subscription. Reconnect explicitly using the last dispatched ID."""
         headers = {"Accept": "text/event-stream"}
         if last_event_id is not None:
             headers["Last-Event-ID"] = _header_value(last_event_id)
-        request = Request(self._url("events"), headers=headers)
+        request = Request(self._url(path), headers=headers)
         try:
             with self._open(request, max(45, self.timeout)) as response:
                 if response.headers.get_content_type() != "text/event-stream":

@@ -44,6 +44,11 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   timestamp jumps, in the stream's `metrics`. The engine reads every stream
   back on its own machine; `control.stream_metrics: false` turns it off.
   Capability `stream-metrics`; see "Stream measures" in `docs/camera-model.md`.
+- **The last hour of these measures**, one sample a second for each stream and
+  each reader, in memory: `GET /cameras/{id}/streams/{stream}/samples`, with
+  `since` to get only what is new, and `sample` events with
+  `GET /events?samples=true`. Capability `metric-samples`; see "Samples over
+  time" in `docs/camera-model.md`.
 
 ### Changed
 

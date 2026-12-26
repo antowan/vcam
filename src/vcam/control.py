@@ -75,6 +75,7 @@ from .model_v2 import (
     NotServableError,
     SceneSpec,
     StackV2,
+    StreamSpec,
     migrate_v1,
     to_v1,
 )
@@ -91,6 +92,7 @@ from .reconcile import (
     plan_changes,
     preflight,
 )
+from .samples import SampleHistory
 from .session_readers import SessionPoll
 from .sources import display_source, is_input_ref, redact_text, resolved_path
 from .stream_monitor import StreamMonitor
@@ -687,6 +689,7 @@ class Controller:
         self._ingest_paths = _IngestPaths()
         self._session_readers = SessionPoll()
         self._streams = StreamMonitor() if spec.stream_metrics else None
+        self.samples = SampleHistory()
         self._feeds: dict[str, dict[str, Any]] = {}
         self._states: dict[str, str] = {}
         self._engine_state = supervisor.engine_state
@@ -931,15 +934,17 @@ class Controller:
             previous, self._feeds = self._feeds, feeds
         self._emit_changes(snapshot)
         self._emit_feed_changes(previous, feeds)
-        if self._streams is not None:
-            self._follow_streams(self._streams, snapshot)
+        self._measure(snapshot)
 
-    def _follow_streams(self, monitor: StreamMonitor, snapshot: dict[str, Any]) -> None:
+    def _measure(self, snapshot: dict[str, Any]) -> None:
+        """Tell which streams to measure next, and keep what was measured."""
         try:
             views = V2Views(self._declared_v2(), self.target_stack, snapshot)
-            monitor.follow(views.stream_targets())
+            if self._streams is not None:
+                self._streams.follow(views.stream_targets())
+            self.samples.take(views.stream_states(), snapshot["updated_at"], time.monotonic())
         except Exception:
-            logger.debug("could not tell which streams to measure", exc_info=True)
+            logger.debug("could not measure the streams", exc_info=True)
 
     def _emit_feed_changes(
         self, previous: dict[str, dict[str, Any]], feeds: dict[str, dict[str, Any]]
@@ -2334,14 +2339,7 @@ class Controller:
         can be read; the error says what the camera and the stream are doing.
         """
         views, _ = self.v2_views()
-        camera = next((c for c in views.stack.cameras if c.id == camera_id), None)
-        if camera is None:
-            raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
-        stream = next((s for s in camera.streams if s.name == stream_name), None)
-        if stream is None:
-            raise ControlError(
-                404, "stream_not_found", f"camera {camera_id!r} has no stream {stream_name!r}"
-            )
+        camera, stream = _find_stream(views.stack, camera_id, stream_name)
         state = views.camera(camera)["state"]
         status = next(s["status"] for s in state["streams"] if s["name"] == stream_name)
         if status != "running":
@@ -2357,6 +2355,15 @@ class Controller:
                 },
             )
         return Subject("live", views.local_url(camera, stream), own=True)
+
+    def stream_samples_v2(self, camera_id: str, stream_name: str, since: float) -> dict[str, Any]:
+        """The last hour of a stream's measures, or what came after ``since``."""
+        _find_stream(self.v2_views()[0].stack, camera_id, stream_name)
+        return {
+            "camera": camera_id,
+            "stream": stream_name,
+            **self.samples.since(camera_id, stream_name, since),
+        }
 
     def _check_input(self, values: dict[str, Any], current: StackV2 | None = None) -> None:
         """Validate an input; with ``current``, refuse a file another input already names."""
@@ -2703,6 +2710,16 @@ def _differences(a: Any, b: Any, prefix: str = "") -> list[str]:
             out += _differences(x, y, f"{prefix}[{index}]")
         return out
     return [] if a == b else [prefix]
+
+
+def _find_stream(stack: StackV2, camera_id: str, name: str) -> tuple[CameraV2, StreamSpec]:
+    camera = next((c for c in stack.cameras if c.id == camera_id), None)
+    if camera is None:
+        raise ControlError(404, "camera_not_found", f"no camera {camera_id!r}")
+    stream = next((s for s in camera.streams if s.name == name), None)
+    if stream is None:
+        raise ControlError(404, "stream_not_found", f"camera {camera_id!r} has no stream {name!r}")
+    return camera, stream
 
 
 def _camera_state(runtime: CameraRuntime, ready: set[str] | None) -> str:

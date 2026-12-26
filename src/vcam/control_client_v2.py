@@ -753,6 +753,15 @@ class ControlClientV2:
             f"cameras/{_id(camera_id)}/streams/{_id(stream)}/preview", refresh, timeout
         )
 
+    def stream_samples(self, camera_id: str, stream: str, *, since: float = 0) -> dict[str, Any]:
+        """The last hour of a stream's measures and of its readers' (``metric-samples``).
+
+        One list per measure. Pass the last ``time`` you have as ``since`` for the
+        rest: what came later, or what did not fit when ``more`` is true.
+        """
+        path = _path(f"cameras/{_id(camera_id)}/streams/{_id(stream)}/samples", since=since or None)
+        return _object(self.http.request("GET", path), "samples")
+
     def engine_action(
         self,
         action: Action,
@@ -831,9 +840,15 @@ class ControlClientV2:
         path = _path("logs", limit=limit, since=since or None, level=level, resource=resource)
         return _object(self.http.request("GET", path), "logs")
 
-    def events(self, last_event_id: str | None = None) -> Iterator[ControlEvent]:
-        """v2 events: engine, config, camera, stream, scene, ingest, input and resync."""
-        return self.http.events(last_event_id)
+    def events(
+        self, last_event_id: str | None = None, *, samples: bool = False
+    ) -> Iterator[ControlEvent]:
+        """v2 events: engine, config, camera, stream, scene, ingest, input and resync.
+
+        ``samples`` adds a ``sample`` event a second for each stream (``metric-samples``).
+        They carry the ID to resume the other events from.
+        """
+        return self.http.events(last_event_id, _path("events", samples=samples or None))
 
     def doctor(self) -> dict[str, Any]:
         """The engine's tools, and its encoders tested again (``encoders`` when listed)."""

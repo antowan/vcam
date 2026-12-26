@@ -311,6 +311,7 @@ What each path supports:
 | Network faults (`network`) | Yes: a relay on the capture port reads the stream from MediaMTX and faults each reader's copy | Yes, as `ffmpeg` | Yes, in-process: the capture program serves the copy at `<path>-net` |
 | Stream measures (`stream-metrics`) | Yes | Yes | Yes, for the exact stream |
 | Reader measures (`reader-metrics`) | Yes; without jitter and loss in %, except on its faulted copy | Yes; without jitter and loss in %, except on its faulted copy | Yes, for the exact stream and its copy |
+| Samples over time (`metric-samples`) | Yes | Yes | Yes, for the exact stream |
 
 A setting the stream's path cannot use is refused when the configuration is
 validated, with `422 validation_failed` on `/api/v2` and the same message from
@@ -682,7 +683,10 @@ is its stream with the faults that each reader's `connections` entry counts.
 - `fps` and `bitrate` (bits per second, the video's payload without RTP
   headers) are those of the last 5 seconds, so `fps` can be off by 0.2. With
   long keyframe intervals the bitrate moves with each keyframe. What was asked
-  for is in the stream's definition (`video.fps`, `video.bitrate`).
+  for is in the stream's definition (`video.fps`, `video.bitrate`). They show
+  what was sent, ffmpeg's habits included: FFmpeg 8.0 sends a file 5 % too fast
+  for its first ten seconds, and a transcode can send a few frames early where
+  its file loops.
 - `frames` and `keyframes` count since `since`, when the stream was first read.
   `keyframe_interval` is the time between the last two keyframes, in seconds.
 - `missing_packets` counts the holes in the RTP sequence numbers, of up to 3000
@@ -714,6 +718,95 @@ limit; `metrics` is then always `null`. Like the other `control` settings, this 
 control:
   stream_metrics: false
 ```
+
+## Samples over time
+
+Capability `metric-samples`. Once a second, the engine keeps a sample of every
+stream and of each of its readers, for the last hour, in memory. They are lost
+when the engine stops.
+
+`GET /cameras/{id}/streams/{stream}/samples` returns them, one list per
+measure, all of the same length:
+
+```json
+{
+  "camera": "gate", "stream": "main", "more": false,
+  "samples": {
+    "time": [1782380471.5, 1782380472.5],
+    "status": ["running", "running"], "restarts": [0, 0], "readers": [1, 1],
+    "fps": [29.98, 30.01], "bitrate": [2753730, 2748112],
+    "counted_since": [1782379864.1, 1782379864.1],
+    "frames": [18210, 18240], "keyframes": [607, 608],
+    "keyframe_interval": [1.0, 1.0],
+    "missing_packets": [0, 0], "jumps_back": [0, 0], "jumps_ahead": [0, 0]
+  },
+  "connections": [
+    {"peer": "10.0.0.9:51234", "transport": "udp",
+     "connected_at": 1782380470.52, "network": false,
+     "samples": {
+       "time": [1782380471.5, 1782380472.5],
+       "packets": [230, 491], "bytes": [312400, 660120], "dropped": [0, 0],
+       "lost": [null, 0], "loss": [null, null], "jitter_ms": [null, null]
+     }}
+  ]
+}
+```
+
+- The values are those of the stream's state at that time: its `status`,
+  `restarts` and `readers`, its [stream measures](#stream-measures)
+  (`jumps_back` and `jumps_ahead` are the `timestamp_jumps`), and its [reader
+  measures](#reader-measures). `null` is unknown, as there. The counts are
+  totals: subtract two samples to know what happened in between, as long as
+  `counted_since` is the same. It changes when the counts of the stream start
+  again, as after it was disabled. `restarts` starts again on its own, when a
+  change of the configuration or a restart of the engine's streams replaces the
+  stream: a lower value than before says so.
+- `connections` has every connection of the hour, those that ended included:
+  its last sample is when it was last seen. One that came and left between two
+  samples is not there; `clients` in the stream's state counts it. `network` tells the readers of the
+  stream's [faulted copy](#network-faults) from its own.
+- `dropped` counts the packets the server did not send to that reader: on a
+  copy, those its faults took and those a slow reader missed; on the camera
+  port, the latter. It is `null` for a reader of an exact stream.
+- `lost`, `loss` and `jitter_ms` are those of the reader's last report, and
+  stay the same until the next one.
+- `since`, in seconds since the epoch, returns only what came after it. Pass
+  the last `time` you have to get the rest.
+- `more` is `true` when the answer stops before the last sample, because of its
+  many readers: it holds at most 50,000 of their samples, about 13 readers for
+  an hour. Ask again with `since` for what follows.
+
+To follow the samples as they are taken, ask for them on the event stream with
+`GET /events?samples=true`. Each second brings one [`sample`
+event](#events) per stream, with the same names and a single value for each:
+
+```json
+{"time": 1782380472.5, "camera": "gate", "stream": "main",
+ "status": "running", "restarts": 0, "readers": 1,
+ "fps": 30.01, "bitrate": 2748112, "counted_since": 1782379864.1,
+ "frames": 18240, "keyframes": 608, "keyframe_interval": 1.0,
+ "missing_packets": 0, "jumps_back": 0, "jumps_ahead": 0,
+ "connections": [
+   {"peer": "10.0.0.9:51234", "transport": "udp",
+    "connected_at": 1782380470.52, "network": false, "time": 1782380472.5,
+    "packets": 491, "bytes": 660120, "dropped": 0,
+    "lost": 0, "loss": null, "jitter_ms": null}
+ ]}
+```
+
+These events have no ID and are not kept with the
+others: after a reconnection, resume the events with `Last-Event-ID`, and the
+samples with `since`. The stream starts with the ID to resume from.
+
+The samples are taken about a second apart, on the clock of the engine's host:
+use `time` rather than a count. While the engine runs, `time` never goes back: when that clock is set
+back, the samples are stamped a millisecond apart until it caught up. A camera or a stream that is removed is
+forgotten with its samples; one that is stopped or disabled goes on, with its
+status. An hour takes 0.4 MB per stream and 0.2 MB per reader. Once a
+minute, the engine keeps the readers' samples to 56 MB, about 270 readers at
+once, and to 2000 connections: it forgets first the connections that ended
+first, then, for the size, keeps less than an hour of those that are left. A
+reader that is connected is never forgotten.
 
 ## Control API v2
 
@@ -1690,7 +1783,7 @@ status (see [Compatibility](#compatibility)).
 | 403 | `asset_access_denied` | A media folder or file the engine is not allowed to read: its permissions, or macOS privacy ([Media roots in protected folders on macOS](#media-roots-in-protected-folders-on-macos)) |
 | 404 | `input_not_found` | Unknown saved input, or a probe of an unknown input or rendition |
 | 404 | `feed_not_found` | A thumbnail or a preview of a feed that `GET /ingest` does not list |
-| 404 | `stream_not_found` | A thumbnail or a preview of a stream the camera does not have |
+| 404 | `stream_not_found` | A thumbnail, a preview or the samples of a stream the camera does not have |
 | 409 | `stream_not_publishing` | A thumbnail or a preview of a stream that is not publishing now (`details.camera_status`, `details.stream_status`) |
 | 409 | `input_in_use` | Removing a saved input that a camera reads, or a file input whose path a sensor plays (`details.cameras`, `details.in_use_by`) |
 | 422 | `input_is_file` | A probe of an `input://` source that names a file input; as a `validation_failed` code, a sensor or stream that does |
@@ -1742,6 +1835,7 @@ Messages never contain credentials.
 | `stream` | `{camera, stream, status}` |
 | `scene` | `{id, status, epoch_ns}` |
 | `ingest` | `{id, ready}`: a simulator feed started or stopped publishing (capability `ingest-feeds`) |
+| `sample` | `{time, camera, stream, status, …, connections}`: the [samples](#samples-over-time) of one stream, each second, only with `?samples=true` (capability `metric-samples`) |
 | `input` | `{id, change}`: a saved input was `added`, `changed` or `removed` (capabilities `network-inputs` and `file-inputs`) |
 | `resync` | Refetch snapshots, then resubscribe |
 
@@ -1780,6 +1874,7 @@ feature whose capability is missing; they do not probe for `404`.
 | `network-faults` | A faulted copy of a stream on the engine's own RTSP port (`network`), its `kind: network` URL and its observed state ([Network faults](#network-faults)) |
 | `reader-metrics` | What each reader of a stream was sent and reports, and who left and came back: `connections` and `clients` ([Reader measures](#reader-measures)) |
 | `stream-metrics` | What each stream really sends: frame rate, bitrate, keyframes, missing packets and timestamp jumps, in `metrics` ([Stream measures](#stream-measures)) |
+| `metric-samples` | The last hour of these measures, one sample a second: `GET /cameras/{id}/streams/{stream}/samples`, and `sample` events ([Samples over time](#samples-over-time)) |
 | `recordings`, `destinations`, `metrics` | Reserved for later phases |
 
 Capabilities are offered from 0.8.0, the first release with `/api/v2`, except
@@ -1788,7 +1883,7 @@ in 0.9.0, `asset-roots`, `ingest-feeds`, `network-inputs` and
 `onvif-discovery` in 0.10.0, `device-cameras`, `encoders`, `file-inputs`,
 `input-previews`, `camera-previews` and `media-paths` in 0.11.0, and
 `asset-depth` and `onvif-host-match` in 0.12.0, `network-faults` in 0.13.0,
-and `reader-metrics` and `stream-metrics` in 0.14.0.
+and `reader-metrics`, `stream-metrics` and `metric-samples` in 0.14.0.
 A feature
 added later comes with a new capability; a client hides it on engines that do
 not list it.

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -64,6 +65,7 @@ CAPABILITIES = [
     "ingest-feeds",
     "input-previews",
     "media-paths",
+    "metric-samples",
     "network-faults",
     "network-inputs",
     "onvif-discovery",
@@ -210,6 +212,12 @@ class V2Views:
                     published=state["status"] == "running",
                 )
         return targets
+
+    def stream_states(self) -> Iterator[tuple[str, str, dict[str, Any]]]:
+        """The camera, the name and the state of every stream."""
+        for camera in self.stack.cameras:
+            for stream in camera.streams:
+                yield camera.id, stream.name, self.stream_state(camera, stream)
 
     def capture_key(self, camera: CameraV2, sensor: str) -> CameraKey:
         """The capture-server program that plays ``camera``'s capture ``sensor``."""
