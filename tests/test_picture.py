@@ -27,7 +27,7 @@ from vcam.models import (
 )
 from vcam.picture import PictureEffect, PictureSwitch, StreamEffects, effect_filters
 from vcam.probe import MediaInfo
-from vcam.processes import DevicePublisher, LivePublisher, ManagedProcess
+from vcam.processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess
 from vcam.supervisor import Supervisor
 
 BLACK, NOISE, FREEZE, DEGRADE = (PictureEffect(n) for n in ("black", "noise", "freeze", "degrade"))
@@ -327,10 +327,9 @@ def test_only_the_publishers_that_change_start_again(
     assert restarted == ["lobby/main", "gate/main"], "a sensor starts again once"
     assert modes(supervisor) == {**before, "lobby/main": "transcode", "gate/main": "transcode"}
     gate = supervisor.runtimes[2]
-    assert isinstance(gate.process, ManagedProcess) and gate.process.before_start is not None
+    assert isinstance(gate.process, FilePublisher)
     switched = gate.process.picture
-    gate.process.before_start()
-    assert "lagfun@freeze0" in " ".join(gate.process.command)
+    assert "lagfun@freeze0" in " ".join(gate.process._command())
 
     restarted.clear()
     ready(supervisor, gate_main={FREEZE}, live_main={NOISE}, desk_main={NOISE})
@@ -344,8 +343,7 @@ def test_only_the_publishers_that_change_start_again(
     ready(supervisor)
     assert restarted == ["gate/main", "live/main", "desk/main"]
     assert modes(supervisor) == before
-    gate.process.before_start()
-    assert "-nostdin" in gate.process.command
+    assert "-nostdin" in gate.process._command()
     assert supervisor.not_ready() == []
 
 
@@ -418,6 +416,17 @@ def test_a_publisher_built_during_a_run_has_the_effects(
     ready(supervisor, gate_main={BLACK})
     gate = supervisor.runtimes[2]
     again = supervisor._build_runtime(gate.camera, gate.instance, {})
-    assert isinstance(again.process, ManagedProcess) and again.process.picture is not None
-    assert "drawbox@black0" in " ".join(again.process.command)
+    assert isinstance(again.process, FilePublisher) and again.process.picture is not None
+    assert "drawbox@black0" in " ".join(again.process._command())
     assert again.mode is StreamMode.TRANSCODE
+
+
+def test_a_file_publisher_starts_with_the_effects_of_the_moment(video_file: Path) -> None:
+    outputs = [(camera(video_file), URL + "gate/main")]
+    file = FilePublisher(outputs, info=None, ffmpeg=sys.executable, log_level="warning", name="f")
+    assert "-nostdin" in file.command
+    streams = {"gate/main": StreamEffects(frozenset({BLACK}))}
+    file.picture = PictureSwitch(["gate/main"], streams)
+    assert file.start()
+    file.stop()
+    assert "drawbox@black0" in " ".join(file.command)

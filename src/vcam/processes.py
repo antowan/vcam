@@ -21,7 +21,7 @@ from .devices import DeviceError, Devices, Opened, stream_video
 from .errors import ProbeError
 from .ffmpeg import build_sensor_command
 from .models import CameraSpec
-from .picture import PictureSwitch
+from .picture import PictureEffect, PictureSwitch
 from .probe import MediaInfo, probe
 from .sources import display_source, redact_text
 
@@ -101,6 +101,11 @@ class ManagedProcess:
     _reader: threading.Thread | None = field(default=None, repr=False)
 
     @property
+    def effects(self) -> dict[int, frozenset[PictureEffect]]:
+        """The picture effects that the command must have, by output."""
+        return self.picture.ready if self.picture is not None else {}
+
+    @property
     def running(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
@@ -111,10 +116,10 @@ class ManagedProcess:
     def start(self) -> bool:
         if self.running:
             return True  # already up (e.g. the monitor restarted it first)
+        logger.debug("%s: %s", self.name, " ".join(display_source(arg) for arg in self.command))
         try:
             if self.before_start is not None:
                 self.before_start()
-            logger.debug("%s: %s", self.name, " ".join(display_source(arg) for arg in self.command))
             # Children stay in vcam's process group so that, if vcam itself is
             # killed, a service manager (launchd, systemd) reaps them with it
             # instead of leaving orphans holding the RTSP/API ports.
@@ -197,6 +202,40 @@ class ManagedProcess:
             with contextlib.suppress(OSError):
                 self.process.stdin.close()
         self.process = None
+
+
+class FilePublisher(ManagedProcess):
+    """Publishes a file. Its command is built at every start, with the effects of the moment."""
+
+    def __init__(
+        self,
+        outputs: list[tuple[CameraSpec, str]],
+        *,
+        info: MediaInfo | None,
+        ffmpeg: str,
+        log_level: str,
+        name: str,
+    ) -> None:
+        super().__init__(name=name, command=[], kind="publisher")
+        self.outputs = outputs
+        self.info = info
+        self.ffmpeg = ffmpeg
+        self.log_level = log_level
+        self.command = self._command()
+
+    def start(self) -> bool:
+        if not self.running:
+            self.command = self._command()
+        return super().start()
+
+    def _command(self) -> list[str]:
+        return build_sensor_command(
+            self.outputs,
+            info=self.info,
+            ffmpeg=self.ffmpeg,
+            log_level=self.log_level,
+            effects=self.effects,
+        )
 
 
 class LivePublisher(ManagedProcess):
@@ -318,7 +357,7 @@ class LivePublisher(ManagedProcess):
             info=self.info,
             ffmpeg=self.ffmpeg,
             log_level=self.log_level,
-            effects=self.picture.ready if self.picture is not None else None,
+            effects=self.effects,
         )
 
     def _wait_for_source(self, now: float, error: str) -> None:
@@ -422,7 +461,7 @@ class DevicePublisher(LivePublisher):
             ffmpeg=self.ffmpeg,
             log_level=self.log_level,
             input_args=self.opened.input_args,
-            effects=self.picture.ready if self.picture is not None else None,
+            effects=self.effects,
         )
 
     def tick(self, now: float) -> None:

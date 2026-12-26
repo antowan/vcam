@@ -39,7 +39,7 @@ from .commands import (
     StreamsCommand,
 )
 from .errors import SupervisorError, VcamError
-from .ffmpeg import build_sensor_command, effective_mode, encoded_for
+from .ffmpeg import effective_mode, encoded_for
 from .mediamtx import (
     UDP_BLOCK_SIZE,
     MediaMTXAPIError,
@@ -60,7 +60,7 @@ from .models import (
 )
 from .picture import PictureEffect, PictureSwitch, StreamEffects
 from .probe import MediaInfo, try_probe
-from .processes import DevicePublisher, LivePublisher, ManagedProcess
+from .processes import DevicePublisher, FilePublisher, LivePublisher, ManagedProcess
 from .reconcile import (
     CameraKey,
     MediaAdmission,
@@ -679,7 +679,6 @@ class Supervisor:
         outputs = [(camera, self.stack.publish_url(camera)) for camera in cameras]
         first = cameras[0]
         name = first.name if len(cameras) == 1 else f"sensor {first.sensor}"
-        picture = self._picture_switch(cameras)
         if first.is_device:
             publisher: ManagedProcess = DevicePublisher(
                 first,
@@ -704,25 +703,15 @@ class Supervisor:
                 name=name,
             )
         else:
-
-            def command() -> list[str]:
-                return build_sensor_command(
-                    outputs,
-                    info=info,
-                    ffmpeg=self.ffmpeg,
-                    log_level=self.ffmpeg_log_level,
-                    effects=file.picture.ready if file.picture is not None else None,
-                )
-
-            def refresh() -> None:
-                file.command = command()
-
-            publisher = file = ManagedProcess(name=name, kind="publisher", command=[])
-            file.picture = picture
-            file.command = command()
-            file.before_start = refresh
-        publisher.picture = picture
+            publisher = FilePublisher(
+                outputs,
+                info=info,
+                ffmpeg=self.ffmpeg,
+                log_level=self.ffmpeg_log_level,
+                name=name,
+            )
         publisher.published = cameras
+        publisher.picture = self._picture_switch(cameras)
         return publisher
 
     def _picture_switch(self, cameras: list[CameraSpec]) -> PictureSwitch | None:
