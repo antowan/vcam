@@ -29,10 +29,9 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Without `server.auth`, cameras accept anonymous publishers from the engine's
-  own machine only, as they already did with it. Readers see no change. To
-  publish to a camera's path from another machine, set `server.auth` and publish
-  with those credentials, or use the ingest.
+- Cameras accept publishers from the engine's own machine only, with or without
+  `server.auth`, whose credentials now only read. Readers see no change. To send
+  a stream from another machine, use the ingest.
 
 ## [0.14.0] - 2026-12-27
 

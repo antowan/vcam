@@ -156,18 +156,24 @@ def test_auth_requires_credentials_from_readers() -> None:
 
 
 @pytest.mark.parametrize("auth", [None, AuthSpec(username="reader", password="s3cr3t")])
-def test_anonymous_publishers_are_local(auth: AuthSpec | None) -> None:
-    """The ffmpeg children publish over loopback, so they need no credentials."""
-    users = build_auth_users(ServerSpec(auth=auth))
-
-    publishers = [
-        user
-        for user in users
-        if any(permission["action"] == "publish" for permission in user["permissions"])
-        and user["user"] == "any"
+@pytest.mark.parametrize("own", [None, AuthSpec(username="ann", password="pw")])
+def test_only_this_machine_publishes(auth: AuthSpec | None, own: AuthSpec | None) -> None:
+    """The ffmpeg children publish over loopback without credentials; a login only reads."""
+    cameras = [
+        CameraSpec(name="open", source="a.mp4"),
+        CameraSpec(name="own", source="a.mp4", auth=own),
     ]
-    assert len(publishers) == 1
-    assert publishers[0]["ips"] == ["127.0.0.1", "::1"]
+    users = build_auth_users(ServerSpec(auth=auth), cameras)
+
+    publishers = [u for u in users if any(p["action"] == "publish" for p in u["permissions"])]
+    assert publishers == [
+        {
+            "user": "any",
+            "pass": "",
+            "ips": ["127.0.0.1", "::1"],
+            "permissions": [{"action": "publish"}],
+        }
+    ]
 
 
 @pytest.mark.parametrize("auth", [None, AuthSpec(username="reader", password="s3cr3t")])
