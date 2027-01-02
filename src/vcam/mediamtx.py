@@ -17,10 +17,11 @@ from urllib.request import ProxyHandler, Request, build_opener
 
 import yaml
 
-from .models import CameraSpec, CameraStack, ServerSpec
+from .models import AuthSpec, CameraSpec, CameraStack, ServerSpec
 from .rtp_sender import parse_port_range
 
 LOCALHOST_IPS = ["127.0.0.1", "::1"]
+READ_ACTIONS = ("read", "playback")
 
 #: The address MediaMTX's HTTP API binds. The port preflight has to probe this
 #: same address, or it will hand out a port the API cannot actually open.
@@ -177,15 +178,14 @@ def build_auth_users(
 ) -> list[dict[str, Any]]:
     """Return the ``authInternalUsers`` entries for the requested auth mode.
 
-    Without credentials everything is anonymous. With credentials, readers must
-    authenticate while anonymous publishing stays allowed from loopback only, so
-    the locally spawned ffmpeg publishers never need to carry a password.
+    Publishing is allowed from loopback only, where the locally spawned ffmpeg
+    publishers need no password. Readers are anonymous without credentials, and
+    must authenticate with them; credentials never allow publishing.
 
     A camera with its own ``auth`` (``cameras`` are the ones this server
     serves) is read with those credentials instead of the server's. Read
     permissions are then scoped to paths: the server's credentials, or
-    anonymous readers without them, reach only the other cameras, and
-    publishing is allowed from loopback only.
+    anonymous readers without them, reach only the other cameras.
 
     Nobody may start to read the cameras named in ``closed``: MediaMTX answers
     401 to all, and keeps the readers it has.
@@ -214,59 +214,26 @@ def build_auth_users(
             key = (camera.auth.username, camera.auth.password)
             protected.setdefault(key, []).append(camera.path_suffix())
 
-    if protected or shut:
-
-        def on(actions: tuple[str, ...], paths: list[str]) -> list[dict[str, str]]:
-            return [{"action": a, "path": p} for p in sorted(set(paths)) for a in actions]
-
-        users = [local_publisher]
-        if open_paths:
-            users.append(
-                {
-                    "user": server.auth.username if server.auth else "any",
-                    "pass": server.auth.password if server.auth else "",
-                    "ips": [],
-                    "permissions": on(
-                        ("publish", "read", "playback") if server.auth else ("read", "playback"),
-                        open_paths,
-                    ),
-                }
-            )
-        users += [
-            {
-                "user": user,
-                "pass": password,
-                "ips": [],
-                "permissions": on(("read", "playback"), paths),
-            }
-            for (user, password), paths in sorted(protected.items())
-        ]
-        return [*users, admin_user]
-
-    if server.auth is None:
-        anonymous: dict[str, Any] = {
-            "user": "any",
-            "pass": "",
+    def reader(auth: AuthSpec | None, paths: list[str] | None = None) -> dict[str, Any]:
+        """One login, or anyone, reading *paths*: every path when ``None``."""
+        scopes: list[dict[str, str]] = (
+            [{}] if paths is None else [{"path": p} for p in sorted(set(paths))]
+        )
+        return {
+            "user": auth.username if auth else "any",
+            "pass": auth.password if auth else "",
             "ips": [],
-            "permissions": [
-                {"action": "publish"},
-                {"action": "read"},
-                {"action": "playback"},
-            ],
+            "permissions": [{"action": a, **scope} for scope in scopes for a in READ_ACTIONS],
         }
-        return [anonymous, admin_user]
 
-    reader: dict[str, Any] = {
-        "user": server.auth.username,
-        "pass": server.auth.password,
-        "ips": [],
-        "permissions": [
-            {"action": "publish"},
-            {"action": "read"},
-            {"action": "playback"},
-        ],
-    }
-    return [local_publisher, reader, admin_user]
+    if not (protected or shut):
+        return [local_publisher, reader(server.auth), admin_user]
+    readers = [reader(server.auth, open_paths)] if open_paths else []
+    readers += [
+        reader(AuthSpec(username=user, password=password), paths)
+        for (user, password), paths in sorted(protected.items())
+    ]
+    return [local_publisher, *readers, admin_user]
 
 
 def render_server_config(

@@ -131,14 +131,11 @@ def test_write_server_config_records_path(stack: CameraStack, tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_anonymous_access_by_default() -> None:
-    users = build_auth_users(ServerSpec())
-    public = users[0]
+def test_anonymous_readers_by_default() -> None:
+    public = [user for user in build_auth_users(ServerSpec()) if user["ips"] == []]
 
-    assert public["user"] == "any"
-    assert public["ips"] == []
-    actions = {permission["action"] for permission in public["permissions"]}
-    assert {"publish", "read"} <= actions
+    assert [user["user"] for user in public] == ["any"]
+    assert public[0]["permissions"] == [{"action": "read"}, {"action": "playback"}]
 
 
 def test_auth_requires_credentials_from_readers() -> None:
@@ -158,19 +155,25 @@ def test_auth_requires_credentials_from_readers() -> None:
         assert "read" not in actions
 
 
-def test_local_publishers_stay_anonymous_under_auth() -> None:
-    """The ffmpeg children publish over loopback, so they need no credentials."""
-    server = ServerSpec(auth=AuthSpec(username="reader", password="s3cr3t"))
-    users = build_auth_users(server)
-
-    publishers = [
-        user
-        for user in users
-        if any(permission["action"] == "publish" for permission in user["permissions"])
-        and user["user"] == "any"
+@pytest.mark.parametrize("auth", [None, AuthSpec(username="reader", password="s3cr3t")])
+@pytest.mark.parametrize("own", [None, AuthSpec(username="ann", password="pw")])
+def test_only_this_machine_publishes(auth: AuthSpec | None, own: AuthSpec | None) -> None:
+    """The ffmpeg children publish over loopback without credentials; a login only reads."""
+    cameras = [
+        CameraSpec(name="open", source="a.mp4"),
+        CameraSpec(name="own", source="a.mp4", auth=own),
     ]
-    assert len(publishers) == 1
-    assert publishers[0]["ips"] == ["127.0.0.1", "::1"]
+    users = build_auth_users(ServerSpec(auth=auth), cameras)
+
+    publishers = [u for u in users if any(p["action"] == "publish" for p in u["permissions"])]
+    assert publishers == [
+        {
+            "user": "any",
+            "pass": "",
+            "ips": ["127.0.0.1", "::1"],
+            "permissions": [{"action": "publish"}],
+        }
+    ]
 
 
 @pytest.mark.parametrize("auth", [None, AuthSpec(username="reader", password="s3cr3t")])

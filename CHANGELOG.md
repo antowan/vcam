@@ -27,6 +27,12 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Cameras accept publishers from the engine's own machine only, with or without
+  `server.auth`, whose credentials now only read. Readers see no change. To send
+  a stream from another machine, use the ingest.
+
 ## [0.14.0] - 2026-12-27
 
 A test bench: scenarios of timed faults across cameras, run by the engine under

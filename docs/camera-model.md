@@ -519,10 +519,9 @@ camera with its own credentials.
 **Credentials** (capability `camera-credentials`). A camera with `auth` is
 read with its own username and password, like a device with its own login;
 the other cameras keep `server.auth`, or stay anonymous without it. Each pair
-opens only its own camera's streams, even on a shared port. Once any camera
-on a port has credentials, that port accepts publishers from loopback only,
-as it does with `server.auth`. Replays keep `server.auth`. Credentials use
-the characters `server.auth` accepts, and a version 1 file cannot set them.
+opens only its own camera's streams, even on a shared port. Replays keep
+`server.auth`. Credentials use the characters `server.auth` accepts, and a
+version 1 file cannot set them.
 
 A credentials change restarts nothing: the media server's reader list changes
 in place and the camera's streams keep publishing. Readers connected to a
