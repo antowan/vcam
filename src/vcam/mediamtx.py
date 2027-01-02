@@ -177,15 +177,14 @@ def build_auth_users(
 ) -> list[dict[str, Any]]:
     """Return the ``authInternalUsers`` entries for the requested auth mode.
 
-    Without credentials everything is anonymous. With credentials, readers must
-    authenticate while anonymous publishing stays allowed from loopback only, so
-    the locally spawned ffmpeg publishers never need to carry a password.
+    Anonymous publishing is allowed from loopback only, so the locally spawned
+    ffmpeg publishers never need to carry a password. Readers are anonymous
+    without credentials, and must authenticate with them.
 
     A camera with its own ``auth`` (``cameras`` are the ones this server
     serves) is read with those credentials instead of the server's. Read
     permissions are then scoped to paths: the server's credentials, or
-    anonymous readers without them, reach only the other cameras, and
-    publishing is allowed from loopback only.
+    anonymous readers without them, reach only the other cameras.
 
     Nobody may start to read the cameras named in ``closed``: MediaMTX answers
     401 to all, and keeps the readers it has.
@@ -248,13 +247,9 @@ def build_auth_users(
             "user": "any",
             "pass": "",
             "ips": [],
-            "permissions": [
-                {"action": "publish"},
-                {"action": "read"},
-                {"action": "playback"},
-            ],
+            "permissions": [{"action": "read"}, {"action": "playback"}],
         }
-        return [anonymous, admin_user]
+        return [local_publisher, anonymous, admin_user]
 
     reader: dict[str, Any] = {
         "user": server.auth.username,

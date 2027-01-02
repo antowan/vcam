@@ -215,11 +215,12 @@ loopback API port.
 
 ## Authentication
 
-Without `auth`, everything is anonymous: any client can read, and publishing is open.
+Without `auth`, any client can read. With `auth`, readers must present the credentials.
 
-With `auth`, readers must present the credentials, while anonymous publishing is
-restricted to loopback — so the `ffmpeg` publishers spawned by `vcam` keep working without
-carrying a password, and nothing outside the host can inject a stream.
+Either way, anonymous publishing is restricted to loopback, so the `ffmpeg` publishers
+spawned by `vcam` need no password. To publish to a camera's path from another machine, set
+`auth` and publish with those credentials; for a simulator, use
+[the ingest](#live-sources-and-simulator-ingest).
 
 A version 2 file can also give one camera its own login (`cameras[].auth`), in
 place of `server.auth` for that camera's streams; see
